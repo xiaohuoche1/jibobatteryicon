@@ -9,7 +9,7 @@ extern "C" {
 
 /* 蜂窝信号主题数量。后期加款：在 JBSignalDraw.c 的名字/描述/绘制 switch 里追加即可，
  * 设置页网格与 SpringBoard hook 都按这个数量自动扩展。 */
-#define JB_SIGNAL_STYLE_COUNT 5
+#define JB_SIGNAL_STYLE_COUNT 25
 
 /* 主题显示名（UTF-8 静态 C 字符串，设置页卡片用）；越界返回空串。 */
 const char *JBSignalStyleName(int style);

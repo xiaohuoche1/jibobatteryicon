@@ -722,32 +722,84 @@ static void JBBuildShapeCard(id cell) {
     }
 }
 
-/* ---------------- 信号图标卡：单卡 / 双卡 各一排五张 ----------------
- * 与电池形状卡同一套卡片语言（灰底圆角 13 + 选中蓝框 + 右上蓝勾 + 下方名称）。
- * 单卡 kind=signal（SignalShape）：五款 4 格递增条；
- * 双卡 kind=signalDual（SignalDualShape）：五款「主卡条 + 副卡主题色点」组合。
- * 两排共用同一套卡片语言与几何，仅顶部小标题、位图来源、写入 key 不同。
- * 后期加款超过 5 个时，把 JBSignalRowTile 改成多行网格（参考 JBChipTile）即可。 */
+/* ---------------- 信号图标卡：单卡 / 双卡 各 5 套 × 5 款 = 25 款 ----------------
+ * 单卡 kind=signal、双卡 kind=signalDual 两个 cell 都展示全部 25 款，
+ * 按 5 个套系分组（每组小标题 + 一排 5 张）。
+ * 单卡/双卡统一联动：两排共用同一个 SignalShape（值域 0..24），点任一排都写它，
+ * 蓝勾永远同步在同一款；状态栏按设备卡数自动套形态（单卡画递增条，
+ * 双卡主卡画条、副卡画同款主题色点）。
+ * 几何/命中全部走 JBSignalTileFrame，构建与点击共用同一套坐标，避免错位。 */
 
-#define JB_SIGNAL_TOP_INSET 28.0
+#define JB_SIG_MARGIN      14.0
+#define JB_SIG_GAP         7.0
+#define JB_SIG_COLS        5
+#define JB_SIG_SETS        5
+#define JB_SIG_TOP_H       24.0   /* 顶部总标题区高度 */
+#define JB_SIG_GTITLE_H    18.0   /* 套系小标题区高度（含上间距） */
+#define JB_SIG_NAME_GAP    2.0
+#define JB_SIG_NAME_H      15.0
+#define JB_SIG_GROUP_PAD   6.0
 
-static CGFloat JBSignalRowSide(CGSize size) {
-    CGFloat byWidth = (size.width - 28.0 - 4.0 * 7.0) / 5.0;
-    CGFloat byHeight = size.height - JB_SIGNAL_TOP_INSET - 15.0 - 8.0; /* 标题 + 名称行 + 底留白 */
-    CGFloat side = byWidth < byHeight ? byWidth : byHeight;
-    if (side < 12.0) side = 12.0;
-    return side;
+static const char *JB_SIG_GROUP_NAMES[JB_SIG_SETS] = {
+    "第一套 · 经典五款",
+    "第二套 · 潮酷材质",
+    "第三套 · 国潮东方",
+    "第四套 · 自然森系",
+    "第五套 · 机甲航天"
+};
+
+static CGFloat JBSignalSide(CGSize size) {
+    CGFloat byWidth = (size.width - 2.0 * JB_SIG_MARGIN - (JB_SIG_COLS - 1) * JB_SIG_GAP)
+                      / (CGFloat)JB_SIG_COLS;
+    if (byWidth > 72.0) byWidth = 72.0;
+    if (byWidth < 40.0) byWidth = 40.0;
+    return byWidth;
 }
 
-static CGRect JBSignalRowTile(CGSize size, int index) {
-    CGFloat side = JBSignalRowSide(size);
-    CGFloat total = side * 5.0 + 4.0 * 7.0;
-    CGFloat x0 = (size.width - total) * 0.5;
-    CGFloat blockH = side + 2.0 + 15.0;
-    CGFloat availH = size.height - JB_SIGNAL_TOP_INSET - 8.0;
-    CGFloat y0 = JB_SIGNAL_TOP_INSET + (availH - blockH) * 0.5;
-    if (y0 < JB_SIGNAL_TOP_INSET) y0 = JB_SIGNAL_TOP_INSET;
-    return CGRectMake(x0 + index * (side + 7.0), y0, side, side);
+static CGFloat JBSignalGroupH(CGSize size) {
+    return JB_SIG_GTITLE_H + JBSignalSide(size) + JB_SIG_NAME_GAP
+           + JB_SIG_NAME_H + JB_SIG_GROUP_PAD;
+}
+
+static CGFloat JBSignalGridWidth(CGSize size) {
+    return JBSignalSide(size) * JB_SIG_COLS + (JB_SIG_COLS - 1) * JB_SIG_GAP;
+}
+
+static CGFloat JBSignalX0(CGSize size) {
+    return (size.width - JBSignalGridWidth(size)) * 0.5;
+}
+
+/* 全局 index（0..24）→ 卡片 frame；构建与点击命中共用 */
+static CGRect JBSignalTileFrame(CGSize size, int index) {
+    int set = index / JB_SIG_COLS;
+    int col = index % JB_SIG_COLS;
+    CGFloat side = JBSignalSide(size);
+    CGFloat y = JB_SIG_TOP_H + (CGFloat)set * JBSignalGroupH(size) + JB_SIG_GTITLE_H;
+    CGFloat x = JBSignalX0(size) + (CGFloat)col * (side + JB_SIG_GAP);
+    return CGRectMake(x, y, side, side);
+}
+
+static CGRect JBSignalGroupTitleFrame(CGSize size, int set) {
+    CGFloat y = JB_SIG_TOP_H + (CGFloat)set * JBSignalGroupH(size) + 2.0;
+    return CGRectMake(JB_SIG_MARGIN, y, size.width - 2.0 * JB_SIG_MARGIN, 15.0);
+}
+
+/* 注册所有 signal/signalDual cell（weak，不 retain），点任一排时同步重建两排蓝勾 */
+static NSHashTable *JBSigCellTable(void) {
+    static NSHashTable *table = nil;
+    if (!table) {
+        id t = JBSend0((id)JBC("NSHashTable"), "weakObjectsHashTable");
+        if (t) {
+            JBSend0(t, "retain");   /* MRC 下静态单例持有一次，进程生命周期不释放 */
+            table = (NSHashTable *)t;
+        }
+    }
+    return table;
+}
+
+static void JBSigCellRegister(id cell) {
+    if (!cell) return;
+    JBSendV1(JBSigCellTable(), "addObject:", cell);
 }
 
 static void JBBuildSignalRow(id cell, BOOL dual) {
@@ -755,16 +807,17 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
 
-    int current = dual ? JBBridgeReadInt("SignalDualShape", 0)
-                       : JBBridgeReadInt("SignalShape", 0);
+    /* 单卡/双卡统一联动：共用 SignalShape，值域 0..JB_SIGNAL_STYLE_COUNT-1 */
+    int current = JBBridgeReadInt("SignalShape", 0);
     if (current < 0) current = 0;
     if (current >= JB_SIGNAL_STYLE_COUNT) current = JB_SIGNAL_STYLE_COUNT - 1;
 
-    /* 顶部小标题：单卡 / 双卡 */
-    id title = JBLabel(dual ? "双卡 · 5 款（上主卡 / 下副卡）" : "单卡 · 5 款",
+    /* 顶部总标题 */
+    id title = JBLabel(dual ? "双卡 · 25 款（上主卡条 / 下副卡点，与单卡联动）"
+                           : "单卡 · 25 款（点卡片即选，状态栏按卡数自动套用）",
                        12.5, JBColorWhite(0.42, 1.0), NO, 0);
     if (title) {
-        JBSetFrame(title, CGRectMake(16, 7, size.width - 32, 18));
+        JBSetFrame(title, CGRectMake(14, 5, size.width - 28, 18));
         JBSendV1(content, "addSubview:", title);
     }
 
@@ -773,62 +826,73 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     double scale = screen ? ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale")) : 2.0;
     if (scale < 1.0) scale = 2.0;
 
-    for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
-        CGRect frame = JBSignalRowTile(size, i);
-        CGFloat side = frame.size.width;
-        BOOL selected = (i == current);
-
-        id tile = JBViewNew("UIView", frame);
-        if (!tile) continue;
-        JBSendV1(tile, "setBackgroundColor:", JBColorWhite(0.949, 1.0));
-        id tileLayer = JBSend0(tile, "layer");
-        JBSendD(tileLayer, "setCornerRadius:", 13.0);
-        if (selected) {
-            JBSendD(tileLayer, "setBorderWidth:", 2.0);
-            CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(blue, sel_registerName("CGColor"));
-            ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tileLayer, sel_registerName("setBorderColor:"), cg);
+    for (int s = 0; s < JB_SIG_SETS; s++) {
+        /* 套系小标题 */
+        CGRect gt = JBSignalGroupTitleFrame(size, s);
+        id gl = JBLabel(JB_SIG_GROUP_NAMES[s], 11.5, JBColorWhite(0.50, 1.0), NO, 0);
+        if (gl) {
+            JBSetFrame(gl, gt);
+            JBSendV1(content, "addSubview:", gl);
         }
-        JBSendV1(content, "addSubview:", tile);
 
-        /* 满格 4/4 缩略图：单卡设计盒 120x96，双卡组合盒 120x112；内部等比 fit 不变形 */
-        CGFloat imgW = side * 0.96;
-        CGFloat ratio = dual ? (120.0 / 112.0) : (120.0 / 96.0);
-        CGFloat imgH = imgW / ratio;
-        CGRect imgFrame = CGRectMake((side - imgW) * 0.5, (side - imgH) * 0.5, imgW, imgH);
-        id iv = JBViewNew("UIImageView", imgFrame);
-        if (iv) {
-            CGImageRef sig = dual
-                ? JBSignalCreateDualImage(i, 4, 4, imgW, imgH, scale)
-                : JBSignalCreateImage(i, 4, 4, imgW, imgH, scale);
-            if (sig) {
-                id uiImage = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
-                    (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), sig);
-                if (uiImage) JBSendV1(iv, "setImage:", uiImage);
-                CGImageRelease(sig);
+        for (int col = 0; col < JB_SIG_COLS; col++) {
+            int i = s * JB_SIG_COLS + col;
+            CGRect frame = JBSignalTileFrame(size, i);
+            CGFloat side = frame.size.width;
+            BOOL selected = (i == current);
+
+            id tile = JBViewNew("UIView", frame);
+            if (!tile) continue;
+            JBSendV1(tile, "setBackgroundColor:", JBColorWhite(1.0, selected ? 0.10 : 0.05));
+            id tileLayer = JBSend0(tile, "layer");
+            JBSendD(tileLayer, "setCornerRadius:", 13.0);
+            if (selected) {
+                JBSendD(tileLayer, "setBorderWidth:", 2.0);
+                CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(blue, sel_registerName("CGColor"));
+                ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tileLayer, sel_registerName("setBorderColor:"), cg);
             }
-            JBSendV1(tile, "addSubview:", iv);
-        }
+            JBSendV1(content, "addSubview:", tile);
 
-        id label = JBLabel(JBSignalStyleName(i), side < 60 ? 9.5 : 10.5,
-                           selected ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.29, 1.0), NO, 1);
-        if (label) {
-            JBSetFrame(label, CGRectMake(frame.origin.x - 8, CGRectGetMaxY(frame) + 2,
-                                         side + 16, 15));
-            JBSendV1(content, "addSubview:", label);
-        }
+            /* 满格 4/4 缩略图：单卡设计盒 120x96，双卡组合盒 120x112；内部等比 fit 不变形 */
+            CGFloat imgW = side * 0.96;
+            CGFloat ratio = dual ? (120.0 / 112.0) : (120.0 / 96.0);
+            CGFloat imgH = imgW / ratio;
+            CGRect imgFrame = CGRectMake((side - imgW) * 0.5, (side - imgH) * 0.5, imgW, imgH);
+            id iv = JBViewNew("UIImageView", imgFrame);
+            if (iv) {
+                CGImageRef sig = dual
+                    ? JBSignalCreateDualImage(i, 4, 4, imgW, imgH, scale)
+                    : JBSignalCreateImage(i, 4, 4, imgW, imgH, scale);
+                if (sig) {
+                    id uiImage = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+                        (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), sig);
+                    if (uiImage) JBSendV1(iv, "setImage:", uiImage);
+                    CGImageRelease(sig);
+                }
+                JBSendV1(tile, "addSubview:", iv);
+            }
 
-        if (selected) {
-            CGFloat d = side * 0.26;
-            id badge = JBViewNew("UIView", CGRectMake(CGRectGetMaxX(frame) - d - 4,
-                                                      frame.origin.y + 4, d, d));
-            if (badge) {
-                JBSendV1(badge, "setBackgroundColor:", blue);
-                JBSendD(JBSend0(badge, "layer"), "setCornerRadius:", d * 0.5);
-                JBSendV1(content, "addSubview:", badge);
-                id check = JBLabel("✓", d * 0.72, JBColorWhite(1.0, 1.0), YES, 1);
-                if (check) {
-                    JBSetFrame(check, CGRectMake(0, 0, d, d));
-                    JBSendV1(badge, "addSubview:", check);
+            id label = JBLabel(JBSignalStyleName(i), side < 60 ? 9.0 : 10.0,
+                               selected ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.29, 1.0), NO, 1);
+            if (label) {
+                JBSetFrame(label, CGRectMake(frame.origin.x - 8, CGRectGetMaxY(frame) + 2,
+                                             side + 16, 15));
+                JBSendV1(content, "addSubview:", label);
+            }
+
+            if (selected) {
+                CGFloat d = side * 0.26;
+                id badge = JBViewNew("UIView", CGRectMake(CGRectGetMaxX(frame) - d - 4,
+                                                          frame.origin.y + 4, d, d));
+                if (badge) {
+                    JBSendV1(badge, "setBackgroundColor:", blue);
+                    JBSendD(JBSend0(badge, "layer"), "setCornerRadius:", d * 0.5);
+                    JBSendV1(content, "addSubview:", badge);
+                    id check = JBLabel("✓", d * 0.72, JBColorWhite(1.0, 1.0), YES, 1);
+                    if (check) {
+                        JBSetFrame(check, CGRectMake(0, 0, d, d));
+                        JBSendV1(badge, "addSubview:", check);
+                    }
                 }
             }
         }
@@ -927,6 +991,7 @@ static void JBBuildStepper(id cell, const char *kind) {
 }
 
 static void JBRebuild(id cell);
+static void JBRebuildAllSignalCells(void);
 
 /* ---------------- 点击 ---------------- */
 
@@ -961,20 +1026,15 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "signal") || JBEq(kind, "signalDual")) {
-        BOOL dual = JBEq(kind, "signalDual");
+        /* 单卡/双卡统一联动：两排都写同一个 SignalShape，蓝勾同步 */
         for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
-            CGRect tile = JBSignalRowTile(size, i);
+            CGRect tile = JBSignalTileFrame(size, i);
             if (!CGRectContainsPoint(CGRectInset(tile, -5, -5), p)) continue;
-            if (dual) {
-                JBBridgeWriteInt("SignalDualShape", i);
-                JBBridgeLog("grid tap signalDual -> %d", i);
-            } else {
-                JBBridgeWriteInt("SignalShape", i);
-                JBBridgeLog("grid tap signal -> %d", i);
-            }
+            JBBridgeWriteInt("SignalShape", i);
+            JBBridgeLog("grid tap signal unified -> %d", i);
             JBBridgeWriteBool("SignalEnabled", 1);
             JBBridgeCommit();
-            JBRebuild(cell);
+            JBRebuildAllSignalCells();
             return;
         }
         return;
@@ -1069,6 +1129,19 @@ static void JBRebuild(id cell) {
         JBBuildStepper(cell, kind);
 }
 
+/* 同步重建所有已注册的 signal/signalDual cell（单卡/双卡蓝勾联动） */
+static void JBRebuildAllSignalCells(void) {
+    id table = JBSigCellTable();
+    if (!table) return;
+    id arr = JBSend0(table, "allObjects");
+    if (!arr) return;
+    NSUInteger n = ((NSUInteger (*)(id, SEL))objc_msgSend)(arr, sel_registerName("count"));
+    for (NSUInteger i = 0; i < n; i++) {
+        id cell = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(arr, sel_registerName("objectAtIndex:"), i);
+        if (cell) JBRebuild(cell);
+    }
+}
+
 /* ---------------- 手势 relay（运行时建类，零类数据） ---------------- */
 
 static id JBRelay = nil;
@@ -1115,6 +1188,8 @@ void JBAttachGrid(id cell) {
     if (!cell) return;
     const char *kind = JBKind(cell);
     if (!kind) return;
+
+    if (JBEq(kind, "signal") || JBEq(kind, "signalDual")) JBSigCellRegister(cell);
 
     /* 容器挂在 cell 本体上，不用 contentView（PSTableCell 的 contentView 尺寸/裁剪不可控） */
     id box = objc_getAssociatedObject(cell, &JBBoxKey);

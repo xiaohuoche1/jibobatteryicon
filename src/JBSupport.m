@@ -177,7 +177,7 @@ static void JBSResetAction(id target,SEL command,id sender) {
  JBSWriteInt("IconShape",0);
  JBSWriteInt("Theme",0);
  JBSWriteInt("StrokeWeight",1);
- JBSWriteInt("SignalDualShape",0);
+ JBSWriteInt("SignalShape",0);
  notify_post(JBSChangedNote);
  JBSReloadRows(target);
 }

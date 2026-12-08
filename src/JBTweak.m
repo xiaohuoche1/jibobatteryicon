@@ -976,7 +976,6 @@ static void JBSwap(Class cls,SEL sel,IMP replacement,_Atomic(IMP) *slot) {
  * ==========================================================================*/
 static BOOL JBSigEnabled=NO;
 static int JBSigShape=0;
-static int JBSigDualShape=0;   /* 1.0.33 同版本：双卡主题（主卡条 + 副卡点） */
 static double JBSigScale=1.0;  /* 1.0.33 同版本：信号整体缩放 0.80-1.30 */
 static CGFloat JBSigMaxEffH=0.0; /* 已见 host 的最大有效高度，用于主/副卡相对判定 */
 static NSHashTable<UIView *> *JBSigHosts;
@@ -1130,7 +1129,7 @@ static void JBSigApply(UIView *host) {
   if(effH<13.5) secondary=YES;
   else if(JBSigMaxEffH>0.0 && effH<JBSigMaxEffH*0.72) secondary=YES;
  }
- int sigStyle=dual?JBSigDualShape:JBSigShape;
+ int sigStyle=JBSigShape;
  if(JBShouldLog([JBStr("sigok/") stringByAppendingString:logName],12))
   JBLog("sig apply %s super=%s active=%lld total=%lld bounds=%.1fx%.1f@(%.1f,%.1f) effH=%.1f tf=%.3f,%.3f hosts=%lu dual=%d role=%s style=%d scale=%.2f -> draw",
         object_getClassName(host),sigSupName.UTF8String,active,total,hostW,hostH,
@@ -1394,15 +1393,12 @@ static void JBReload(void) {
  JBSigShape=JBIntPref("SignalShape",0);
  if(JBSigShape<0) JBSigShape=0;
  if(JBSigShape>=JB_SIGNAL_STYLE_COUNT) JBSigShape=JB_SIGNAL_STYLE_COUNT-1;
- JBSigDualShape=JBIntPref("SignalDualShape",0);
- if(JBSigDualShape<0) JBSigDualShape=0;
- if(JBSigDualShape>=JB_SIGNAL_STYLE_COUNT) JBSigDualShape=JB_SIGNAL_STYLE_COUNT-1;
  JBSigScale=JBDoublePref("SignalScale",1.0);
  if(!(JBSigScale>0.0)||!isfinite(JBSigScale)) JBSigScale=1.0;
  if(JBSigScale<0.8) JBSigScale=0.8;
  if(JBSigScale>1.3) JBSigScale=1.3;
- JBLog("reload signal enabled=%d shape=%d dual=%d scale=%.2f",
-       (int)JBSigEnabled,JBSigShape,JBSigDualShape,JBSigScale);
+ JBLog("reload signal enabled=%d shape=%d scale=%.2f",
+       (int)JBSigEnabled,JBSigShape,JBSigScale);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
  if(JBSigHosts) {
