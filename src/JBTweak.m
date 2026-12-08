@@ -15,6 +15,7 @@
 #include <stdatomic.h>
 #include <dlfcn.h>
 #include "JBIconCore.h"
+#include "JBSignalDraw.h"
 
 static const char JBStateKey=0;
 static const char JBCallKey=0;
@@ -950,6 +951,236 @@ static void JBSwap(Class cls,SEL sel,IMP replacement,_Atomic(IMP) *slot) {
  IMP previous=method_setImplementation(class_getInstanceMethod(cls,sel),replacement);
  if(previous && previous!=replacement) atomic_store_explicit(slot,previous,memory_order_release);
 }
+
+/* ============================================================================
+ * 1.0.32 信号图标替换子系统（蜂窝信号格）
+ * 复用电池那套成熟机制：状态栏层级 + 特征 getter 识别 host → 递归隐藏原生子层 →
+ * 加一个 CALayer container，contents 放 JBSignalDraw 渲染的位图 → 偏好/Darwin 通知实时刷新。
+ * 类名 iOS14–17 稳定：_UIStatusBarCellularSignalView（父类 _UIStatusBarSignalView），
+ * 自带 numberOfActiveBars（激活格数）/ numberOfBars（总格数）。
+ * ==========================================================================*/
+static BOOL JBSigEnabled=NO;
+static int JBSigShape=0;
+static NSHashTable<UIView *> *JBSigHosts;
+static char JBSigStateKey;
+static char JBSigCallKey;
+static NSString *JBSigContainerKey;
+static NSString *JBSigSnapshotsKey;
+static NSString *JBSigSuppressedKey;
+
+static void JBSigKeysInit(void) {
+ if(JBSigContainerKey) return;
+ JBSigContainerKey=JBStr("sigContainer");
+ JBSigSnapshotsKey=JBStr("sigSnapshots");
+ JBSigSuppressedKey=JBStr("sigSuppressed");
+}
+
+/* 启动时 dump 所有状态栏信号相关类，真机日志可确认实际类名 / 方法 / ivar */
+static void JBSigLogClasses(void) {
+ int count=objc_getClassList(NULL,0);
+ if(count<=0) return;
+ Class *classes=(Class *)malloc(sizeof(Class)*(size_t)count);
+ if(!classes) return;
+ count=objc_getClassList(classes,count);
+ for(int i=0;i<count;i++) {
+  Class cls=classes[i]; const char *name=class_getName(cls);
+  if(!name || !strstr(name,"Signal")) continue;
+  if(!(strstr(name,"StatusBar")||strstr(name,"Cellular"))) continue;
+  Class super=class_getSuperclass(cls);
+  BOOL view=super && [cls isSubclassOfClass:UIView.class];
+  BOOL active=class_getInstanceMethod(cls,JBSel("numberOfActiveBars"))!=NULL;
+  BOOL bars=class_getInstanceMethod(cls,JBSel("numberOfBars"))!=NULL;
+  BOOL layout=class_getInstanceMethod(cls,@selector(layoutSubviews))!=NULL;
+  BOOL setActive=class_getInstanceMethod(cls,JBSel("setNumberOfActiveBars:"))!=NULL;
+  JBLog("sigclass %s view=%d active=%d bars=%d setActive=%d layout=%d super=%s",
+        name,view,active,bars,setActive,layout,super?class_getName(super):"-");
+ }
+ free(classes);
+}
+
+/* 递归隐藏 host 上除我们 container 外的所有原生子层，快照 opacity 供恢复。
+ * snap 是 weakToStrong 的 NSMapTable（key=layer 弱引用，value=NSNumber 强引用），
+ * 与电池侧 JBReveal 用的快照同型，key 不要求 NSCopying。 */
+static void JBSigHideTree(CALayer *layer,CALayer *container,NSMapTable *snap) {
+ for(CALayer *sub in layer.sublayers) {
+  if(sub==container) continue;
+  [snap setObject:@(sub.opacity) forKey:sub];
+  sub.opacity=0.0f;
+  JBSigHideTree(sub,container,snap);
+ }
+}
+static void JBSigReveal(NSMutableDictionary *state) {
+ if(!state || ![state[JBSigSuppressedKey] boolValue]) return;
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ ((CALayer *)state[JBSigContainerKey]).hidden=YES;
+ NSMapTable *snap=state[JBSigSnapshotsKey];
+ for(CALayer *layer in snap.keyEnumerator) {
+  NSNumber *opacity=[snap objectForKey:layer];
+  if(layer && opacity) layer.opacity=opacity.floatValue;
+ }
+ state[JBSigSuppressedKey]=@NO;
+ [CATransaction commit];
+}
+static void JBSigRestore(UIView *host) {
+ JBSigKeysInit();
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBSigStateKey);
+ if(!state) return;
+ JBSigReveal(state);
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ [((CALayer *)state[JBSigContainerKey]) removeFromSuperlayer];
+ [CATransaction commit];
+ objc_setAssociatedObject(host,&JBSigStateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static BOOL JBSigBeginNative(UIView *host) {
+ if(!NSThread.isMainThread) return NO;
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBSigCallKey) unsignedIntegerValue];
+ [JBSigHosts addObject:host];
+ if(depth==0) JBSigReveal(objc_getAssociatedObject(host,&JBSigStateKey));
+ objc_setAssociatedObject(host,&JBSigCallKey,@(depth+1),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ return YES;
+}
+static void JBSigApply(UIView *host);
+static void JBSigApplyRetainedAdapter(void *context) {
+ UIView *host=(__bridge_transfer UIView *)context;
+ if(host) JBSigApply(host);
+}
+static void JBSigUpdate(UIView *host) {
+ if(NSThread.isMainThread) JBSigApply(host);
+ else dispatch_async_f(dispatch_get_main_queue(),(void *)CFBridgingRetain(host),JBSigApplyRetainedAdapter);
+}
+static void JBSigEndNative(UIView *host,BOOL tracked,BOOL completed) {
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBSigCallKey) unsignedIntegerValue];
+ if(tracked && depth) {
+  depth--;
+  if(depth) {objc_setAssociatedObject(host,&JBSigCallKey,@(depth),OBJC_ASSOCIATION_RETAIN_NONATOMIC);return;}
+  objc_setAssociatedObject(host,&JBSigCallKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ if(completed) JBSigUpdate(host);
+ else if(NSThread.isMainThread) JBSigRestore(host);
+}
+static void JBSigApply(UIView *host) {
+ if(![NSThread isMainThread]) return;
+ JBSigKeysInit();
+ [JBSigHosts addObject:host];
+ if([(NSNumber *)objc_getAssociatedObject(host,&JBSigCallKey) unsignedIntegerValue]) return;
+ NSString *logName=NSStringFromClass(host.class);
+ if(JBShouldLog([JBStr("sigenter/") stringByAppendingString:logName],6))
+  JBLog("sig apply %s enabled=%d window=%d statusbar=%d",object_getClassName(host),JBSigEnabled,host.window!=nil,JBIsStatusBar(host));
+ if(!JBSigEnabled || !host.window || !JBIsStatusBar(host)) {JBSigRestore(host);return;}
+ if(![host respondsToSelector:JBSel("numberOfActiveBars")] ||
+    ![host respondsToSelector:JBSel("numberOfBars")]) {JBSigRestore(host);return;}
+ long long active=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfActiveBars"));
+ long long total=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfBars"));
+ if(total<=0) total=4;
+ if(total>8) total=4;
+ if(active<0) active=0;
+ if(active>total) active=total;
+ double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
+ if(hostW<4.0 || hostH<4.0) {JBSigRestore(host);return;}
+ if(JBShouldLog([JBStr("sigok/") stringByAppendingString:logName],4))
+  JBLog("sig apply %s active=%lld total=%lld bounds=%.1fx%.1f style=%d -> draw",
+        object_getClassName(host),active,total,hostW,hostH,JBSigShape);
+
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBSigStateKey);
+ if(!state) {
+  state=[NSMutableDictionary dictionary];
+  state[JBSigSnapshotsKey]=[NSMapTable weakToStrongObjectsMapTable];
+  CALayer *container=[CALayer layer];
+  container.name=JBStr("JiboSignalIcon");
+  container.zPosition=10;
+  [host.layer addSublayer:container];
+  state[JBSigContainerKey]=container;
+  objc_setAssociatedObject(host,&JBSigStateKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ JBSigReveal(state);
+ CALayer *container=state[JBSigContainerKey];
+ NSMapTable *snap=state[JBSigSnapshotsKey];
+ [snap removeAllObjects];
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ JBSigHideTree(host.layer,container,snap);
+ state[JBSigSuppressedKey]=@YES;
+ container.hidden=NO;
+ double sc=JBPixelScale();
+ /* 轻微外扩给霓虹发光 / 电摩闪电留边；对称外扩不改变信号中心，也不会压到相邻 WiFi */
+ double padX=hostW*0.08, padY=hostH*0.16;
+ CGRect frame=CGRectMake(JBSnap(-padX,sc),JBSnap(-padY,sc),
+                         JBSnap(hostW+padX*2.0,sc),JBSnap(hostH+padY*2.0,sc));
+ container.frame=frame;
+ CGImageRef img=JBSignalCreateImage(JBSigShape,(int)active,(int)total,
+                                    CGRectGetWidth(frame),CGRectGetHeight(frame),sc);
+ if(img) {
+  container.contents=(__bridge id)img;
+  CGImageRelease(img);
+  container.contentsScale=sc;
+ }
+ [CATransaction commit];
+}
+
+typedef struct {Class cls; _Atomic(IMP) layout,window,active,traits;} JBSigHook;
+static JBSigHook JBSigHooks[2];
+
+static void JBSigRunVoid(UIView *s,SEL c,_Atomic(IMP)*slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBSigBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL))original)(s,c);completed=YES;}
+ @finally {JBSigEndNative(s,tracked,completed);}
+}
+static void JBSigRunBars(UIView *s,SEL c,long long v,_Atomic(IMP)*slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBSigBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL,long long))original)(s,c,v);completed=YES;}
+ @finally {JBSigEndNative(s,tracked,completed);}
+}
+static void JBSigRunTraits(UIView *s,SEL c,UITraitCollection *v,_Atomic(IMP)*slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBSigBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL,id))original)(s,c,v);completed=YES;}
+ @finally {JBSigEndNative(s,tracked,completed);}
+}
+static void JBSigLayout0(UIView *s,SEL c){JBSigRunVoid(s,c,&JBSigHooks[0].layout);}
+static void JBSigLayout1(UIView *s,SEL c){JBSigRunVoid(s,c,&JBSigHooks[1].layout);}
+static void JBSigWindow0(UIView *s,SEL c){JBSigRunVoid(s,c,&JBSigHooks[0].window);}
+static void JBSigWindow1(UIView *s,SEL c){JBSigRunVoid(s,c,&JBSigHooks[1].window);}
+static void JBSigActive0(UIView *s,SEL c,long long v){JBSigRunBars(s,c,v,&JBSigHooks[0].active);}
+static void JBSigActive1(UIView *s,SEL c,long long v){JBSigRunBars(s,c,v,&JBSigHooks[1].active);}
+static void JBSigTraits0(UIView *s,SEL c,UITraitCollection *v){JBSigRunTraits(s,c,v,&JBSigHooks[0].traits);}
+static void JBSigTraits1(UIView *s,SEL c,UITraitCollection *v){JBSigRunTraits(s,c,v,&JBSigHooks[1].traits);}
+
+static void JBSigInstall(void) {
+ const char *names[]={"_UIStatusBarCellularSignalView","_UIStatusBarSignalView"};
+ for(unsigned i=0;i<2;i++) {
+  if(JBSigHooks[i].cls) continue;
+  Class cls=objc_getClass(names[i]);
+  if(!cls || ![cls isSubclassOfClass:UIView.class]) {JBLog("sig install: candidate %s missing",names[i]);continue;}
+  BOOL related=NO;
+  for(unsigned j=0;j<2;j++) if(JBSigHooks[j].cls &&
+      ([cls isSubclassOfClass:JBSigHooks[j].cls] || [JBSigHooks[j].cls isSubclassOfClass:cls])) related=YES;
+  if(related) continue;
+  if(!JBSignature(cls,@selector(layoutSubviews),"v",NULL) ||
+     !JBSignature(cls,@selector(didMoveToWindow),"v",NULL) ||
+     !JBSignature(cls,JBSel("numberOfActiveBars"),"q",NULL) ||
+     !JBSignature(cls,JBSel("numberOfBars"),"q",NULL)) {
+   JBLog("sig install: %s rejected layout=%d window=%d active=%d bars=%d",names[i],
+     JBSignature(cls,@selector(layoutSubviews),"v",NULL),
+     JBSignature(cls,@selector(didMoveToWindow),"v",NULL),
+     JBSignature(cls,JBSel("numberOfActiveBars"),"q",NULL),
+     JBSignature(cls,JBSel("numberOfBars"),"q",NULL));
+   continue;
+  }
+  JBSigHooks[i].cls=cls;
+  JBLog("sig install: hooked %s",names[i]);
+  JBSwap(cls,@selector(layoutSubviews),i?(IMP)JBSigLayout1:(IMP)JBSigLayout0,&JBSigHooks[i].layout);
+  JBSwap(cls,@selector(didMoveToWindow),i?(IMP)JBSigWindow1:(IMP)JBSigWindow0,&JBSigHooks[i].window);
+  if(JBSignature(cls,JBSel("setNumberOfActiveBars:"),"v","q"))
+   JBSwap(cls,JBSel("setNumberOfActiveBars:"),i?(IMP)JBSigActive1:(IMP)JBSigActive0,&JBSigHooks[i].active);
+  if(JBSignature(cls,@selector(traitCollectionDidChange:),"v","@"))
+   JBSwap(cls,@selector(traitCollectionDidChange:),i?(IMP)JBSigTraits1:(IMP)JBSigTraits0,&JBSigHooks[i].traits);
+ }
+}
+
 static void JBInstall(void) {
  const char *names[]={"_UIBatteryView","STUIBatteryView"};
  for(unsigned i=0;i<2;i++) {
@@ -978,11 +1209,16 @@ static void JBInstall(void) {
   if(JBSignature(cls,@selector(traitCollectionDidChange:),"v","@"))
    JBSwap(cls,@selector(traitCollectionDidChange:),i?(IMP)JBTraits1:(IMP)JBTraits0,&JBHooks[i].traits);
  }
+ JBSigInstall();
 }
 static BOOL JBBoolPref(const char *key,BOOL fallback) {
  CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
  BOOL result=fallback;
- if(value) {if(CFGetTypeID(value)==CFBooleanGetTypeID()) result=CFBooleanGetValue(value);CFRelease(value);}
+ if(value) {
+  if(CFGetTypeID(value)==CFBooleanGetTypeID()) result=CFBooleanGetValue(value);
+  else if(CFGetTypeID(value)==CFNumberGetTypeID()) {long n=0; if(CFNumberGetValue((CFNumberRef)value,kCFNumberLongType,&n)) result=(n!=0);}
+  CFRelease(value);
+ }
  return result;
 }
 static double JBDoublePref(const char *key,double fallback) {
@@ -1067,8 +1303,14 @@ static void JBReload(void) {
  if(JBPercentDX>40.0) JBPercentDX=40.0;
  if(JBPercentDY<-40.0) JBPercentDY=-40.0;
  if(JBPercentDY>40.0) JBPercentDY=40.0;
+ JBSigEnabled=JBBoolPref("SignalEnabled",NO);
+ JBSigShape=JBIntPref("SignalShape",0);
+ if(JBSigShape<0) JBSigShape=0;
+ if(JBSigShape>=JB_SIGNAL_STYLE_COUNT) JBSigShape=JB_SIGNAL_STYLE_COUNT-1;
+ JBLog("reload signal enabled=%d shape=%d",(int)JBSigEnabled,JBSigShape);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
+ if(JBSigHosts) for(UIView *host in JBSigHosts.allObjects) {JBSigApply(host);[host setNeedsLayout];}
 }
 
 /* ---- 0.3.0 settings bridge ------------------------------------------------
@@ -1180,7 +1422,10 @@ static void JBLoadMain(void) {
  JBLog("==== load pid=%d",(int)getpid());
  JBKeysInit();JBDomainInit();
  JBLogClasses();
- JBHosts=[NSHashTable weakObjectsHashTable]; JBReload(); JBInstall(); JBStartSettingsBridge();
+ JBSigLogClasses();
+ JBHosts=[NSHashTable weakObjectsHashTable];
+ JBSigHosts=[NSHashTable weakObjectsHashTable];
+ JBReload(); JBInstall(); JBStartSettingsBridge();
  CFPropertyListRef diag=CFPreferencesCopyAppValue(JBCFStr("DiagBanner"),JBDomain);
  if(diag) {BOOL on=(CFGetTypeID(diag)==CFBooleanGetTypeID())&&CFBooleanGetValue(diag);CFRelease(diag);if(on) JBRunProbe();}
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,JBPreferencesChanged,JBChanged,NULL,CFNotificationSuspensionBehaviorDeliverImmediately);

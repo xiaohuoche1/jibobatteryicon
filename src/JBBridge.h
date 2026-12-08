@@ -9,6 +9,7 @@ extern "C" {
 int JBBridgeReadInt(const char *key, int fallback);
 double JBBridgeReadNumber(const char *key, double fallback);
 void JBBridgeWriteInt(const char *key, int value);
+void JBBridgeWriteBool(const char *key, int value);
 void JBBridgeWriteNumber(const char *key, double value);
 void JBBridgeCommit(void);
 void *JBBridgeControllerRaw(void);

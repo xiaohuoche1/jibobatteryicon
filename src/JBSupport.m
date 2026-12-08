@@ -368,6 +368,21 @@ void JBBridgeWriteInt(const char *key, int value) {
  JBSWriteInt(key,value);
 }
 
+/* 写真正的 CFBoolean：PSSwitchCell 与 SB 侧 JBBoolPref 都按布尔类型读取，
+ * 不能用 WriteInt 写整数 1（CFNumber 会被 JBBoolPref 当成非布尔而回退 NO）。 */
+void JBBridgeWriteBool(const char *key, int value) {
+ CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8);
+ CFStringRef domain=CFStringCreateWithCString(NULL,JBSDomain,kCFStringEncodingUTF8);
+ if(k && domain) {
+  CFBooleanRef b=value?kCFBooleanTrue:kCFBooleanFalse;
+  CFPreferencesSetAppValue(k,b,domain);
+  CFPreferencesAppSynchronize(domain);
+ }
+ if(k) CFRelease(k);
+ if(domain) CFRelease(domain);
+ JBSLog("write %s=%s",key,value?"true":"false");
+}
+
 void JBBridgeWriteNumber(const char *key, double value) {
  JBSWriteNumber(key,value);
 }

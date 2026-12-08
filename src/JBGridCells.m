@@ -22,6 +22,7 @@
 #include <stdio.h>
 
 #include "JBIconCore.h"
+#include "JBSignalDraw.h"
 #include "JBBridge.h"
 
 static const CGFloat JBThemePalette[9][3] = {
@@ -714,6 +715,102 @@ static void JBBuildShapeCard(id cell) {
     }
 }
 
+/* ---------------- 信号图标卡：五款蜂窝信号主题（单行五张，无分组标签） ----------------
+ * 与电池形状卡同一套卡片语言（灰底圆角 13 + 选中蓝框 + 右上蓝勾 + 下方名称），
+ * 区别只在卡内放 JBSignalDraw 渲染的满格 4/4 位图。后期加款超过 5 个时，
+ * 把 JBSignalTile 改成多行网格（参考 JBChipTile）即可，点击分发按 COUNT 自动扩展。 */
+
+static CGFloat JBSignalSide(CGSize size) {
+    CGFloat byWidth = (size.width - 28.0 - 4.0 * 7.0) / 5.0;
+    CGFloat byHeight = size.height - 12.0 - 15.0 - 12.0; /* 上下留白 + 名称行 */
+    CGFloat side = byWidth < byHeight ? byWidth : byHeight;
+    if (side < 12.0) side = 12.0;
+    return side;
+}
+
+static CGRect JBSignalTile(CGSize size, int index) {
+    CGFloat side = JBSignalSide(size);
+    CGFloat total = side * 5.0 + 4.0 * 7.0;
+    CGFloat x0 = (size.width - total) * 0.5;
+    CGFloat blockH = side + 2.0 + 15.0;
+    CGFloat y0 = (size.height - blockH) * 0.5;
+    if (y0 < 8.0) y0 = 8.0;
+    return CGRectMake(x0 + index * (side + 7.0), y0, side, side);
+}
+
+static void JBBuildSignalCard(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+
+    int current = JBBridgeReadInt("SignalShape", 0);
+    if (current < 0) current = 0;
+    if (current >= JB_SIGNAL_STYLE_COUNT) current = JB_SIGNAL_STYLE_COUNT - 1;
+
+    UIColor *blue = JBAccentBlue();
+    id screen = JBSend0(JBC("UIScreen"), "mainScreen");
+    double scale = screen ? ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale")) : 2.0;
+    if (scale < 1.0) scale = 2.0;
+
+    for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
+        CGRect frame = JBSignalTile(size, i);
+        CGFloat side = frame.size.width;
+        BOOL selected = (i == current);
+
+        id tile = JBViewNew("UIView", frame);
+        if (!tile) continue;
+        JBSendV1(tile, "setBackgroundColor:", JBColorWhite(0.949, 1.0));
+        id tileLayer = JBSend0(tile, "layer");
+        JBSendD(tileLayer, "setCornerRadius:", 13.0);
+        if (selected) {
+            JBSendD(tileLayer, "setBorderWidth:", 2.0);
+            CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(blue, sel_registerName("CGColor"));
+            ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tileLayer, sel_registerName("setBorderColor:"), cg);
+        }
+        JBSendV1(content, "addSubview:", tile);
+
+        /* 满格 4/4 缩略图：位图按 imageView 尺寸生成，JBSignalDraw 内部等比 fit，不变形 */
+        CGFloat imgW = side * 0.96;
+        CGFloat imgH = imgW / (120.0 / 96.0);
+        CGRect imgFrame = CGRectMake((side - imgW) * 0.5, (side - imgH) * 0.5, imgW, imgH);
+        id iv = JBViewNew("UIImageView", imgFrame);
+        if (iv) {
+            CGImageRef sig = JBSignalCreateImage(i, 4, 4, imgW, imgH, scale);
+            if (sig) {
+                id uiImage = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+                    (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), sig);
+                if (uiImage) JBSendV1(iv, "setImage:", uiImage);
+                CGImageRelease(sig);
+            }
+            JBSendV1(tile, "addSubview:", iv);
+        }
+
+        id label = JBLabel(JBSignalStyleName(i), side < 60 ? 9.5 : 10.5,
+                           selected ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.29, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(frame.origin.x - 8, CGRectGetMaxY(frame) + 2,
+                                         side + 16, 15));
+            JBSendV1(content, "addSubview:", label);
+        }
+
+        if (selected) {
+            CGFloat d = side * 0.26;
+            id badge = JBViewNew("UIView", CGRectMake(CGRectGetMaxX(frame) - d - 4,
+                                                      frame.origin.y + 4, d, d));
+            if (badge) {
+                JBSendV1(badge, "setBackgroundColor:", blue);
+                JBSendD(JBSend0(badge, "layer"), "setCornerRadius:", d * 0.5);
+                JBSendV1(content, "addSubview:", badge);
+                id check = JBLabel("✓", d * 0.72, JBColorWhite(1.0, 1.0), YES, 1);
+                if (check) {
+                    JBSetFrame(check, CGRectMake(0, 0, d, d));
+                    JBSendV1(badge, "addSubview:", check);
+                }
+            }
+        }
+    }
+}
+
 /* ---------------- 胶囊单选题（转圈时机 / 转动方式） ---------------- */
 
 static CGRect JBPillRect(CGSize size, int index, int count) {
@@ -833,6 +930,20 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
+    if (JBEq(kind, "signal")) {
+        for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
+            CGRect tile = JBSignalTile(size, i);
+            if (!CGRectContainsPoint(CGRectInset(tile, -5, -5), p)) continue;
+            JBBridgeWriteInt("SignalShape", i);
+            JBBridgeWriteBool("SignalEnabled", 1);
+            JBBridgeLog("grid tap signal -> %d", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            return;
+        }
+        return;
+    }
+
     if (JBEq(kind, "color")) {
         BOOL isColor = JBEq(kind, "color");
         int count = isColor ? 9 : 20;
@@ -911,6 +1022,7 @@ static void JBRebuild(id cell) {
     if (!kind) return;
 
     if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
+    else if (JBEq(kind, "signal")) JBBuildSignalCard(cell);
     else if (JBEq(kind, "color")) JBBuildChips(cell);
     else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
