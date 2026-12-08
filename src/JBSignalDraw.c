@@ -44,8 +44,17 @@ static void sigStrokeRGB(CGContextRef c, double r, double g, double b, double a)
     CGContextSetRGBStrokeColor(c, r, g, b, a);
 }
 
-/* 把圆角矩形路径追加到当前 path（不绘制） */
+/* 把圆角矩形路径追加到当前 path（不绘制）。
+ * 真机崩溃教训（iOS16.5 Preferences SIGABRT，CGPathAddRoundedRect 断言）：
+ * CoreGraphics 要求 2*cornerWidth<=rect.width 且 2*cornerHeight<=rect.height，
+ * 尺寸为负/NaN 或半径超过短边一半都会 _CGHandleAssert→abort。
+ * 这里统一做合法性校验并把半径 clamp 到短边一半，保证任何调用点（含后期新增款式）都安全。 */
 static void sigAddRoundRect(CGContextRef c, double x, double y, double w, double h, double r) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(r)) return;
+    if (w <= 0.0 || h <= 0.0) return;
+    if (r < 0.0) r = 0.0;
+    double maxR = (w < h ? w : h) * 0.5;
+    if (r > maxR) r = maxR;
     CGMutablePathRef p = CGPathCreateMutable();
     CGPathAddRoundedRect(p, NULL, CGRectMake(x, y, w, h), r, r);
     CGContextAddPath(c, p);
@@ -134,7 +143,9 @@ static void sigDrawNeon(CGContextRef c, int activeBars) {
         double hx = x + (SIG_BW - hw) * 0.5;
         double hy = y + 3.0;
         double hh = h * 0.30;
-        sigFillRoundRect(c, hx, hy, hw, hh, hw * 0.5, 1.0, 1.0, 1.0, 95.0/255.0);
+        double hr = hw * 0.5;
+        if (hr > hh * 0.5) hr = hh * 0.5; /* 矮条高光半径不超过其高度一半，与 Pillow 自动 clamp 后一致 */
+        sigFillRoundRect(c, hx, hy, hw, hh, hr, 1.0, 1.0, 1.0, 95.0/255.0);
         CGContextRestoreGState(c);
 
         CGContextRestoreGState(c);
