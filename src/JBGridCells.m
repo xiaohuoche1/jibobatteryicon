@@ -1,0 +1,1076 @@
+/* 1.0.30 图形化设置页（只在 Preferences 进程里跑）
+ *
+ * 三条铁律，全是被真机崩溃教出来的：
+ * ① 不定义任何 @interface/@implementation：设置页 dylib 的 arm64e 切片是
+ *    Linux clang 的旧 ABI，镜像里带 ObjC 类数据会在 dlopen→map_images→readClass
+ *    阶段 SIGBUS(0x105)。类一律 objc_allocateClassPair 运行时建。
+ * ② 不用任何 ObjC 字面量：@"..." 与 @[...] 在本工具链产物里 isa 修不好，
+ *    一旦对它发消息就 SIGBUS（三次崩溃故障地址都是同一个 0xdac11950）。
+ *    字符串一律 CFStringCreateWithCString，消息一律 sel_registerName + objc_msgSend。
+ * ③ 不用 block。
+ *
+ * 绘制方式：不靠自定义 cell 类（PSListController 在 iOS 16.5 上不实例化它），
+ * 而是钩 cellForRow 拿到真 cell，把子视图铺到它的 contentView 上。
+ */
+
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <math.h>
+#include <string.h>
+#include <stdio.h>
+
+#include "JBIconCore.h"
+#include "JBBridge.h"
+
+static const CGFloat JBThemePalette[9][3] = {
+    {0.180, 0.810, 0.340}, {0.302, 0.878, 0.561}, {0.353, 0.784, 0.980},
+    {1.000, 0.690, 0.227}, {0.690, 0.549, 1.000}, {0.960, 0.310, 0.150},
+    {0.062, 0.062, 0.072}, {0.640, 0.670, 0.720}, {0.980, 0.630, 0.720}
+};
+
+static const char *JBShapeNameUTF8[35] = {"骨形", "胶囊", "圆角方", "心形", "糖果",
+                                          "火麒麟", "雷神 M4A1", "幻神 M200", "沙鹰", "军铲",
+                                          "东风-5B", "东风-41", "东风-17", "东风-26", "东风-100",
+                                          "歼-20", "歼-16", "歼-10C", "歼-35", "歼-15",
+                                          "055 大驱", "福建舰", "075 两攻", "094 潜艇", "022 艇",
+                                          "笑脸", "眨眼", "爱心眼", "墨镜", "困困",
+                                          "黑骑士", "九号", "小牛", "极核", "雅迪"};
+/* 形状卡七个分组，每组分五个 */
+static const char *JBGroupNameUTF8[7] = {"几何", "可爱", "穿越火线", "东风", "战机", "海军", "外卖车"};
+static const char *JBSpinWhenName[5] = {"常亮", "仅充电时", "仅低电量", "充满脉冲", "关闭"};
+static const char *JBSpinAxisName[2] = {"3D 翻面", "平面自转"};
+static const char *JBThemeNameUTF8[9] = {"经典绿", "薄荷绿", "冰川蓝", "琥珀橙", "葡萄紫",
+                                        "熔岩", "曜石黑", "钛银灰", "樱花粉"};
+static const int JBShapeIDs[35] = {
+    0, 1, 2, 3, 4,          /* 几何 */
+    25, 26, 27, 28, 29,     /* 可爱 */
+    5, 6, 7, 8, 9,          /* 穿越火线 */
+    10, 11, 12, 13, 14,     /* 东风 */
+    15, 16, 17, 18, 19,     /* 战机 */
+    20, 21, 22, 23, 24,     /* 海军 */
+    30, 31, 32, 33, 34      /* 外卖车 */
+};
+
+static int JBLogBudget = 40;
+
+/* ---------------- 无字面量的消息层 ---------------- */
+
+static Class JBC(const char *name) { return objc_getClass(name); }
+
+static id JBSend0(id obj, const char *sel) {
+    if (!obj) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
+}
+
+static id JBSend1(id obj, const char *sel, id arg) {
+    if (!obj) return nil;
+    return ((id (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName(sel), arg);
+}
+
+static void JBSendV1(id obj, const char *sel, id arg) {
+    if (!obj) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName(sel), arg);
+}
+
+static void JBSendD(id obj, const char *sel, double v) {
+    if (!obj) return;
+    ((void (*)(id, SEL, double))objc_msgSend)(obj, sel_registerName(sel), v);
+}
+
+static void JBSendI(id obj, const char *sel, long v) {
+    if (!obj) return;
+    ((void (*)(id, SEL, long))objc_msgSend)(obj, sel_registerName(sel), v);
+}
+
+static BOOL JBResponds(id obj, const char *sel) {
+    if (!obj) return NO;
+    return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(obj, sel_registerName("respondsToSelector:"),
+                                                  sel_registerName(sel));
+}
+
+/* CFString → NSString（NSCFString 是系统类，发消息安全） */
+static NSString *JBS(const char *utf8) {
+    if (!utf8) return nil;
+    CFStringRef cf = CFStringCreateWithCString(NULL, utf8, kCFStringEncodingUTF8);
+    if (!cf) return nil;
+    NSString *str = (__bridge NSString *)cf;
+    JBSend0(str, "autorelease");
+    return str;
+}
+
+static BOOL JBEq(const char *a, const char *b) {
+    return a && b && strcmp(a, b) == 0;
+}
+
+/* ---------------- 颜色 / 视图 ---------------- */
+
+static UIColor *JBColorRGBA(double r, double g, double b, double a) {
+    return ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(
+        (id)JBC("UIColor"), sel_registerName("colorWithRed:green:blue:alpha:"), r, g, b, a);
+}
+
+static UIColor *JBColorWhite(double w, double a) {
+    return ((id (*)(id, SEL, double, double))objc_msgSend)(
+        (id)JBC("UIColor"), sel_registerName("colorWithWhite:alpha:"), w, a);
+}
+
+static UIColor *JBAccentBlue(void) { return JBColorRGBA(0.0, 0.478, 1.0, 1.0); }
+
+static id JBViewNew(const char *cls, CGRect frame) {
+    Class c = JBC(cls);
+    if (!c) return nil;
+    id obj = JBSend0((id)c, "alloc");
+    if (!obj) return nil;
+    return ((id (*)(id, SEL, CGRect))objc_msgSend)(obj, sel_registerName("initWithFrame:"), frame);
+}
+
+static id JBLabel(const char *text, CGFloat size, UIColor *color, BOOL bold, long align) {
+    id label = JBViewNew("UILabel", CGRectZero);
+    if (!label) return nil;
+    JBSendV1(label, "setText:", JBS(text));
+    id font = ((id (*)(id, SEL, double))objc_msgSend)(
+        (id)JBC("UIFont"),
+        sel_registerName(bold ? "boldSystemFontOfSize:" : "systemFontOfSize:"), size);
+    JBSendV1(label, "setFont:", font);
+    JBSendV1(label, "setTextColor:", color);
+    JBSendI(label, "setTextAlignment:", align);
+    JBSendV1(label, "setBackgroundColor:", JBColorWhite(1.0, 0.0));
+    JBSendI(label, "setLineBreakMode:", 4 /* TruncatingTail */);
+    return label;
+}
+
+static void JBSetFrame(id view, CGRect frame) {
+    if (!view) return;
+    ((void (*)(id, SEL, CGRect))objc_msgSend)(view, sel_registerName("setFrame:"), frame);
+}
+
+static CGSize JBBoundsSize(id view) {
+    return ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_registerName("bounds")).size;
+}
+
+/* ---------------- specifier 读取 ---------------- */
+
+static id JBGetSpec(id cell) {
+    if (!cell) return nil;
+    if (!JBResponds(cell, "specifier")) return nil;
+    return JBSend0(cell, "specifier");
+}
+
+static id JBProp(id cell, const char *key) {
+    id spec = JBGetSpec(cell);
+    if (!spec || !JBResponds(spec, "propertyForKey:")) return nil;
+    return JBSend1(spec, "propertyForKey:", JBS(key));
+}
+
+static const char *JBPropText(id cell, const char *key) {
+    id value = JBProp(cell, key);
+    if (!value || !JBResponds(value, "UTF8String")) return NULL;
+    return ((const char *(*)(id, SEL))objc_msgSend)(value, sel_registerName("UTF8String"));
+}
+
+static const char *JBKind(id cell) { return JBPropText(cell, "jbKind"); }
+
+static const char *JBTitleText(id cell) {
+    const char *title = JBPropText(cell, "jbTitle");
+    if (!title) title = JBPropText(cell, "label");
+    return title;
+}
+
+static char JBBoxKey;
+
+/* 画布尺寸：优先容器，其次 cell，最后给个兜底 */
+static CGSize JBContentSize(id cell) {
+    id box = objc_getAssociatedObject(cell, &JBBoxKey);
+    CGSize s = box ? JBBoundsSize(box) : CGSizeZero;
+    if (s.width < 40.0 || s.height < 10.0) {
+        CGSize c = JBBoundsSize(cell);
+        if (c.width >= 40.0) s = c;
+    }
+    if (s.width < 40.0) s.width = 320.0;
+    if (s.height < 10.0) s.height = 178.0;
+    return s;
+}
+
+/* ---------------- 形状路径 ---------------- */
+
+static CGPathRef JBCreateUnitPath(int shape) {
+    size_t count = 0;
+    const JBPathStep *steps = JBIconShapeSteps(shape, &count);
+    if (!steps || count == 0) return NULL;
+    CGMutablePathRef path = CGPathCreateMutable();
+    for (size_t i = 0; i < count; i++) {
+        const JBPathStep *s = &steps[i];
+        switch (s->op) {
+            case 'M': CGPathMoveToPoint(path, NULL, s->p[0], s->p[1]); break;
+            case 'L': CGPathAddLineToPoint(path, NULL, s->p[0], s->p[1]); break;
+            case 'C': CGPathAddCurveToPoint(path, NULL, s->p[0], s->p[1], s->p[2],
+                                            s->p[3], s->p[4], s->p[5]); break;
+            case 'Z': CGPathCloseSubpath(path); break;
+            default: break;
+        }
+    }
+    return path;
+}
+
+static CGPathRef JBCreateFittedPath(int shape, CGRect box) {
+    CGPathRef unit = JBCreateUnitPath(shape);
+    if (!unit) return NULL;
+    CGRect bb = CGPathGetPathBoundingBox(unit);
+    if (bb.size.width <= 0.01 || bb.size.height <= 0.01) { CGPathRelease(unit); return NULL; }
+    CGFloat s = fmin(box.size.width / bb.size.width, box.size.height / bb.size.height);
+    if (!isfinite(s) || s <= 0) { CGPathRelease(unit); return NULL; }
+    CGAffineTransform t = CGAffineTransformMakeScale(s, s);
+    t.tx = box.origin.x + (box.size.width - bb.size.width * s) * 0.5 - bb.origin.x * s;
+    t.ty = box.origin.y + (box.size.height - bb.size.height * s) * 0.5 - bb.origin.y * s;
+    CGPathRef fit = CGPathCreateCopyByTransformingPath(unit, &t);
+    CGPathRelease(unit);
+    return fit;
+}
+
+/* ---------------- 布局（点击判定与绘制共用） ---------------- */
+
+static CGFloat JBChipLayout(BOOL isColor, CGSize size, CGFloat *originX, CGFloat *originY) {
+    const CGFloat gap = 7.0, padTop = 8.0, labelH = 15.0, rowGap = 4.0;
+    int rows = isColor ? 2 : 4;
+    int cols = 5;
+    CGFloat byWidth = (size.width - 2 * 14.0 - (cols - 1) * gap) / (CGFloat)cols;
+    CGFloat byHeight = (size.height - 2 * padTop - rows * labelH - (rows - 1) * rowGap - 6) / rows;
+    CGFloat side = fmin(byWidth, byHeight);
+    if (side < 12) side = 12;
+    CGFloat totalW = cols * side + (cols - 1) * gap;
+    CGFloat blockH = rows * side + rows * labelH + (rows - 1) * rowGap;
+    if (originX) *originX = (size.width - totalW) * 0.5;
+    if (originY) *originY = (size.height - blockH) * 0.5;
+    return side;
+}
+
+static CGRect JBChipTile(BOOL isColor, CGSize size, int index, int total) {
+    const CGFloat gap = 7.0, labelH = 15.0, rowGap = 4.0;
+    CGFloat x0 = 0, y0 = 0;
+    CGFloat side = JBChipLayout(isColor, size, &x0, &y0);
+    const int cols = 5;
+    int r = index / cols, c = index % cols;
+    int rowCount = total - r * cols;
+    if (rowCount > cols) rowCount = cols;
+    if (rowCount < 1) rowCount = 1;
+    CGFloat rowW = rowCount * side + (rowCount - 1) * gap;
+    CGFloat rowX = x0 + (cols * side + (cols - 1) * gap - rowW) * 0.5;
+    return CGRectMake(rowX + c * (side + gap), y0 + r * (side + labelH + rowGap), side, side);
+}
+
+static CGRect JBStepperBox(CGSize size) {
+    const CGFloat w = 118, h = 30;
+    return CGRectMake(size.width - w - 16, (size.height - h) * 0.5, w, h);
+}
+
+/* ---------------- 数值读写 ---------------- */
+
+static const char *JBStepperKey(const char *kind) {
+    if (JBEq(kind, "font")) return "FontCap";
+    if (JBEq(kind, "offsetX")) return "OffsetX";
+    if (JBEq(kind, "offsetY")) return "OffsetY";
+    if (JBEq(kind, "spinSpeed")) return "SpinSeconds";
+    return "";
+}
+
+static double JBStepperValue(const char *kind) {
+    if (JBEq(kind, "font")) return JBBridgeReadNumber("FontCap", 8.9);
+    if (JBEq(kind, "offsetX")) return JBBridgeReadNumber("OffsetX", 0);
+    if (JBEq(kind, "offsetY")) return JBBridgeReadNumber("OffsetY", 4.3);
+    if (JBEq(kind, "spinSpeed")) return JBBridgeReadNumber("SpinSeconds", 3.0);
+    return 0;
+}
+
+static void JBStepperApply(const char *kind, double value) {
+    if (JBEq(kind, "font")) {
+        if (value < 7.5) value = 7.5;
+        if (value > 9.5) value = 9.5;
+    } else if (JBEq(kind, "spinSpeed")) {
+        if (value < 0.8) value = 0.8;
+        if (value > 8.0) value = 8.0;
+    } else {
+        if (value < -40) value = -40;
+        if (value > 40) value = 40;
+    }
+    JBBridgeWriteNumber(JBStepperKey(kind), value);
+    JBBridgeCommit();
+}
+
+/* ---------------- 子视图构建 ---------------- */
+
+static CGPathRef JBCreateFittedFacePath(int shape, CGRect box) {
+    size_t count = 0;
+    const JBPathStep *steps = JBIconShapeFaceSteps(shape, &count);
+    if (!steps || count == 0) return NULL;
+    CGMutablePathRef unit = CGPathCreateMutable();
+    for (size_t i = 0; i < count; i++) {
+        const JBPathStep *st = &steps[i];
+        switch (st->op) {
+            case 'M': CGPathMoveToPoint(unit, NULL, st->p[0], st->p[1]); break;
+            case 'L': CGPathAddLineToPoint(unit, NULL, st->p[0], st->p[1]); break;
+            case 'C': CGPathAddCurveToPoint(unit, NULL, st->p[0], st->p[1], st->p[2],
+                                            st->p[3], st->p[4], st->p[5]); break;
+            case 'Z': CGPathCloseSubpath(unit); break;
+            default: break;
+        }
+    }
+    /* 五官必须和机身用同一套适配变换：按整机剪影（含电池头）的包围盒算缩放/居中，
+       不能按五官自身包围盒单独 fit，否则眼睛和嘴会错位、放大。 */
+    size_t bodyCount = 0;
+    const JBPathStep *bodySteps = JBIconShapeSteps(shape, &bodyCount);
+    CGMutablePathRef bodyUnit = CGPathCreateMutable();
+    for (size_t i = 0; i < bodyCount; i++) {
+        const JBPathStep *st = &bodySteps[i];
+        switch (st->op) {
+            case 'M': CGPathMoveToPoint(bodyUnit, NULL, st->p[0], st->p[1]); break;
+            case 'L': CGPathAddLineToPoint(bodyUnit, NULL, st->p[0], st->p[1]); break;
+            case 'C': CGPathAddCurveToPoint(bodyUnit, NULL, st->p[0], st->p[1], st->p[2],
+                                            st->p[3], st->p[4], st->p[5]); break;
+            case 'Z': CGPathCloseSubpath(bodyUnit); break;
+            default: break;
+        }
+    }
+    CGRect bb = CGPathGetPathBoundingBox(bodyUnit);
+    CGPathRelease(bodyUnit);
+    if (bb.size.width <= 0.01 || bb.size.height <= 0.01) { CGPathRelease(unit); return NULL; }
+    CGFloat sc = fmin(box.size.width / bb.size.width, box.size.height / bb.size.height);
+    if (!isfinite(sc) || sc <= 0) { CGPathRelease(unit); return NULL; }
+    CGAffineTransform t = CGAffineTransformMakeScale(sc, sc);
+    t.tx = box.origin.x + (box.size.width - bb.size.width * sc) * 0.5 - bb.origin.x * sc;
+    t.ty = box.origin.y + (box.size.height - bb.size.height * sc) * 0.5 - bb.origin.y * sc;
+    CGPathRef fit = CGPathCreateCopyByTransformingPath(unit, &t);
+    CGPathRelease(unit);
+    return fit;
+}
+
+static void JBAddFaceLayer(id tile, int shape, UIColor *ink, CGFloat inset) {
+    CGRect box = CGRectInset(CGRectMake(0, 0, JBBoundsSize(tile).width, JBBoundsSize(tile).height),
+                             inset, inset);
+    CGPathRef path = JBCreateFittedFacePath(shape, box);
+    if (!path) return;
+    id layer = JBSend0((id)JBC("CAShapeLayer"), "layer");
+    if (!layer) { CGPathRelease(path); return; }
+    ((void (*)(id, SEL, CGPathRef))objc_msgSend)(layer, sel_registerName("setPath:"), path);
+    CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(ink, sel_registerName("CGColor"));
+    ((void (*)(id, SEL, CGColorRef))objc_msgSend)(layer, sel_registerName("setFillColor:"), cg);
+    JBSendV1(layer, "setFillRule:", JBS("nonzero"));
+    JBSendV1(JBSend0(tile, "layer"), "addSublayer:", layer);
+    CGPathRelease(path);
+}
+
+static void JBAddShapeLayer(id tile, int shape, UIColor *ink, CGFloat inset) {
+    CGRect box = CGRectInset(CGRectMake(0, 0, JBBoundsSize(tile).width, JBBoundsSize(tile).height),
+                             inset, inset);
+    CGPathRef path = JBCreateFittedPath(shape, box);
+    if (!path) return;
+    id layer = JBSend0((id)JBC("CAShapeLayer"), "layer");
+    if (!layer) { CGPathRelease(path); return; }
+    ((void (*)(id, SEL, CGPathRef))objc_msgSend)(layer, sel_registerName("setPath:"), path);
+    CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(ink, sel_registerName("CGColor"));
+    ((void (*)(id, SEL, CGColorRef))objc_msgSend)(layer, sel_registerName("setFillColor:"), cg);
+    JBSendV1(layer, "setFillRule:", JBS("nonzero"));
+    JBSendV1(JBSend0(tile, "layer"), "addSublayer:", layer);
+    CGPathRelease(path);
+}
+
+static void JBBuildChips(id cell) {
+    const char *kind = JBKind(cell);
+    BOOL isColor = JBEq(kind, "color");
+    int count = isColor ? 9 : 20;
+    const CGFloat labelH = 15.0;
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+
+    int currentShape = JBBridgeReadInt("IconShape", 0);
+    int currentTheme = JBBridgeReadInt("Theme", 0);
+    if (currentShape < 0) currentShape = 0;
+    if (currentShape > JB_SHAPE_MAX) currentShape = JB_SHAPE_MAX;
+    if (currentTheme < 0) currentTheme = 0;
+    if (currentTheme > 8) currentTheme = 8;
+
+    UIColor *geoFill = JBColorRGBA(JBThemePalette[currentTheme][0], JBThemePalette[currentTheme][1],
+                                   JBThemePalette[currentTheme][2], 1.0);
+    UIColor *blue = JBAccentBlue();
+
+    for (int i = 0; i < count; i++) {
+        CGRect tileFrame = JBChipTile(isColor, size, i, count);
+        CGFloat side = tileFrame.size.width;
+        UIColor *fillColor;
+        UIColor *inkColor;
+        const char *name;
+        BOOL selected;
+        int shape;
+
+        if (isColor) {
+            const CGFloat *rgb = JBThemePalette[i];
+            fillColor = JBColorRGBA(rgb[0], rgb[1], rgb[2], 0.12);
+            inkColor = JBColorRGBA(rgb[0], rgb[1], rgb[2], 1.0);
+            name = (i >= 0 && i < 9) ? JBThemeNameUTF8[i] : "";
+            selected = (i == currentTheme);
+            shape = 0;
+        } else {
+            shape = JBShapeIDs[i];
+            double sr = 0, sg = 0, sb = 0;
+            BOOL signature = JBIconShapeRGB(shape, &sr, &sg, &sb) ? YES : NO;
+            fillColor = JBColorWhite(0.949, 1.0);
+            inkColor = signature ? JBColorRGBA(sr, sg, sb, 1.0) : geoFill;
+            name = JBShapeNameUTF8[shape];
+            selected = (shape == currentShape);
+        }
+
+        id tile = JBViewNew("UIView", tileFrame);
+        if (!tile) continue;
+        JBSendV1(tile, "setBackgroundColor:", fillColor);
+        id tileLayer = JBSend0(tile, "layer");
+        JBSendD(tileLayer, "setCornerRadius:", 13.0);
+        if (selected) {
+            JBSendD(tileLayer, "setBorderWidth:", 2.0);
+            CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(blue, sel_registerName("CGColor"));
+            ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tileLayer, sel_registerName("setBorderColor:"), cg);
+        }
+        JBSendV1(content, "addSubview:", tile);
+
+        if (isColor) {
+            id dot = JBViewNew("UIView", CGRectInset(CGRectMake(0, 0, side, side), 9, 9));
+            if (dot) {
+                JBSendV1(dot, "setBackgroundColor:", inkColor);
+                JBSendD(JBSend0(dot, "layer"), "setCornerRadius:", (side - 18) * 0.5);
+                JBSendV1(tile, "addSubview:", dot);
+            }
+        } else {
+            JBAddShapeLayer(tile, shape, inkColor, 4.0);
+            id num = JBLabel("73%", side < 60 ? 8.5 : 10.0, JBColorWhite(1.0, 1.0), YES, 1);
+            if (num) {
+                JBSetFrame(num, CGRectMake(0, side * 0.5 - 7, side, 14));
+                JBSendV1(tile, "addSubview:", num);
+            }
+        }
+
+        id label = JBLabel(name, side < 60 ? 10.0 : 10.5,
+                           selected ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.29, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(tileFrame.origin.x - 6, CGRectGetMaxY(tileFrame) + 2,
+                                         side + 12, labelH));
+            JBSendV1(content, "addSubview:", label);
+        }
+
+        if (selected) {
+            CGFloat d = side * 0.26;
+            id badge = JBViewNew("UIView", CGRectMake(CGRectGetMaxX(tileFrame) - d - 4,
+                                                      tileFrame.origin.y + 4, d, d));
+            if (badge) {
+                JBSendV1(badge, "setBackgroundColor:", blue);
+                JBSendD(JBSend0(badge, "layer"), "setCornerRadius:", d * 0.5);
+                JBSendV1(content, "addSubview:", badge);
+                id check = JBLabel("✓", d * 0.72, JBColorWhite(1.0, 1.0), YES, 1);
+                if (check) {
+                    JBSetFrame(check, CGRectMake(0, 0, d, d));
+                    JBSendV1(badge, "addSubview:", check);
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- 描边三选一（一排三块，画真实电池轮廓示意） ---------------- */
+
+static void JBStrokeLayout(CGSize size, CGFloat *originX, CGFloat *side) {
+    const CGFloat gap = 12.0, labelH = 15.0, pad = 16.0;
+    CGFloat s = (size.width - pad * 2 - gap * 2) / 3.0;
+    CGFloat maxSide = size.height - labelH - 12.0;
+    if (s > maxSide) s = maxSide;
+    if (s < 30.0) s = 30.0;
+    *side = s;
+    *originX = (size.width - (s * 3.0 + gap * 2.0)) * 0.5;
+}
+
+static CGRect JBStrokeTile(CGSize size, int index) {
+    CGFloat x0 = 0, side = 0;
+    JBStrokeLayout(size, &x0, &side);
+    CGFloat y0 = (size.height - side - 15.0) * 0.5;
+    return CGRectMake(x0 + index * (side + 12.0), y0, side, side);
+}
+
+/* 用给定线宽画电池轮廓：圆角主体 + 右侧小凸起 */
+static void JBAddStrokeSample(id tile, CGFloat lineWidth, UIColor *ink) {
+    CGSize s = JBBoundsSize(tile);
+    if (s.width < 20.0 || s.height < 20.0) return;
+    CGFloat bw = s.width - 24.0 - 5.0;
+    CGFloat bh = (s.height - 26.0) * 0.56;
+    if (bw < 10.0 || bh < 8.0) return;
+    CGRect body = CGRectMake(12.0, (s.height - bh) * 0.5, bw, bh);
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRoundedRect(path, NULL, body, 5.0, 5.0);
+    CGFloat nubH = body.size.height * 0.30;
+    CGRect nub = CGRectMake(CGRectGetMaxX(body) + lineWidth * 0.55,
+                            CGRectGetMidY(body) - nubH * 0.5, 4.0, nubH);
+    CGPathAddRoundedRect(path, NULL, nub, 1.5, 1.5);
+
+    id layer = JBSend0((id)JBC("CAShapeLayer"), "layer");
+    if (!layer) { CGPathRelease(path); return; }
+    ((void (*)(id, SEL, CGPathRef))objc_msgSend)(layer, sel_registerName("setPath:"), path);
+    JBSendD(layer, "setLineWidth:", lineWidth);
+    id clear = JBSend0((id)JBC("UIColor"), "clearColor");
+    if (clear) {
+        CGColorRef cgc = ((CGColorRef (*)(id, SEL))objc_msgSend)(clear, sel_registerName("CGColor"));
+        ((void (*)(id, SEL, CGColorRef))objc_msgSend)(layer, sel_registerName("setFillColor:"), cgc);
+    }
+    CGColorRef inkc = ((CGColorRef (*)(id, SEL))objc_msgSend)(ink, sel_registerName("CGColor"));
+    ((void (*)(id, SEL, CGColorRef))objc_msgSend)(layer, sel_registerName("setStrokeColor:"), inkc);
+    JBSendV1(JBSend0(tile, "layer"), "addSublayer:", layer);
+    CGPathRelease(path);
+}
+
+static void JBBuildStroke(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+
+    int current = JBBridgeReadInt("StrokeWeight", 1);
+    if (current < 0) current = 0;
+    if (current > 2) current = 2;
+    int theme = JBBridgeReadInt("Theme", 0);
+    if (theme < 0) theme = 0;
+    if (theme > 4) theme = 4;
+
+    static const char *names[3] = {"细", "标准", "粗"};
+    static const CGFloat widths[3] = {1.0, 2.2, 3.8};
+    UIColor *ink = JBColorRGBA(JBThemePalette[theme][0], JBThemePalette[theme][1],
+                               JBThemePalette[theme][2], 1.0);
+    UIColor *blue = JBAccentBlue();
+
+    for (int i = 0; i < 3; i++) {
+        CGRect frame = JBStrokeTile(size, i);
+        CGFloat side = frame.size.width;
+        BOOL selected = (i == current);
+
+        id tile = JBViewNew("UIView", frame);
+        if (!tile) continue;
+        JBSendV1(tile, "setBackgroundColor:", JBColorWhite(0.949, 1.0));
+        id tl = JBSend0(tile, "layer");
+        JBSendD(tl, "setCornerRadius:", 13.0);
+        if (selected) {
+            JBSendD(tl, "setBorderWidth:", 2.0);
+            CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(blue, sel_registerName("CGColor"));
+            ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tl, sel_registerName("setBorderColor:"), cg);
+        }
+        JBSendV1(content, "addSubview:", tile);
+        JBAddStrokeSample(tile, widths[i], ink);
+
+        id label = JBLabel(names[i], side < 60 ? 10.0 : 11.0,
+                           selected ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.29, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(frame.origin.x - 6, CGRectGetMaxY(frame) + 2, side + 12, 15));
+            JBSendV1(content, "addSubview:", label);
+        }
+
+        if (selected) {
+            CGFloat d = side * 0.26;
+            id badge = JBViewNew("UIView", CGRectMake(CGRectGetMaxX(frame) - d - 4,
+                                                      frame.origin.y + 4, d, d));
+            if (badge) {
+                JBSendV1(badge, "setBackgroundColor:", blue);
+                JBSendD(JBSend0(badge, "layer"), "setCornerRadius:", d * 0.5);
+                JBSendV1(content, "addSubview:", badge);
+                id check = JBLabel("✓", d * 0.72, JBColorWhite(1.0, 1.0), YES, 1);
+                if (check) {
+                    JBSetFrame(check, CGRectMake(0, 0, d, d));
+                    JBSendV1(badge, "addSubview:", check);
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- 形状卡：五个分组标签 + 一组五块 ---------------- */
+
+static const CGFloat JBTabH = 26.0, JBTabGap = 6.0, JBTabPad = 12.0, JBTabTop = 8.0;
+
+static CGRect JBTabRect(CGSize size, int index) {
+    int groups = JB_SHAPE_GROUPS;
+    CGFloat pad = groups > 5 ? 8.0 : JBTabPad;
+    CGFloat gap = groups > 5 ? 4.0 : JBTabGap;
+    CGFloat w = (size.width - pad * 2.0 - gap * (groups - 1)) / groups;
+    return CGRectMake(pad + index * (w + gap), JBTabTop, w, JBTabH);
+}
+
+static CGFloat JBShapeSide(CGSize size) {
+    CGFloat byWidth = (size.width - 28.0 - 4.0 * 7.0) / 5.0;
+    CGFloat top = JBTabTop + JBTabH + 10.0;
+    CGFloat byHeight = size.height - top - 15.0 - 8.0;
+    CGFloat side = byWidth < byHeight ? byWidth : byHeight;
+    if (side < 12.0) side = 12.0;
+    return side;
+}
+
+static CGRect JBShapeTile(CGSize size, int index) {
+    CGFloat side = JBShapeSide(size);
+    CGFloat total = side * 5.0 + 4.0 * 7.0;
+    CGFloat x0 = (size.width - total) * 0.5;
+    CGFloat y0 = JBTabTop + JBTabH + 10.0;
+    return CGRectMake(x0 + index * (side + 7.0), y0, side, side);
+}
+
+static void JBBuildShapeCard(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+
+    int currentShape = JBBridgeReadInt("IconShape", 0);
+    if (currentShape < 0) currentShape = 0;
+    if (currentShape > JB_SHAPE_MAX) currentShape = JB_SHAPE_MAX;
+    int group = JBBridgeReadInt("ShapeGroup", currentShape / 5);
+    if (group < 0) group = 0;
+    if (group > JB_SHAPE_GROUPS - 1) group = JB_SHAPE_GROUPS - 1;
+
+    int theme = JBBridgeReadInt("Theme", 0);
+    if (theme < 0) theme = 0;
+    if (theme > 4) theme = 4;
+    UIColor *geoFill = JBColorRGBA(JBThemePalette[theme][0], JBThemePalette[theme][1],
+                                   JBThemePalette[theme][2], 1.0);
+    UIColor *blue = JBAccentBlue();
+
+    /* 分组标签 */
+    for (int i = 0; i < JB_SHAPE_GROUPS; i++) {
+        CGRect frame = JBTabRect(size, i);
+        id tab = JBViewNew("UIView", frame);
+        if (!tab) continue;
+        BOOL on = (i == group);
+        JBSendV1(tab, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
+        JBSendD(JBSend0(tab, "layer"), "setCornerRadius:", 9.0);
+        JBSendV1(content, "addSubview:", tab);
+        id label = JBLabel(JBGroupNameUTF8[i], JB_SHAPE_GROUPS > 5 ? 10.5 : 12.5,
+                           on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
+            JBSendV1(tab, "addSubview:", label);
+        }
+    }
+
+    /* 当前分组的五块 */
+    for (int i = 0; i < 5; i++) {
+        int idIndex = group * 5 + i;
+        if (idIndex > JB_SHAPE_MAX) break;
+        int shape = JBShapeIDs[idIndex];
+        CGRect frame = JBShapeTile(size, i);
+        CGFloat side = frame.size.width;
+        BOOL selected = (shape == currentShape);
+
+        double sr = 0, sg = 0, sb = 0;
+        BOOL signature = JBIconShapeRGB(shape, &sr, &sg, &sb) ? YES : NO;
+        UIColor *ink = signature ? JBColorRGBA(sr, sg, sb, 1.0) : geoFill;
+
+        id tile = JBViewNew("UIView", frame);
+        if (!tile) continue;
+        JBSendV1(tile, "setBackgroundColor:", JBColorWhite(0.949, 1.0));
+        id tileLayer = JBSend0(tile, "layer");
+        JBSendD(tileLayer, "setCornerRadius:", 13.0);
+        if (selected) {
+            JBSendD(tileLayer, "setBorderWidth:", 2.0);
+            CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(blue, sel_registerName("CGColor"));
+            ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tileLayer, sel_registerName("setBorderColor:"), cg);
+        }
+        JBSendV1(content, "addSubview:", tile);
+
+        JBAddShapeLayer(tile, shape, ink, 4.0);
+        if (JBIconShapeIsCute(shape)) {
+            UIColor *faceInk = JBIconShapeFaceFixedDark(shape)
+                ? JBColorWhite(0.08, 1.0) : JBColorWhite(1.0, 1.0);
+            JBAddFaceLayer(tile, shape, faceInk, 4.0);
+        } else {
+            id num = JBLabel("73%", side < 60 ? 8.5 : 10.0, JBColorWhite(1.0, 1.0), YES, 1);
+            if (num) {
+                JBSetFrame(num, CGRectMake(0, side * 0.5 - 7, side, 14));
+                JBSendV1(tile, "addSubview:", num);
+            }
+        }
+
+        id label = JBLabel(JBShapeNameUTF8[shape], side < 60 ? 9.5 : 10.5,
+                           selected ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.29, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(frame.origin.x - 8, CGRectGetMaxY(frame) + 2,
+                                         side + 16, 15));
+            JBSendV1(content, "addSubview:", label);
+        }
+
+        if (selected) {
+            CGFloat d = side * 0.26;
+            id badge = JBViewNew("UIView", CGRectMake(CGRectGetMaxX(frame) - d - 4,
+                                                      frame.origin.y + 4, d, d));
+            if (badge) {
+                JBSendV1(badge, "setBackgroundColor:", blue);
+                JBSendD(JBSend0(badge, "layer"), "setCornerRadius:", d * 0.5);
+                JBSendV1(content, "addSubview:", badge);
+                id check = JBLabel("✓", d * 0.72, JBColorWhite(1.0, 1.0), YES, 1);
+                if (check) {
+                    JBSetFrame(check, CGRectMake(0, 0, d, d));
+                    JBSendV1(badge, "addSubview:", check);
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- 胶囊单选题（转圈时机 / 转动方式） ---------------- */
+
+static CGRect JBPillRect(CGSize size, int index, int count) {
+    const CGFloat margin = 16.0, gap = 8.0, h = 34.0;
+    CGFloat w = (size.width - margin * 2.0 - (count - 1) * gap) / count;
+    return CGRectMake(margin + index * (w + gap), (size.height - h) * 0.5, w, h);
+}
+
+static void JBBuildPills(id cell, const char *kind) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    BOOL axis = JBEq(kind, "spinAxis");
+    int count = axis ? 2 : 5;
+    int current = axis ? JBBridgeReadInt("SpinAxis", 0) : JBBridgeReadInt("SpinWhen", 1);
+    if (current < 0) current = 0;
+    if (current >= count) current = count - 1;
+    UIColor *blue = JBAccentBlue();
+
+    for (int i = 0; i < count; i++) {
+        CGRect frame = JBPillRect(size, i, count);
+        BOOL on = (i == current);
+        id pill = JBViewNew("UIView", frame);
+        if (!pill) continue;
+        JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
+        JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
+        JBSendV1(content, "addSubview:", pill);
+        const char *text = axis ? JBSpinAxisName[i] : JBSpinWhenName[i];
+        id label = JBLabel(text, count > 2 ? 12.5 : 13.5,
+                           on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
+            JBSendV1(pill, "addSubview:", label);
+        }
+    }
+}
+
+static void JBBuildStepper(id cell, const char *kind) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    const char *title = JBTitleText(cell);
+
+    id label = JBLabel(title ? title : "", 17, JBColorWhite(0.0, 1.0), NO, 0);
+    if (label) {
+        JBSetFrame(label, CGRectMake(16, (size.height - 22) * 0.5, size.width * 0.5, 22));
+        JBSendV1(content, "addSubview:", label);
+    }
+
+    CGRect box = JBStepperBox(size);
+    id boxView = JBViewNew("UIView", box);
+    if (!boxView) return;
+    JBSendV1(boxView, "setBackgroundColor:", JBColorWhite(0.937, 1.0));
+    JBSendD(JBSend0(boxView, "layer"), "setCornerRadius:", 9.0);
+    JBSendV1(content, "addSubview:", boxView);
+
+    UIColor *blue = JBAccentBlue();
+    id minus = JBLabel("−", 22, blue, NO, 1);
+    if (minus) {
+        JBSetFrame(minus, CGRectMake(0, 0, 38, box.size.height));
+        JBSendV1(boxView, "addSubview:", minus);
+    }
+    id plus = JBLabel("+", 20, blue, NO, 1);
+    if (plus) {
+        JBSetFrame(plus, CGRectMake(box.size.width - 38, 0, 38, box.size.height));
+        JBSendV1(boxView, "addSubview:", plus);
+    }
+    char valueText[16];
+    snprintf(valueText, sizeof valueText, "%.1f", JBStepperValue(kind));
+    id value = JBLabel(valueText, 17, JBColorWhite(0.0, 1.0), NO, 1);
+    if (value) {
+        JBSetFrame(value, CGRectMake(38, 0, box.size.width - 76, box.size.height));
+        JBSendV1(boxView, "addSubview:", value);
+    }
+
+    for (int i = 0; i < 2; i++) {
+        CGFloat x = (i == 0) ? 38 : box.size.width - 38;
+        id sep = JBViewNew("UIView", CGRectMake(x, 6, 0.5, box.size.height - 12));
+        if (sep) {
+            JBSendV1(sep, "setBackgroundColor:", JBColorWhite(0.875, 1.0));
+            JBSendV1(boxView, "addSubview:", sep);
+        }
+    }
+}
+
+static void JBRebuild(id cell);
+
+/* ---------------- 点击 ---------------- */
+
+static void JBTapAtPoint(id cell, CGPoint p) {
+    const char *kind = JBKind(cell);
+    if (!kind) return;
+    CGSize size = JBContentSize(cell);
+
+    if (JBEq(kind, "shape")) {
+        for (int i = 0; i < JB_SHAPE_GROUPS; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBTabRect(size, i), -3, -3), p)) continue;
+            JBBridgeWriteInt("ShapeGroup", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            return;
+        }
+        int group = JBBridgeReadInt("ShapeGroup", 0);
+        if (group < 0) group = 0;
+        if (group > JB_SHAPE_GROUPS - 1) group = JB_SHAPE_GROUPS - 1;
+        for (int i = 0; i < 5; i++) {
+            CGRect tile = JBShapeTile(size, i);
+            if (!CGRectContainsPoint(CGRectInset(tile, -5, -5), p)) continue;
+            int idIndex = group * 5 + i;
+            if (idIndex > JB_SHAPE_MAX) return;
+            JBBridgeWriteInt("IconShape", JBShapeIDs[idIndex]);
+            JBBridgeLog("grid tap shape -> %d", JBShapeIDs[idIndex]);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            return;
+        }
+        return;
+    }
+
+    if (JBEq(kind, "color")) {
+        BOOL isColor = JBEq(kind, "color");
+        int count = isColor ? 9 : 20;
+        for (int i = 0; i < count; i++) {
+            CGRect tile = JBChipTile(isColor, size, i, count);
+            if (!CGRectContainsPoint(CGRectInset(tile, -6, -6), p)) continue;
+            if (isColor) {
+                JBBridgeWriteInt("Theme", i);
+            } else {
+                JBBridgeWriteInt("IconShape", JBShapeIDs[i]);
+            }
+            JBBridgeLog("grid tap %s -> %d", kind, i);
+            JBBridgeCommit();
+            return;
+        }
+        return;
+    }
+
+    if (JBEq(kind, "stroke")) {
+        for (int i = 0; i < 3; i++) {
+            CGRect tile = JBStrokeTile(size, i);
+            if (!CGRectContainsPoint(CGRectInset(tile, -6, -6), p)) continue;
+            JBBridgeWriteInt("StrokeWeight", i);
+            JBBridgeLog("grid tap stroke -> %d", i);
+            JBBridgeCommit();
+            return;
+        }
+        return;
+    }
+
+    if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) {
+        BOOL axis = JBEq(kind, "spinAxis");
+        int count = axis ? 2 : 5;
+        for (int i = 0; i < count; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, count), -4, -8), p)) continue;
+            if (axis) JBBridgeWriteInt("SpinAxis", i);
+            else JBBridgeWriteInt("SpinWhen", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            return;
+        }
+        return;
+    }
+
+    if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
+        JBEq(kind, "spinSpeed")) {
+        CGRect box = JBStepperBox(size);
+        if (!CGRectContainsPoint(CGRectInset(box, -8, -14), p)) return;
+        double step = JBEq(kind, "font") ? 0.2 : 0.1;
+        if (p.x < box.origin.x + 38) {
+            JBStepperApply(kind, JBStepperValue(kind) - step);
+        } else if (p.x > CGRectGetMaxX(box) - 38) {
+            JBStepperApply(kind, JBStepperValue(kind) + step);
+        }
+    }
+}
+
+/* ---------------- 重建 ---------------- */
+
+static void JBRebuild(id cell) {
+    id box = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!box) return;
+    id subs = JBSend0(box, "subviews");
+    NSUInteger n = subs ? ((NSUInteger (*)(id, SEL))objc_msgSend)(subs, sel_registerName("count")) : 0;
+    for (NSUInteger i = 0; i < n; i++) {
+        id view = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(subs, sel_registerName("objectAtIndex:"), i);
+        JBSend0(view, "removeFromSuperview");
+    }
+
+    const char *kind = JBKind(cell);
+    if (JBLogBudget > 0) {
+        JBLogBudget--;
+        CGSize s = JBBoundsSize(box);
+        JBBridgeLog("grid rebuild kind=%s box=%.0fx%.0f", kind ? kind : "(nil)", s.width, s.height);
+    }
+    if (!kind) return;
+
+    if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
+    else if (JBEq(kind, "color")) JBBuildChips(cell);
+    else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
+    else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
+    else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
+             JBEq(kind, "spinSpeed"))
+        JBBuildStepper(cell, kind);
+}
+
+/* ---------------- 手势 relay（运行时建类，零类数据） ---------------- */
+
+static id JBRelay = nil;
+static char JBTapKey;
+static char JBCellKey;
+
+static void JBRelayTap(id self, SEL _cmd, id gesture) {
+    (void)self; (void)_cmd;
+    if (!gesture) return;
+    long state = ((long (*)(id, SEL))objc_msgSend)(gesture, sel_registerName("state"));
+    if (state != 3 /* Ended */) return;
+    id view = JBSend0(gesture, "view");
+    if (!view) return;
+    id target = objc_getAssociatedObject(view, &JBCellKey);
+    if (!target) target = view;
+    CGPoint p = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, sel_registerName("locationInView:"), view);
+    JBTapAtPoint(target, p);
+    JBRebuild(target);
+}
+
+static id JBRelayObject(void) {
+    if (JBRelay) return JBRelay;
+    Class base = JBC("NSObject");
+    if (!base) return nil;
+    Class cls = objc_getClass("JBGridTapRelay");
+    if (!cls) {
+        cls = objc_allocateClassPair(base, "JBGridTapRelay", 0);
+        if (!cls) return nil;
+        class_addMethod(cls, sel_registerName("jbCellTap:"), (IMP)JBRelayTap, "v@:@");
+        objc_registerClassPair(cls);
+    }
+    JBRelay = JBSend0((id)cls, "alloc");
+    if (JBRelay) JBSend0(JBRelay, "init");
+    return JBRelay;
+}
+
+static void JBDeferredRebuild(void *context) {
+    id cell = (__bridge id)context;
+    if (cell) JBRebuild(cell);
+    if (context) CFRelease((CFTypeRef)context);
+}
+
+void JBAttachGrid(id cell) {
+    if (!cell) return;
+    const char *kind = JBKind(cell);
+    if (!kind) return;
+
+    /* 容器挂在 cell 本体上，不用 contentView（PSTableCell 的 contentView 尺寸/裁剪不可控） */
+    id box = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!box) {
+        box = JBViewNew("UIView", CGRectMake(0, 0, 320, 178));
+        if (!box) return;
+        JBSendV1(box, "setBackgroundColor:", JBColorWhite(1.0, 0.0));
+        objc_setAssociatedObject(cell, &JBBoxKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(box, &JBCellKey, cell, OBJC_ASSOCIATION_ASSIGN);
+    }
+    CGSize cellSize = JBBoundsSize(cell);
+    CGSize boxSize = cellSize;
+    if (boxSize.width < 40.0) boxSize.width = 320.0;
+    if (boxSize.height < 10.0) boxSize.height = 178.0;
+    JBSetFrame(box, CGRectMake(0, 0, boxSize.width, boxSize.height));
+
+    JBSendV1(cell, "addSubview:", box);
+    JBSendV1(cell, "bringSubviewToFront:", box);
+    JBRebuild(cell);
+    dispatch_async_f(dispatch_get_main_queue(), (void *)CFRetain((CFTypeRef)cell), JBDeferredRebuild);
+
+    if (objc_getAssociatedObject(cell, &JBTapKey) == nil) {
+        id relay = JBRelayObject();
+        Class gclass = JBC("UITapGestureRecognizer");
+        if (relay && gclass) {
+            id gesture = JBSend0((id)gclass, "alloc");
+            gesture = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
+                gesture, sel_registerName("initWithTarget:action:"), relay,
+                sel_registerName("jbCellTap:"));
+            if (gesture) {
+                JBSendV1(box, "addGestureRecognizer:", gesture);
+                objc_setAssociatedObject(cell, &JBTapKey, gesture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        }
+    }
+
+    if (JBLogBudget > 0) {
+        JBLogBudget--;
+        JBBridgeLog("grid attach kind=%s cls=%s cell=%.0fx%.0f", kind,
+                    class_getName(object_getClass(cell)), cellSize.width, cellSize.height);
+    }
+}
+
+static void JBAttachOrProbe(id cell) {
+    if (!cell) return;
+    const char *kind = JBKind(cell);
+    if (kind) {
+        JBAttachGrid(cell);
+    }
+}
+
+/* 页面布局完成后再扫一遍可见 cell —— cellForRow 阶段 bounds 还是 0，
+   靠这里补；滚动时新出现的行由 willDisplayCell 兜 */
+void JBSweepCells(id controller) {
+    if (!controller) return;
+    id table = JBResponds(controller, "table") ? JBSend0(controller, "table") : nil;
+    if (!table) {
+        id view = JBSend0(controller, "view");
+        if (view && JBResponds(view, "visibleCells")) table = view;
+    }
+    if (!table || !JBResponds(table, "visibleCells")) return;
+    id cells = JBSend0(table, "visibleCells");
+    if (!cells) return;
+    NSUInteger n = ((NSUInteger (*)(id, SEL))objc_msgSend)(cells, sel_registerName("count"));
+    for (NSUInteger i = 0; i < n; i++) {
+        id cell = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(cells, sel_registerName("objectAtIndex:"), i);
+        JBAttachOrProbe(cell);
+    }
+}
+
+/* ---------------- cellForRow 钩子 ---------------- */
+
+static IMP JBOrigCellForRow = NULL;
+
+static id JBSCellForRow(id self, SEL _cmd, id table, id indexPath) {
+    if (!JBOrigCellForRow) return nil;
+    id cell = ((id (*)(id, SEL, id, id))JBOrigCellForRow)(self, _cmd, table, indexPath);
+    if (cell) JBAttachOrProbe(cell);
+    return cell;
+}
+
+static void JBSWillDisplayCell(id self, SEL _cmd, id table, id cell, id indexPath) {
+    (void)table; (void)indexPath; (void)self; (void)_cmd;
+    JBAttachOrProbe(cell);
+}
+
+void JBSGridHookInstall(void) {
+    static int done = 0;
+    if (done) return;
+    Class cls = JBC("PSListController");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("tableView:cellForRowAtIndexPath:"));
+    if (!m) return;
+    IMP prev = method_setImplementation(m, (IMP)JBSCellForRow);
+    if (prev && prev != (IMP)JBSCellForRow) JBOrigCellForRow = prev;
+    done = (JBOrigCellForRow != NULL);
+    if (!class_getInstanceMethod(cls, sel_registerName("tableView:willDisplayCell:forRowAtIndexPath:"))) {
+        class_addMethod(cls, sel_registerName("tableView:willDisplayCell:forRowAtIndexPath:"),
+                        (IMP)JBSWillDisplayCell, "v@:@@@");
+    }
+    JBBridgeLog("grid hook done=%d", done);
+}
+
+
+
+/* JBSupport.m 的构造器会调它。重写时漏了这个符号，而 prefs 目标用
+ * -undefined dynamic_lookup，链接期不报错，运行时 dyld 找不到符号 → 整个
+ * dylib 静默加载失败（页面只剩纯 plist，一格都画不出来，也不崩）。 */
+int JBCellsInstall(void) { return 1; }

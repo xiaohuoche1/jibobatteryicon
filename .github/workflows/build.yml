@@ -1,0 +1,49 @@
+name: Build 季伯电池图标 Deb (rootless + roothide)
+
+# 走 GitHub Actions 的 macOS runner + Xcode 原生工具链编译：
+# Linux clang/ld64 产出的 arm64e 是旧 ABI（PAC 指针签名 / CPU 子类型不对），
+# 注入 SpringBoard / Preferences 后在 iOS 15 会 readClass SIGBUS；
+# 原生 arm64e 只能在 macOS/Xcode 下编。tools/build_fat.py 会自动识别平台：
+# macOS 上用 Xcode clang/lipo + brew 的 ldid/dpkg-deb，一次出无根(rootless)/隐根(roothide)两个包。
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
+        run: brew install ldid dpkg
+
+      - name: 编译 rootless + roothide 双引擎包
+        run: python3 tools/build_fat.py
+
+      - name: 校验产物（版本 / 架构 / 设置页版本标签）
+        run: |
+          set -e
+          echo "== packages =="
+          ls -l packages/*.deb
+          for d in packages/*.deb; do
+            echo "----- $d"
+            dpkg-deb -f "$d" Package Version Architecture
+            rm -rf /tmp/chk && mkdir -p /tmp/chk
+            dpkg-deb -x "$d" /tmp/chk
+            echo "--- dylib 架构 ---"
+            find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
+            echo "--- 设置页版本标签 ---"
+            find /tmp/chk -path '*PreferenceLoader*' -name 'JiboBatteryIcon.plist' -exec plutil -p {} \; | grep -o '季伯电池图标 [0-9.]*' | sort -u
+            echo "--- 安装路径前缀 ---"
+            find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
+          done
+
+      - name: 上传 deb 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: jibobatteryicon-debs
+          path: packages/*.deb
+          retention-days: 14

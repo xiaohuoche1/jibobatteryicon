@@ -1,0 +1,1199 @@
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <math.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <limits.h>
+#include <notify.h>
+#include <stdatomic.h>
+#include <dlfcn.h>
+#include "JBIconCore.h"
+
+static const char JBStateKey=0;
+static const char JBCallKey=0;
+static BOOL JBEnabled=YES;
+/* 1.0.12 user-tunable placement + native text switch */
+static BOOL JBShowDigits=YES;
+static BOOL JBFontSystem=NO;
+static BOOL JBChargeAnim=YES;   /* 1.0.14: 充电动画总开关（闪电呼吸 + 晃电池） */
+static double JBSpeed=1.0;      /* 1.0.14: 动画速度倍数，越大越快 */  /* 1.0.13: 用系统默认字体而不是窄体 HelveticaNeue */
+static double JBFontCap=8.9;
+static double JBPercentDX=0.0;
+static double JBPercentDY=4.3;
+
+/* ---- 0.1.5 diagnostics: append-only log for on-device verification ---- */
+static const char JBLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
+/* C-only logger: the Foundation version ran inside a dyld initializer and
+   crashed SpringBoard on 0.1.7, so nothing here touches ObjC. */
+static void JBLog(const char *format,...) {
+ FILE *file=fopen(JBLogPath,"a");
+ if(!file) return;
+ time_t now=time(NULL);
+ struct tm stamp;
+ localtime_r(&now,&stamp);
+ fprintf(file,"%04d-%02d-%02d %02d:%02d:%02d ",stamp.tm_year+1900,stamp.tm_mon+1,stamp.tm_mday,stamp.tm_hour,stamp.tm_min,stamp.tm_sec);
+ va_list args; va_start(args,format); vfprintf(file,format,args); va_end(args);
+ fputc('\n',file); fclose(file);
+}
+
+/* 0.3.5: this image must not carry __cfstring literals. On 16.0.x rootless the
+ * pointers in our own __cfstring section were left unauthenticated and the first
+ * system call that took one of them died with a PAC fault. Every string below is
+ * therefore built at runtime from a plain C literal: NSString only ever appears
+ * through a class reference and a selector, both of which are bound correctly. */
+static NSString *JBStr(const char *text) {
+ return text?[NSString stringWithUTF8String:text]:nil;
+}
+static void JBProbeAdapter(void *context);
+static void JBProbeHideAdapter(void *context);
+static void JBApplyRetainedAdapter(void *context);
+static SEL JBSel(const char *name) {
+ return sel_registerName(name);
+}
+static CFStringRef JBCFStr(const char *text) __attribute__((unused));
+static CFStringRef JBCFStr(const char *text) {
+ return text?(CFStringRef)CFBridgingRetain(JBStr(text)):NULL;
+}
+
+static CFStringRef JBDomain;
+static CFStringRef JBChanged;
+static void JBDomainInit(void) {
+ if(JBDomain) return;
+ JBDomain=JBCFStr("local.jibo.batteryicon");
+ JBChanged=JBCFStr("local.jibo.batteryicon/changed");
+}
+static BOOL JBShouldLog(NSString *key,NSInteger limit) {
+ static NSMutableDictionary *counts;
+ if(!counts) counts=[NSMutableDictionary dictionary];
+ NSInteger n=[counts[key] integerValue];
+ if(n>=limit) return NO;
+ counts[key]=@(n+1);
+ return YES;
+}
+
+/* ---- 0.1.6 on-screen load probe: if this banner renders, the dylib is
+   injected into SpringBoard and the remaining problem is hook/geometry. ---- */
+static UILabel *JBProbeLabel;
+static void JBRunProbe(void) {
+ if(JBProbeLabel) return;
+ UIWindow *window=nil;
+ for(UIWindow *candidate in UIApplication.sharedApplication.windows)
+  if(candidate.bounds.size.width>0 && candidate.bounds.size.height>0) {window=candidate;break;}
+ if(!window) {
+  for(UIScene *scene in UIApplication.sharedApplication.connectedScenes)
+   if([scene isKindOfClass:UIWindowScene.class] && scene.activationState==UISceneActivationStateForegroundActive) {window=[[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];window.hidden=NO;break;}
+ }
+ if(!window) {dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.0*NSEC_PER_SEC)),dispatch_get_main_queue(),NULL,JBProbeAdapter);return;}
+ CGFloat width=window.bounds.size.width;
+ UILabel *label=[[UILabel alloc] initWithFrame:CGRectMake(0,90,width,54)];
+ label.backgroundColor=[UIColor colorWithRed:0.83 green:0.12 blue:0.12 alpha:0.95];
+ label.textColor=UIColor.whiteColor;
+ label.textAlignment=NSTextAlignmentCenter;
+ label.font=[UIFont boldSystemFontOfSize:15];
+ label.numberOfLines=2;
+ label.text=JBStr("季伯电池图标 0.3.0 已注入 SpringBoard");
+ JBProbeLabel=label;
+ [window addSubview:label];
+ JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
+ dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3.0*NSEC_PER_SEC)),dispatch_get_main_queue(),NULL,JBProbeHideAdapter);
+}
+static void JBProbeHideAdapter(void *context) {
+ (void)context;
+ [JBProbeLabel removeFromSuperview]; JBProbeLabel=nil;
+}
+
+static void JBLogClasses(void) {
+ int count=objc_getClassList(NULL,0);
+ if(count<=0) return;
+ Class *classes=(Class *)malloc(sizeof(Class)*(size_t)count);
+ if(!classes) return;
+ count=objc_getClassList(classes,count);
+ for(int i=0;i<count;i++) {
+  Class cls=classes[i]; const char *name=class_getName(cls);
+  if(!name || !strstr(name,"Battery")) continue;
+  Class super=class_getSuperclass(cls);
+  BOOL view=super && [cls isSubclassOfClass:UIView.class];
+  BOOL getter=class_getInstanceMethod(cls,JBSel("chargePercent"))!=NULL;
+  BOOL setter=class_getInstanceMethod(cls,JBSel("setChargePercent:"))!=NULL;
+  BOOL body=class_getInstanceVariable(cls,"_bodyLayer")!=NULL;
+  BOOL fill=class_getInstanceVariable(cls,"_fillLayer")!=NULL;
+  BOOL pin=class_getInstanceVariable(cls,"_pinLayer")!=NULL;
+  BOOL layout=class_getInstanceMethod(cls,@selector(layoutSubviews))!=NULL;
+  JBLog("class %s view=%d get=%d set=%d layout=%d ivars:%d%d%d super=%s",name,view,getter,setter,layout,body,fill,pin,super?class_getName(super):"-");
+ }
+ free(classes);
+}
+static NSHashTable<UIView *> *JBHosts;
+
+/* ---- 1.0.16 外观参数（形状 / 配色 / 描边 / 低电量 / 呼吸 / 数字描边 / 满电高光 / 弹窗时长） */
+static int JBShape=0;
+static int JBTheme=0;
+static int JBStroke=1;
+static BOOL JBWaterFill=NO;   /* 1.0.31: 液体水位填充（从下往上涨） */
+static BOOL JBGlossOn=YES;    /* 1.0.31: 玻璃高光 + 竖向渐变 */
+static int JBSpinWhen=1;      /* 0 常亮 1 仅充电 2 仅低电 3 充满脉冲 4 关闭 */
+static double JBSpinSeconds=3.0;
+static int JBSpinAxis=0;      /* 0 = 3D 翻面（绕竖轴），1 = 平面自转 */
+static char JBSpinKey;
+static BOOL JBLowColor=YES;
+static BOOL JBChargeBreath=YES;
+static BOOL JBDigitStroke=YES;
+static BOOL JBFullGlow=YES;
+typedef struct { double r,g,b; } JBColor;
+static JBColor JBThemeFill(void) {
+ /* 1.0.26 枪械形状自带签名色（火麒麟红 / 雷神蓝 / 幻神紫）；只有「经典绿」这个默认档
+  * 会让位给签名色，用户主动挑了别的填充颜色仍按挑选的来 */
+ if(JBTheme==0) {
+  double r=0,g=0,b=0;
+  if(JBIconShapeRGB(JBShape,&r,&g,&b)) {JBColor c={r,g,b};return c;}
+ }
+ switch(JBTheme) {
+  case 1: {JBColor c={0.302,0.878,0.561};return c;}
+  case 2: {JBColor c={0.353,0.784,0.980};return c;}
+  case 3: {JBColor c={1.000,0.690,0.227};return c;}
+  case 4: {JBColor c={0.690,0.549,1.000};return c;}
+  case 5: {JBColor c={0.960,0.310,0.150};return c;}
+  case 6: {JBColor c={0.062,0.062,0.072};return c;}
+  case 7: {JBColor c={0.640,0.670,0.720};return c;}
+  case 8: {JBColor c={0.980,0.630,0.720};return c;}
+  default: {JBColor c={0.180,0.810,0.340};return c;}
+ }
+}
+static JBColor JBColorLow(void) { JBColor c={1.000,0.345,0.345}; return c; }
+/* 黑色填充时数字固定用近白，否则浅色状态栏下会被判成"深底浅字"里的深字，
+ * 黑字压黑底直接看不见。 */
+static CGFloat JBInkWhite(BOOL dark) { return dark?0.08:0.97; }
+
+/* Per-host rendering state is stored in Foundation collections to avoid
+ * registering custom Objective-C classes inside SpringBoard. */
+static NSString *JBContainerKey;
+static NSString *JBFillKey;
+static NSString *JBOutlineKey;
+static NSString *JBClipKey;
+static NSString *JBSnapshotsKey;
+static NSString *JBLabelKey;
+static NSString *JBLabelHiddenKey;
+static NSString *JBSuppressedKey;
+static NSString *JBBoltKey;
+static NSString *JBSlotKey;
+static NSString *JBFaceKey;
+static NSString *JBShineKey;
+static NSString *JBBarKey;
+static NSString *JBTextKey;
+static NSString *JBBoltAnimationKey;
+static NSString *JBPctCacheKey;
+static NSString *JBInkCacheKey;
+static NSString *JBGeomCacheKey;
+static NSString *JBFontCapCacheKey;
+static NSString *JBChargeCacheKey;
+static NSString *JBGlowKey;
+static NSString *JBGlowAnimationKey;
+static NSString *JBBreathAnimationKey;
+static NSString *JBBlinkAnimationKey;
+static NSString *JBGlowDoneKey;
+static NSString *JBShadeKey;
+static NSString *JBShadeMaskKey;
+static NSString *JBSplitCacheKey;
+static double JBPixelScale(void){ double sc=UIScreen.mainScreen.scale; return sc>0?sc:3.0; }
+static double JBSnap(double v,double sc){ return round(v*sc)/sc; }
+static NSString *JBMaskKey;
+static NSString *JBSpanKey;
+static NSString *JBShineAnimationKey;
+static NSString *JBPulseKey;
+static NSString *JBPulseAnimationKey;
+/* Runtime-built keys: no string literal is allowed to live in this image. */
+static void JBKeysInit(void) {
+ if(JBContainerKey) return;
+ JBContainerKey=JBStr("container");JBFillKey=JBStr("fill");JBOutlineKey=JBStr("outline");
+ JBClipKey=JBStr("clip");JBSnapshotsKey=JBStr("snapshots");JBLabelKey=JBStr("label");
+ JBLabelHiddenKey=JBStr("labelHidden");JBSuppressedKey=JBStr("suppressed");
+ JBPulseKey=JBStr("pulse");JBPulseAnimationKey=JBStr("JiboBatteryPulse");
+ JBBoltKey=JBStr("bolt");JBSlotKey=JBStr("slot");JBFaceKey=JBStr("face");JBShineKey=JBStr("shine");JBBarKey=JBStr("bar");
+ JBMaskKey=JBStr("shineMask");JBSpanKey=JBStr("span");JBShineAnimationKey=JBStr("JiboBatteryShine");
+ JBTextKey=JBStr("percentText");JBBoltAnimationKey=JBStr("JiboBatteryBolt");
+ JBPctCacheKey=JBStr("pctCache");JBChargeCacheKey=JBStr("chargeCache");
+ JBInkCacheKey=JBStr("inkCache");JBGeomCacheKey=JBStr("geomCache");JBFontCapCacheKey=JBStr("capCache");
+ JBGlowKey=JBStr("glow");JBGlowAnimationKey=JBStr("JiboBatteryGlow");
+ JBBreathAnimationKey=JBStr("JiboBatteryBreath");JBBlinkAnimationKey=JBStr("JiboBatteryLowBlink");
+ JBGlowDoneKey=JBStr("glowDone");
+ JBShadeKey=JBStr("shade");JBShadeMaskKey=JBStr("shadeMask");JBSplitCacheKey=JBStr("splitCache");}
+
+static BOOL JBSignature(Class c, SEL s, const char *ret, const char *arg) {
+ Method m=class_getInstanceMethod(c,s);
+ if(!m) return NO;
+ NSMethodSignature *sig=[NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+ return sig && strcmp(sig.methodReturnType,ret)==0 && sig.numberOfArguments==(arg?3:2)
+        && (!arg || strcmp([sig getArgumentTypeAtIndex:2],arg)==0);
+}
+static id JBObjectGetter(id object, NSString *name) {
+ SEL sel=NSSelectorFromString(name);
+ if(!JBSignature(object_getClass(object),sel,"@",NULL)) return nil;
+ return ((id(*)(id,SEL))objc_msgSend)(object,sel);
+}
+static BOOL JBScalarGetter(id object,SEL sel,long long *value) {
+ Method m=class_getInstanceMethod(object_getClass(object),sel);
+ if(!m) return NO;
+ NSMethodSignature *sig=[NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+ if(!sig || sig.numberOfArguments!=2) return NO;
+ const char *t=sig.methodReturnType;
+ if(!t || !strchr("cCsSiIlLqQB",t[0])) return NO;
+ *value=((long long(*)(id,SEL))objc_msgSend)(object,sel);
+ return YES;
+}
+static BOOL JBIsCharging(UIView *host) {
+ for(NSString *name in @[JBStr("isCharging"),JBStr("charging"),JBStr("batteryCharging")]) {
+  long long value=0;
+  if(JBScalarGetter(host,NSSelectorFromString(name),&value)) return value!=0;
+ }
+ long long state=0;
+ if(JBScalarGetter(host,JBSel("chargingState"),&state)) return state>=1;
+ if(JBScalarGetter(host,JBSel("batteryState"),&state))
+  return state==UIDeviceBatteryStateCharging || state==UIDeviceBatteryStateFull;
+ UIDevice *device=UIDevice.currentDevice;
+ if(device.batteryMonitoringEnabled)
+  return device.batteryState==UIDeviceBatteryStateCharging || device.batteryState==UIDeviceBatteryStateFull;
+ return NO;
+}
+#include "JBTapTarget.inc"
+
+static BOOL JBIsStatusBar(UIView *host) {
+ UIView *p=host;
+ for(unsigned i=0;p && i<12;i++,p=p.superview) {
+  if([NSStringFromClass(p.class) rangeOfString:JBStr("StatusBar") options:NSCaseInsensitiveSearch].location!=NSNotFound) return YES;
+ }
+ return NO;
+}
+static void JBReveal(NSMutableDictionary *state) {
+ if(!state || ![state[JBSuppressedKey] boolValue]) return;
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ ((CALayer *)state[JBContainerKey]).hidden=YES;
+ NSMapTable *snapshots=state[JBSnapshotsKey];
+ for(CALayer *layer in snapshots.keyEnumerator) {
+  NSNumber *opacity=[snapshots objectForKey:layer];
+  if(layer && opacity) layer.opacity=opacity.floatValue;
+ }
+ UIView *label=[(NSHashTable *)state[JBLabelKey] allObjects].firstObject;
+ if(label) label.hidden=[state[JBLabelHiddenKey] boolValue];
+ state[JBSuppressedKey]=@NO;
+ [CATransaction commit];
+}
+static void JBStopPulse(NSMutableDictionary *state) {
+ CALayer *container=state[JBContainerKey];
+ [container removeAnimationForKey:JBPulseAnimationKey];
+ container.transform=CATransform3DIdentity;
+ [(CALayer *)state[JBBarKey] removeAnimationForKey:JBShineAnimationKey];
+ state[JBPulseKey]=@NO;
+}
+/* The advance/retreat animation is only for charging; whenever the icon leaves
+ * that state the animation is torn down so the battery sits perfectly still. */
+static void JBSetPulse(NSMutableDictionary *state,BOOL charging) {
+ if(charging) return;
+ JBStopPulse(state);
+}
+static void JBRestore(UIView *host) {
+ JBKeysInit();
+ if(!JBContainerKey) JBKeysInit();
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBStateKey);
+ if(!state) return;
+ JBStopPulse(state);
+ JBReveal(state);
+ id pinLayer=JBObjectGetter(host,JBStr("pinLayer"));
+ if([pinLayer isKindOfClass:CALayer.class]) ((CALayer *)pinLayer).hidden=NO;
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ [((CALayer *)state[JBContainerKey]) removeFromSuperlayer];
+ [CATransaction commit];
+ objc_setAssociatedObject(host,&JBStateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static BOOL JBBeginNative(UIView *host) {
+ if(!NSThread.isMainThread) return NO;
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBCallKey) unsignedIntegerValue];
+ [JBHosts addObject:host];
+ if(depth==0) JBReveal(objc_getAssociatedObject(host,&JBStateKey));
+ objc_setAssociatedObject(host,&JBCallKey,@(depth+1),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ return YES;
+}
+/* Digits are rendered into a 1:1 device-pixel bitmap instead of using
+ * CATextLayer: that removes the layer's own rescaling / advance quantisation,
+ * which is what made 5-9pt text look grey on device. The "%" is drawn at 62%
+ * of the digit size so the three-digit string can still be larger. */
+static UIFont *JBPercentFont(double size)
+{
+ if(JBFontSystem) return [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+ UIFont *f=[UIFont fontWithName:JBStr("HelveticaNeue-CondensedBlack") size:size];
+ if(!f) f=[UIFont fontWithName:JBStr("HelveticaNeue-CondensedBold") size:size];
+ if(!f) f=[UIFont boldSystemFontOfSize:size];
+ return f;
+}
+static CGImageRef JBCreatePercentImage(int percent,UIColor *color,double availPt,double capLimitPt,double markLift,
+                                       double splitFromCenter,UIColor *color2,double *outW,double *outH)
+{
+ NSString *digits=[NSString stringWithFormat:JBStr("%d"),percent];
+ NSString *mark=JBStr("%");
+ double size=capLimitPt;
+ for(int pass=0;pass<6;pass++) {
+  UIFont *big=JBPercentFont(size);
+  UIFont *small=JBPercentFont(size*0.62);
+  NSDictionary *ad=nil,*ap=nil;
+  if(JBDigitStroke) {
+   /* 同一颜色极细描边：低电量淡色轨道上数字不再发飘，字形也显得更实 */
+   ad=[NSDictionary dictionaryWithObjectsAndKeys:big,NSFontAttributeName,color,NSForegroundColorAttributeName,
+       color,NSStrokeColorAttributeName,[NSNumber numberWithDouble:-4.0],NSStrokeWidthAttributeName,nil];
+   ap=[NSDictionary dictionaryWithObjectsAndKeys:small,NSFontAttributeName,color,NSForegroundColorAttributeName,
+       color,NSStrokeColorAttributeName,[NSNumber numberWithDouble:-4.0],NSStrokeWidthAttributeName,nil];
+  } else {
+   ad=[NSDictionary dictionaryWithObjectsAndKeys:big,NSFontAttributeName,color,NSForegroundColorAttributeName,nil];
+   ap=[NSDictionary dictionaryWithObjectsAndKeys:small,NSFontAttributeName,color,NSForegroundColorAttributeName,nil];
+  }
+  NSDictionary *ad2=nil,*ap2=nil;
+  if(color2) {
+   if(JBDigitStroke) {
+    ad2=[NSDictionary dictionaryWithObjectsAndKeys:big,NSFontAttributeName,color2,NSForegroundColorAttributeName,
+        color2,NSStrokeColorAttributeName,[NSNumber numberWithDouble:-4.0],NSStrokeWidthAttributeName,nil];
+    ap2=[NSDictionary dictionaryWithObjectsAndKeys:small,NSFontAttributeName,color2,NSForegroundColorAttributeName,
+        color2,NSStrokeColorAttributeName,[NSNumber numberWithDouble:-4.0],NSStrokeWidthAttributeName,nil];
+   } else {
+    ad2=[NSDictionary dictionaryWithObjectsAndKeys:big,NSFontAttributeName,color2,NSForegroundColorAttributeName,nil];
+    ap2=[NSDictionary dictionaryWithObjectsAndKeys:small,NSFontAttributeName,color2,NSForegroundColorAttributeName,nil];
+   }
+  }
+  CGSize dw=[digits sizeWithAttributes:ad],pw=[mark sizeWithAttributes:ap];
+  double total=dw.width+pw.width;
+  if(total>availPt&&total>0.1) {size*=availPt/total;continue;}
+  double sc=JBPixelScale();
+  double capH=big.capHeight;
+  double wPx=ceil(total*sc),hPx=ceil((capH+0.6)*sc);
+  if(wPx<2||hPx<2) return NULL;
+  UIGraphicsBeginImageContextWithOptions(CGSizeMake(wPx/sc,hPx/sc),NO,sc);
+  double hPt=hPx/sc;
+  double inkTop=(hPt-capH)*0.5;
+  double baseline=inkTop+capH;
+  if(ad2) {
+   /* 分段双色：已填充段一个色，空槽段另一个色，边界跟着填充线走 */
+   double wPt=wPx/sc;
+   double cx=wPt*0.5+splitFromCenter;
+   if(cx<0.0) cx=0.0;
+   if(cx>wPt) cx=wPt;
+   CGContextRef ctx=UIGraphicsGetCurrentContext();
+   if(ctx&&cx>0.0) {
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx,CGRectMake(0,0,cx,hPt));
+    [digits drawAtPoint:CGPointMake(0,baseline-big.ascender) withAttributes:ad];
+    [mark drawAtPoint:CGPointMake(dw.width,baseline-small.ascender-markLift) withAttributes:ap];
+    CGContextRestoreGState(ctx);
+   }
+   if(ctx&&cx<wPt) {
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx,CGRectMake(cx,0,wPt-cx,hPt));
+    [digits drawAtPoint:CGPointMake(0,baseline-big.ascender) withAttributes:ad2];
+    [mark drawAtPoint:CGPointMake(dw.width,baseline-small.ascender-markLift) withAttributes:ap2];
+    CGContextRestoreGState(ctx);
+   }
+  } else {
+   [digits drawAtPoint:CGPointMake(0,baseline-big.ascender) withAttributes:ad];
+   [mark drawAtPoint:CGPointMake(dw.width,baseline-small.ascender-markLift) withAttributes:ap];
+  }
+  UIImage *image=UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  if(!image.CGImage) return NULL;
+  *outW=wPx/sc;*outH=hPt;
+  return CGImageRetain(image.CGImage);
+ }
+ return NULL;
+}
+/* 1.0.31 液体水位：以波浪线为上边界的矩形路径，宽两屏多，供横向循环平移 */
+static double JBWaterPeriod=0.0;
+static char JBWaterClipKey;
+static CGPathRef JBCreateWaterPath(CGRect bounds,double topY,double amplitude) CF_RETURNS_RETAINED;
+static CGPathRef JBCreateWaterPath(CGRect bounds,double topY,double amplitude) {
+ double w=bounds.size.width,h=bounds.size.height;
+ double period=w*0.55;
+ if(period<2.0) period=2.0;
+ JBWaterPeriod=period;
+ double step=period/16.0;
+ int n=(int)ceil((w*2.0+period)/step);
+ CGMutablePathRef path=CGPathCreateMutable();
+ CGPathMoveToPoint(path,NULL,0,h);
+ CGPathAddLineToPoint(path,NULL,0,topY);
+ for(int i=1;i<=n;i++) {
+  double x=i*step;
+  double y=topY+amplitude*sin((2.0*M_PI*x)/period);
+  CGPathAddLineToPoint(path,NULL,x,y);
+ }
+ CGPathAddLineToPoint(path,NULL,(double)n*step,h);
+ CGPathCloseSubpath(path);
+ return path;
+}
+/* 1.0.31 转圈：3D 翻面绕竖轴（占位不变），平面自转绕屏幕法线 */
+static void JBApplySpin(CALayer *container,int percent,BOOL charging) {
+ CALayer *spin=objc_getAssociatedObject(container,&JBSpinKey);
+ if(!spin) return;
+ BOOL want=NO,once=NO;
+ if(JBSpinWhen==0) want=YES;
+ else if(JBSpinWhen==1) want=charging;
+ else if(JBSpinWhen==2) want=(percent>=0&&percent<=20);
+ else if(JBSpinWhen==3) {want=(charging&&percent>=100); once=YES;}
+ else if(JBSpinWhen==4) want=NO;
+ NSString *key=JBStr("jiboSpin");
+ if(!want||JBSpinSeconds<0.2) {
+  if([spin animationForKey:key]) [spin removeAnimationForKey:key];
+  return;
+ }
+ NSString *kpath=JBStr(JBSpinAxis==0?"transform.rotation.y":"transform.rotation.z");
+ CABasicAnimation *cur=(CABasicAnimation *)[spin animationForKey:key];
+ if(cur&&[cur isKindOfClass:[CABasicAnimation class]]&&[cur.keyPath isEqual:kpath]&&
+    fabs(cur.duration-JBSpinSeconds)<0.001&&(once?(cur.repeatCount==1.0f):(cur.repeatCount>1e30f)))
+  return;
+ [spin removeAnimationForKey:key];
+ CABasicAnimation *spinAnim=[CABasicAnimation animationWithKeyPath:kpath];
+ spinAnim.fromValue=@0.0;
+ spinAnim.toValue=@(2.0*M_PI);
+ spinAnim.duration=JBSpinSeconds;
+ spinAnim.repeatCount=once?1.0f:HUGE_VALF;
+ spinAnim.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+ [spin addAnimation:spinAnim forKey:key];
+}
+static CGPathRef JBCreatePath(JBIconGeometry geometry,int shape) CF_RETURNS_RETAINED;
+static CGPathRef JBCreatePath(JBIconGeometry g,int shape) {
+ CGMutablePathRef path=CGPathCreateMutable();
+ size_t stepCount=0;
+ const JBPathStep *steps=JBIconShapeSteps(shape,&stepCount);
+ for(size_t i=0;i<stepCount;i++) {
+  JBPathStep s=steps[i];
+  switch(s.op) {
+   case 'M':CGPathMoveToPoint(path,NULL,s.p[0],s.p[1]);break;
+   case 'L':CGPathAddLineToPoint(path,NULL,s.p[0],s.p[1]);break;
+   case 'C':CGPathAddCurveToPoint(path,NULL,s.p[0],s.p[1],s.p[2],s.p[3],s.p[4],s.p[5]);break;
+   default:CGPathCloseSubpath(path);break;
+  }
+ }
+ CGAffineTransform transform=CGAffineTransformMake(g.scale,0,0,g.scale,g.x,g.y);
+ CGPathRef transformed=CGPathCreateCopyByTransformingPath(path,&transform);
+ CGPathRelease(path); return transformed;
+}
+static CGPathRef JBCreateFillPath(JBIconGeometry g,int shape) CF_RETURNS_RETAINED;
+static CGPathRef JBCreateFillPath(JBIconGeometry g,int shape) {
+ CGMutablePathRef path=CGPathCreateMutable();
+ size_t stepCount=0;
+ const JBPathStep *steps=JBIconShapeFillSteps(shape,&stepCount);
+ for(size_t i=0;i<stepCount;i++) {
+  JBPathStep st=steps[i];
+  switch(st.op) {
+   case 'M':CGPathMoveToPoint(path,NULL,st.p[0],st.p[1]);break;
+   case 'L':CGPathAddLineToPoint(path,NULL,st.p[0],st.p[1]);break;
+   case 'C':CGPathAddCurveToPoint(path,NULL,st.p[0],st.p[1],st.p[2],st.p[3],st.p[4],st.p[5]);break;
+   default:CGPathCloseSubpath(path);break;
+  }
+ }
+ CGAffineTransform transform=CGAffineTransformMake(g.scale,0,0,g.scale,g.x,g.y);
+ CGPathRef transformed=CGPathCreateCopyByTransformingPath(path,&transform);
+ CGPathRelease(path); return transformed;
+}
+static CGPathRef JBCreateBoltPath(JBIconGeometry g,int shape) CF_RETURNS_RETAINED;
+static CGPathRef JBCreateBoltPath(JBIconGeometry g,int shape) {
+ CGMutablePathRef path=CGPathCreateMutable();
+ /* 0.4.2: sit the bolt at the left end of the bar, ahead of the percentage. */
+ CGPoint points[]={{13.01,6.20},{10.69,10.0},{12.32,10.0},{11.00,13.80},{13.71,9.38},{12.08,9.38}};
+ CGPathMoveToPoint(path,NULL,points[0].x,points[0].y);
+ for(unsigned i=1;i<sizeof(points)/sizeof(points[0]);i++) CGPathAddLineToPoint(path,NULL,points[i].x,points[i].y);
+ CGPathCloseSubpath(path);
+ CGAffineTransform transform=CGAffineTransformMake(g.scale,0,0,g.scale,g.x,g.y);
+ if(JBIconShapeIsGun(shape)) {
+  /* 装备形状机匣只有 4 单位高：闪电缩到 0.62 并挪到数字左侧，避免压住数字 */
+  CGAffineTransform t1=CGAffineTransformMakeTranslation(-12.19,-10.0);
+  CGAffineTransform sc=CGAffineTransformMakeScale(0.62,0.62);
+  CGAffineTransform t2=CGAffineTransformMakeTranslation(JBIconTextCenterX(shape)-3.2,
+                                                        JBIconTextCenterY(shape));
+  CGAffineTransform extra=CGAffineTransformConcat(CGAffineTransformConcat(t1,sc),t2);
+  transform=CGAffineTransformConcat(extra,transform);
+ }
+ CGPathRef transformed=CGPathCreateCopyByTransformingPath(path,&transform);
+ CGPathRelease(path); return transformed;
+}
+static CGPathRef JBCreateFacePath(JBIconGeometry g,int shape) CF_RETURNS_RETAINED;
+static CGPathRef JBCreateFacePath(JBIconGeometry g,int shape) {
+ size_t count=0;
+ const JBPathStep *steps=JBIconShapeFaceSteps(shape,&count);
+ if(!steps||count==0) return NULL;
+ CGMutablePathRef path=CGPathCreateMutable();
+ for(size_t i=0;i<count;i++) {
+  const JBPathStep *st=&steps[i];
+  switch(st->op) {
+   case 'M': CGPathMoveToPoint(path,NULL,st->p[0],st->p[1]); break;
+   case 'L': CGPathAddLineToPoint(path,NULL,st->p[0],st->p[1]); break;
+   case 'C': CGPathAddCurveToPoint(path,NULL,st->p[0],st->p[1],st->p[2],st->p[3],st->p[4],st->p[5]); break;
+   case 'Z': CGPathCloseSubpath(path); break;
+   default: break;
+  }
+ }
+ CGAffineTransform transform=CGAffineTransformMake(g.scale,0,0,g.scale,g.x,g.y);
+ CGPathRef transformed=CGPathCreateCopyByTransformingPath(path,&transform);
+ CGPathRelease(path);
+ return transformed;
+}
+static NSArray<CALayer *> *JBOriginalLayers(UIView *host) {
+ NSMutableArray *layers=[NSMutableArray array];
+ for(NSString *key in @[JBStr("bodyLayer"),JBStr("fillLayer"),JBStr("pinLayer"),JBStr("boltLayer"),JBStr("boltMaskLayer")]) {
+  id layer=JBObjectGetter(host,key);
+  if([layer isKindOfClass:CALayer.class] && ![layers containsObject:layer]) [layers addObject:layer];
+ }
+ /* Require the three essential, known layers. Unknown implementations stay native. */
+ for(NSString *key in @[JBStr("bodyLayer"),JBStr("fillLayer"),JBStr("pinLayer")])
+  if(![JBObjectGetter(host,key) isKindOfClass:CALayer.class]) return nil;
+ return layers;
+}
+static int JBOutlineForUIColor(UIColor *color,UITraitCollection *traits) {
+ if(![color isKindOfClass:UIColor.class]) return -1;
+ UIColor *resolved=[color resolvedColorWithTraitCollection:traits];
+ CGFloat r=0,g=0,b=0,a=0,w=0;
+ if([resolved getRed:&r green:&g blue:&b alpha:&a]) return JBIconOutlineForRGB(r,g,b,a);
+ if([resolved getWhite:&w alpha:&a]) return JBIconOutlineForRGB(w,w,w,a);
+ return -1;
+}
+static BOOL JBUseDarkOutline(UIView *host) {
+ UITraitCollection *traits=host.traitCollection;
+ for(NSString *name in @[JBStr("bodyColor"),JBStr("foregroundColor")]) {
+  int choice=JBOutlineForUIColor(JBObjectGetter(host,name),traits);
+  if(choice>=0) return choice==1;
+ }
+ id body=JBObjectGetter(host,JBStr("bodyLayer"));
+ if([body isKindOfClass:CAShapeLayer.class]) {
+  CAShapeLayer *shape=body;
+  CGColorRef colors[]={shape.strokeColor,shape.fillColor};
+  for(unsigned i=0;i<2;i++) if(colors[i]) {
+   int choice=JBOutlineForUIColor([UIColor colorWithCGColor:colors[i]],traits);
+   if(choice>=0) return choice==1;
+  }
+ }
+ int choice=JBOutlineForUIColor(host.tintColor,traits);
+ if(choice<0) choice=JBOutlineForUIColor(UIColor.labelColor,traits);
+ return choice==1;
+}
+static void JBApply(UIView *host) {
+ if(![NSThread isMainThread]) return;
+ JBKeysInit();
+ [JBHosts addObject:host];
+ if([(NSNumber *)objc_getAssociatedObject(host,&JBCallKey) unsignedIntegerValue]) return;
+ NSString *logName=NSStringFromClass(host.class);
+ if(JBShouldLog([JBStr("enter/") stringByAppendingString:logName],6))
+  JBLog("apply %s enabled=%d window=%d statusbar=%d",object_getClassName(host),JBEnabled,host.window!=nil,JBIsStatusBar(host));
+ if(!JBEnabled || !host.window || !JBIsStatusBar(host)) {JBRestore(host);return;}
+ if(!JBSignature(host.class,JBSel("chargePercent"),"d",NULL)) {JBRestore(host);return;}
+ double level=((double(*)(id,SEL))objc_msgSend)(host,JBSel("chargePercent"));
+ double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
+ double padX=hostW*0.055,padY=hostH*0.09;
+ JBIconGeometry g=JBIconCalculateShape(hostW+padX*2.0,hostH+padY*2.0,level,JBShape);
+ NSArray<CALayer *> *layers=JBOriginalLayers(host);
+ if(!g.valid || !layers.count) {
+  if(JBShouldLog([JBStr("restore/") stringByAppendingString:logName],6))
+   JBLog("apply %s level=%.2f valid=%d layers=%lu bounds=%.1fx%.1f -> skip",object_getClassName(host),level,g.valid,(unsigned long)layers.count,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds));
+  JBRestore(host);return;
+ }
+ if(JBShouldLog([JBStr("ok/") stringByAppendingString:logName],4))
+  JBLog("apply %s level=%.2f valid=%d layers=%lu bounds=%.1fx%.1f -> draw",object_getClassName(host),level,g.valid,(unsigned long)layers.count,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds));
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBStateKey);
+ if(!state) {
+  state=[NSMutableDictionary dictionary];
+  state[JBSnapshotsKey]=[NSMapTable weakToStrongObjectsMapTable];
+  state[JBLabelKey]=[NSHashTable weakObjectsHashTable];
+  CALayer *container=[CALayer layer]; container.name=JBStr("JiboBatteryIcon");
+  CALayer *spin=[CALayer layer]; spin.name=JBStr("JiboBatterySpin");
+  [container addSublayer:spin];
+  CATransform3D persp=CATransform3DIdentity; persp.m34=-1.0/520.0;
+  container.sublayerTransform=persp;
+  objc_setAssociatedObject(container,&JBSpinKey,spin,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  CAShapeLayer *fill=[CAShapeLayer layer],*outline=[CAShapeLayer layer];
+  CALayer *clip=[CALayer layer]; clip.backgroundColor=UIColor.blackColor.CGColor;
+  fill.mask=clip;
+  CAShapeLayer *slot=[CAShapeLayer layer];
+  slot.name=JBStr("JiboBatterySlot");
+  slot.fillColor=[UIColor colorWithRed:0.420 green:0.478 blue:0.600 alpha:1].CGColor;
+  [spin addSublayer:slot];
+  [spin addSublayer:fill];
+  CAShapeLayer *face=[CAShapeLayer layer];
+  face.name=JBStr("JiboBatteryFace");
+  [spin addSublayer:face];
+  [spin addSublayer:outline];
+  state[JBSlotKey]=slot; state[JBFaceKey]=face;
+  state[JBContainerKey]=container; state[JBFillKey]=fill;
+  state[JBOutlineKey]=outline; state[JBClipKey]=clip;
+  CAShapeLayer *shadeMask=[CAShapeLayer layer];
+  shadeMask.fillColor=UIColor.blackColor.CGColor; shadeMask.strokeColor=NULL;
+  CAGradientLayer *shade=[CAGradientLayer layer];
+  shade.name=JBStr("JiboBatteryShade");
+  shade.colors=[NSArray arrayWithObjects:(id)[UIColor colorWithWhite:1.0 alpha:0.30].CGColor,
+                (id)[UIColor colorWithWhite:1.0 alpha:0.17].CGColor,
+                (id)[UIColor colorWithWhite:1.0 alpha:0.33].CGColor,
+                (id)[UIColor colorWithWhite:1.0 alpha:0.02].CGColor,
+                (id)[UIColor colorWithWhite:0.0 alpha:0.13].CGColor,nil];
+  shade.locations=[NSArray arrayWithObjects:@0.0,@0.27,@0.305,@0.46,@1.0,nil];
+  shade.startPoint=CGPointMake(0.5,0.0); shade.endPoint=CGPointMake(0.5,1.0);
+  shade.mask=shadeMask;
+  [fill addSublayer:shade];
+  state[JBShadeKey]=shade; state[JBShadeMaskKey]=shadeMask;
+
+  CAShapeLayer *waterClip=[CAShapeLayer layer];
+  waterClip.backgroundColor=NULL; waterClip.fillColor=UIColor.blackColor.CGColor;
+  objc_setAssociatedObject(container,&JBWaterClipKey,waterClip,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  CAShapeLayer *glow=[CAShapeLayer layer];
+  glow.name=JBStr("JiboBatteryGlow");
+  glow.zPosition=1;glow.fillColor=UIColor.whiteColor.CGColor;
+  glow.strokeColor=NULL;glow.opacity=0.0;
+  [spin addSublayer:glow]; state[JBGlowKey]=glow;
+  CALayer *text=[CALayer layer];
+  text.name=JBStr("JiboBatteryPercent");
+  text.contentsScale=JBPixelScale();
+  text.contentsGravity=JBStr("center");
+  text.zPosition=6;
+  CAShapeLayer *boltLayer=[CAShapeLayer layer];
+  boltLayer.name=JBStr("JiboBatteryBoltShape");
+  boltLayer.zPosition=5;
+  [spin addSublayer:boltLayer]; state[JBBoltKey]=boltLayer;
+  [spin addSublayer:text]; state[JBTextKey]=text;
+  [host.layer addSublayer:container];
+  objc_setAssociatedObject(host,&JBStateKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ JBReveal(state);
+ CALayer *container=state[JBContainerKey];
+ CAShapeLayer *fill=state[JBFillKey],*outline=state[JBOutlineKey];
+ CALayer *clip=state[JBClipKey];
+ NSMapTable *snapshots=state[JBSnapshotsKey]; [snapshots removeAllObjects];
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ for(CALayer *layer in layers) { [snapshots setObject:@(layer.opacity) forKey:layer]; layer.opacity=0; }
+ UIView *label=JBObjectGetter(host,JBStr("percentageLabel"));
+ NSHashTable *labels=state[JBLabelKey]; [labels removeAllObjects];
+ if([label isKindOfClass:UIView.class]) {
+  [labels addObject:label];
+  if(!state[JBLabelHiddenKey]) state[JBLabelHiddenKey]=@(label.hidden);
+  label.hidden=YES;
+ }
+ state[JBSuppressedKey]=@YES; container.hidden=NO;
+ double sc=JBPixelScale();
+ container.frame=CGRectMake(JBSnap(-padX,sc),JBSnap(-padY,sc),JBSnap(hostW+padX*2.0,sc),JBSnap(hostH+padY*2.0,sc));
+ container.zPosition=10;
+ CALayer *spinLayer=objc_getAssociatedObject(container,&JBSpinKey);
+ if(spinLayer) spinLayer.frame=container.bounds;
+ fill.frame=container.bounds; outline.frame=container.bounds;
+ CGPathRef path=JBCreatePath(g,JBShape);
+ CGPathRef fillPath=JBCreateFillPath(g,JBShape);
+ fill.path=fillPath; outline.path=path;
+ CAGradientLayer *shade=state[JBShadeKey];
+ CAShapeLayer *shadeMask=state[JBShadeMaskKey];
+ if(shade) {
+  shade.frame=fill.bounds;
+  shade.hidden=!JBGlossOn;
+  if(shadeMask) {shadeMask.frame=fill.bounds; shadeMask.path=path;}
+ }
+ CAShapeLayer *glow=state[JBGlowKey];
+ glow.path=path; glow.frame=container.bounds;
+ CGPathRelease(path);
+ if(fillPath) CGPathRelease(fillPath);
+ int percent0=JBIconPercent(level);
+ JBColor fillColor=(JBLowColor&&percent0>=0&&percent0<=20)?JBColorLow():JBThemeFill();
+ /* 曜石黑这种深底：高光整块压到 ~44%，否则白高光把黑洗成灰、糊成一团 */
+ if(shade) {
+  double luma0=0.299*fillColor.r+0.587*fillColor.g+0.114*fillColor.b;
+  shade.opacity=(luma0<0.30)?(float)(0.30+0.70*luma0/0.30):1.0f;
+ }
+ fill.fillColor=[UIColor colorWithRed:fillColor.r green:fillColor.g blue:fillColor.b alpha:1].CGColor;
+ outline.fillColor=UIColor.clearColor.CGColor;
+ outline.strokeColor=[UIColor colorWithWhite:JBUseDarkOutline(host)?0.08:0.97 alpha:1].CGColor;
+ double sc2=JBPixelScale();
+ double strokeBase=(JBStroke==0)?0.85:((JBStroke==2)?1.30:1.05);
+ outline.lineWidth=JBSnap(strokeBase*g.scale,sc2);
+ if(outline.lineWidth<1.0/sc2) outline.lineWidth=1.0/sc2;
+ outline.lineJoin=kCALineJoinRound;
+ CAShapeLayer *waterClip=objc_getAssociatedObject(container,&JBWaterClipKey);
+ double containerH=CGRectGetHeight(container.bounds);
+ if(JBWaterFill&&waterClip) {
+  fill.mask=waterClip;
+  waterClip.frame=container.bounds;
+  if(level<=0.0) {waterClip.path=NULL;}
+  else {
+   double topY=containerH*(1.0-level);
+   CGPathRef wp=JBCreateWaterPath(container.bounds,topY,1.15);
+   waterClip.path=wp; CGPathRelease(wp);
+   NSString *rippleKey=JBStr("jiboWaterRipple");
+   if(![waterClip animationForKey:rippleKey]) {
+    CABasicAnimation *ripple=[CABasicAnimation animationWithKeyPath:JBStr("transform.translation.x")];
+    ripple.fromValue=@0.0; ripple.toValue=@(-JBWaterPeriod);
+    ripple.duration=2.6/JBSpeed; ripple.repeatCount=HUGE_VALF;
+    ripple.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    [waterClip addAnimation:ripple forKey:rippleKey];
+   }
+  }
+ } else {
+  fill.mask=clip;
+  clip.frame=CGRectMake(0,0,g.x+g.fillWidth*g.scale,containerH);
+  if(level==0) clip.frame=CGRectZero;
+ }
+ /* Non-charging: digits own the whole bar. Charging: bolt + digits, with the
+  * bolt breathing and the whole icon advancing / retreating. */
+ CGColorRef ink=[UIColor colorWithWhite:JBInkWhite(JBUseDarkOutline(host)) alpha:1].CGColor;
+ CGPathRef bodyPath=JBCreatePath(g,JBShape);
+ BOOL cute=JBIconShapeIsCute(JBShape);
+ id pinLayer=JBObjectGetter(host,JBStr("pinLayer"));
+ if([pinLayer isKindOfClass:CALayer.class]) ((CALayer *)pinLayer).hidden=cute;
+ CAShapeLayer *slot=state[JBSlotKey];
+ CAShapeLayer *face=state[JBFaceKey];
+ if(slot){ slot.path=bodyPath; slot.hidden=!cute; }
+ if(face){
+  CGPathRef facePath=JBCreateFacePath(g,JBShape);
+  face.path=facePath;
+  if(facePath) CGPathRelease(facePath);
+  face.hidden=!cute;
+  if(cute){
+   BOOL faceDark=JBUseDarkOutline(host);
+   UIColor *faceColor=JBIconShapeFaceFixedDark(JBShape)
+     ? [UIColor colorWithWhite:0.08 alpha:1]
+     : [UIColor colorWithWhite:JBInkWhite(faceDark) alpha:1];
+   face.fillColor=faceColor.CGColor;
+  }
+ }
+ CGPathRef boltPath=JBCreateBoltPath(g,JBShape);
+ CAShapeLayer *bolt=state[JBBoltKey];
+ bolt.frame=container.bounds;bolt.path=boltPath;bolt.fillColor=ink;bolt.strokeColor=NULL;
+ CGPathRelease(boltPath);
+ int percent=JBIconPercent(level);
+ BOOL charging=JBIsCharging(host)!=0;
+ bolt.hidden=cute||!charging;
+ JBApplySpin(container,percent,charging);
+ if(charging&&JBChargeAnim) {
+  double boltDuration=0.78/JBSpeed;
+  CAAnimation *curBreath=[bolt animationForKey:JBBoltAnimationKey];
+  if(!curBreath||fabs(curBreath.duration-boltDuration)>0.0005) {
+   [bolt removeAnimationForKey:JBBoltAnimationKey];
+   CABasicAnimation *breath=[CABasicAnimation animationWithKeyPath:JBStr("opacity")];
+   breath.fromValue=@1.0;breath.toValue=@0.42;
+   breath.duration=boltDuration;breath.autoreverses=YES;breath.repeatCount=HUGE_VALF;
+   breath.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+   [bolt addAnimation:breath forKey:JBBoltAnimationKey];
+  }
+  double shakeDuration=0.42/JBSpeed;
+  CAAnimation *curShake=[container animationForKey:JBPulseAnimationKey];
+  if(!curShake||fabs(curShake.duration-shakeDuration)>0.0005) {
+   [container removeAnimationForKey:JBPulseAnimationKey];
+   CAKeyframeAnimation *advance=[CAKeyframeAnimation animationWithKeyPath:JBStr("transform.translation.x")];
+   advance.values=@[@(-3.0*g.scale),@(3.0*g.scale)];
+   advance.keyTimes=@[@0.0,@1.0];
+   advance.duration=shakeDuration;advance.autoreverses=YES;advance.repeatCount=HUGE_VALF;
+   advance.removedOnCompletion=YES;
+   advance.timingFunctions=@[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
+                             [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
+   [container addAnimation:advance forKey:JBPulseAnimationKey];
+  }
+ } else if(charging) {
+  [bolt removeAnimationForKey:JBBoltAnimationKey];
+  [container removeAnimationForKey:JBPulseAnimationKey];
+  container.transform=CATransform3DIdentity;
+ } else {
+  [bolt removeAnimationForKey:JBBoltAnimationKey];
+  [container removeAnimationForKey:JBPulseAnimationKey];
+  container.transform=CATransform3DIdentity;
+ }
+ /* 1.0.16 呼吸光：充电时整条电量跟着闪电一起明暗 */
+ BOOL breathOn=(charging&&JBChargeAnim&&JBChargeBreath&&JBIconShouldPulse(level,1));
+ if(breathOn) {
+  double breathDuration=0.78/JBSpeed;
+  CAAnimation *curBreath=[fill animationForKey:JBBreathAnimationKey];
+  if(!curBreath||fabs(curBreath.duration-breathDuration)>0.0005) {
+   [fill removeAnimationForKey:JBBreathAnimationKey];
+   CABasicAnimation *breath=[CABasicAnimation animationWithKeyPath:JBStr("opacity")];
+   breath.fromValue=@1.0;breath.toValue=@0.80;
+   breath.duration=breathDuration;breath.autoreverses=YES;breath.repeatCount=HUGE_VALF;
+   breath.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+   [fill addAnimation:breath forKey:JBBreathAnimationKey];
+  }
+ } else if([fill animationForKey:JBBreathAnimationKey]) {
+  [fill removeAnimationForKey:JBBreathAnimationKey];fill.opacity=1.0;
+ }
+ /* 低电量轻闪：<=10% 且没在充电时整颗图标慢慢呼吸一次，提醒该充电了 */
+ BOOL blinkOn=(JBLowColor&&!charging&&percent>=0&&percent<=10);
+ if(blinkOn) {
+  if(![container animationForKey:JBBlinkAnimationKey]) {
+   CABasicAnimation *blink=[CABasicAnimation animationWithKeyPath:JBStr("opacity")];
+   blink.fromValue=@1.0;blink.toValue=@0.50;blink.duration=1.15;
+   blink.autoreverses=YES;blink.repeatCount=HUGE_VALF;
+   blink.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+   [container addAnimation:blink forKey:JBBlinkAnimationKey];
+  }
+ } else if([container animationForKey:JBBlinkAnimationKey]) {
+  [container removeAnimationForKey:JBBlinkAnimationKey];container.opacity=1.0;
+ }
+ /* 满电高光：第一次冲到 100% 时打一次白光，之后回到 100% 以下再重新武装 */
+ CAShapeLayer *glowLayer=state[JBGlowKey];
+ if(percent>=100&&JBFullGlow) {
+  if(glowLayer&&![state[JBGlowDoneKey] boolValue]) {
+   CAKeyframeAnimation *flash=[CAKeyframeAnimation animationWithKeyPath:JBStr("opacity")];
+   flash.values=@[@0.0,@0.92,@0.0];
+   flash.keyTimes=@[@0.0,@0.30,@1.0];
+   flash.duration=1.15;flash.repeatCount=1;flash.removedOnCompletion=YES;
+   [glowLayer addAnimation:flash forKey:JBGlowAnimationKey];
+   glowLayer.opacity=0.0;
+   state[JBGlowDoneKey]=@YES;
+  }
+ } else state[JBGlowDoneKey]=@NO;
+ CGPathRelease(bodyPath);
+ CALayer *text=state[JBTextKey];
+ if(text) {
+  if(percent<0||!JBShowDigits||cute) {text.hidden=YES;}
+  else {
+   double availPt=JBIconTextAvailUnits(JBShape,charging?1:0)*g.scale*0.97;
+   double capPt=JBFontCap*JBIconTextCapScale(JBShape);
+   /* 充电时闪电占左侧：普通形状固定在 21.4，枪械形状跟着机匣中心右移一点 */
+   double tx=JBIconTextCenterX(JBShape);
+   if(charging) tx=JBIconShapeIsGun(JBShape)?tx+3.2:21.4;
+   CGPoint textPos=CGPointMake(g.x+(tx+JBPercentDX)*g.scale,
+                               g.y+(JBIconTextCenterY(JBShape)-JBPercentDY)*g.scale);
+   /* 分段双色：填充线左侧一种墨色、右侧"抠空"一种；水位模式不做横向切分 */
+   BOOL splitOn=!(JBWaterFill&&waterClip);
+   double splitCenter=splitOn?(g.x+g.fillWidth*g.scale-textPos.x):0.0;
+   double fillLuma=0.299*fillColor.r+0.587*fillColor.g+0.114*fillColor.b;
+   BOOL cutInk=(fillLuma>0.55);
+   int splitTag=(int)lround(splitCenter*4.0);
+   int lookTag=JBShape*1000000+JBTheme*100000+(int)lround(capPt*100.0)*100+(JBDigitStroke?50:0)+(JBFontSystem?25:0)
+              +(cutInk?7:0)+splitTag;
+   int geomTag=(int)lround(g.scale*120.0)*10000000+lookTag;
+   BOOL dark=JBUseDarkOutline(host);
+   BOOL dirty=([state[JBPctCacheKey] intValue]!=percent)||([state[JBChargeCacheKey] boolValue]!=charging)
+             ||([state[JBInkCacheKey] boolValue]!=dark)||([state[JBGeomCacheKey] intValue]!=geomTag)
+             ||([state[JBSplitCacheKey] intValue]!=splitTag)
+             ||fabs([state[JBFontCapCacheKey] doubleValue]-JBFontCap)>0.001;
+   if(dirty||!text.contents) {
+    UIColor *inkColor=[UIColor colorWithWhite:JBInkWhite(JBUseDarkOutline(host)) alpha:1];
+    UIColor *cutColor=splitOn?[UIColor colorWithWhite:(cutInk?0.06:0.98) alpha:1]:nil;
+    double iw=0,ih=0;
+    CGImageRef cg=JBCreatePercentImage(percent,inkColor,availPt,capPt,0.8*g.scale,splitCenter,cutColor,&iw,&ih);
+    if(cg) {
+     text.contents=(__bridge id)cg;CGImageRelease(cg);
+     text.contentsScale=JBPixelScale();
+     text.bounds=CGRectMake(0,0,iw,ih);
+     state[JBPctCacheKey]=@(percent);state[JBChargeCacheKey]=@(charging);
+     state[JBInkCacheKey]=@(dark);state[JBGeomCacheKey]=@(geomTag);
+     state[JBFontCapCacheKey]=@(JBFontCap);state[JBSplitCacheKey]=@(splitTag);
+    }
+   }
+   double sc3=JBPixelScale();
+   text.position=CGPointMake(JBSnap(textPos.x,sc3),JBSnap(textPos.y,sc3));
+   text.hidden=(text.contents==NULL);
+  }
+ }
+ if(!JBChargeAnim||!JBIconShouldPulse(level,charging)) {[container removeAnimationForKey:JBPulseAnimationKey];container.transform=CATransform3DIdentity;}
+ [CATransaction commit];
+ JBSetPulse(state,JBIconShouldPulse(level,JBIsCharging(host)));
+}
+static void JBApplyRetainedAdapter(void *context) {
+ UIView *host=(__bridge_transfer UIView *)context;
+ if(host) JBApply(host);
+}
+static void JBUpdate(UIView *host) {
+ if(NSThread.isMainThread) JBApply(host);
+ else dispatch_async_f(dispatch_get_main_queue(),(void *)CFBridgingRetain(host),JBApplyRetainedAdapter);
+}
+
+/* Fixed per-class trampolines; originals are atomically visible before publication. */
+typedef struct {Class cls; _Atomic(IMP) layout,charge,window,tint,traits;} JBHook;
+static JBHook JBHooks[2];
+static void JBEndNative(UIView *host,BOOL tracked,BOOL completed) {
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBCallKey) unsignedIntegerValue];
+ if(tracked && depth) {
+  depth--;
+  if(depth) {objc_setAssociatedObject(host,&JBCallKey,@(depth),OBJC_ASSOCIATION_RETAIN_NONATOMIC);return;}
+  objc_setAssociatedObject(host,&JBCallKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ if(completed) JBUpdate(host);
+ else if(NSThread.isMainThread) JBRestore(host);
+}
+static void JBRunVoid(UIView *s,SEL c,_Atomic(IMP) *slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL))original)(s,c);completed=YES;}
+ @finally {JBEndNative(s,tracked,completed);}
+}
+static void JBRunCharge(UIView *s,SEL c,double v,_Atomic(IMP) *slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL,double))original)(s,c,v);completed=YES;}
+ @finally {JBEndNative(s,tracked,completed);}
+}
+static void JBLayout0(UIView *s,SEL c) {JBRunVoid(s,c,&JBHooks[0].layout);}
+static void JBLayout1(UIView *s,SEL c) {JBRunVoid(s,c,&JBHooks[1].layout);}
+static void JBCharge0(UIView *s,SEL c,double v) {JBRunCharge(s,c,v,&JBHooks[0].charge);}
+static void JBCharge1(UIView *s,SEL c,double v) {JBRunCharge(s,c,v,&JBHooks[1].charge);}
+static void JBWindow0(UIView *s,SEL c) {JBRunVoid(s,c,&JBHooks[0].window);}
+static void JBWindow1(UIView *s,SEL c) {JBRunVoid(s,c,&JBHooks[1].window);}
+static void JBRunTraits(UIView *s,SEL c,UITraitCollection *v,_Atomic(IMP) *slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL,id))original)(s,c,v);completed=YES;}
+ @finally {JBEndNative(s,tracked,completed);}
+}
+static void JBTint0(UIView *s,SEL c) {JBRunVoid(s,c,&JBHooks[0].tint);}
+static void JBTint1(UIView *s,SEL c) {JBRunVoid(s,c,&JBHooks[1].tint);}
+static void JBTraits0(UIView *s,SEL c,UITraitCollection *v) {JBRunTraits(s,c,v,&JBHooks[0].traits);}
+static void JBTraits1(UIView *s,SEL c,UITraitCollection *v) {JBRunTraits(s,c,v,&JBHooks[1].traits);}
+static void JBSwap(Class cls,SEL sel,IMP replacement,_Atomic(IMP) *slot) {
+ Method inherited=class_getInstanceMethod(cls,sel);
+ IMP original=method_getImplementation(inherited);
+ if(!original || original==replacement) return;
+ atomic_store_explicit(slot,original,memory_order_release);
+ if(class_addMethod(cls,sel,replacement,method_getTypeEncoding(inherited))) return;
+ IMP previous=method_setImplementation(class_getInstanceMethod(cls,sel),replacement);
+ if(previous && previous!=replacement) atomic_store_explicit(slot,previous,memory_order_release);
+}
+static void JBInstall(void) {
+ const char *names[]={"_UIBatteryView","STUIBatteryView"};
+ for(unsigned i=0;i<2;i++) {
+  if(JBHooks[i].cls) continue;
+  Class cls=objc_getClass(names[i]);
+  if(!cls || ![cls isSubclassOfClass:UIView.class]) {JBLog("install: candidate %s missing",names[i]);continue;}
+  BOOL related=NO;
+  for(unsigned j=0;j<2;j++) if(JBHooks[j].cls && ([cls isSubclassOfClass:JBHooks[j].cls] || [JBHooks[j].cls isSubclassOfClass:cls])) related=YES;
+  if(related) continue;
+  if(!JBSignature(cls,@selector(layoutSubviews),"v",NULL) || !JBSignature(cls,@selector(didMoveToWindow),"v",NULL)
+     || !JBSignature(cls,JBSel("setChargePercent:"),"v","d")
+     || !JBSignature(cls,JBSel("chargePercent"),"d",NULL)) {
+   JBLog("install: %s rejected layout=%d window=%d set=%d get=%d",names[i],
+     JBSignature(cls,@selector(layoutSubviews),"v",NULL),JBSignature(cls,@selector(didMoveToWindow),"v",NULL),
+     JBSignature(cls,JBSel("setChargePercent:"),"v","d"),
+     JBSignature(cls,JBSel("chargePercent"),"d",NULL));
+   continue;
+  }
+  JBHooks[i].cls=cls;
+  JBLog("install: hooked %s",names[i]);
+  JBSwap(cls,@selector(layoutSubviews),i?(IMP)JBLayout1:(IMP)JBLayout0,&JBHooks[i].layout);
+  JBSwap(cls,JBSel("setChargePercent:"),i?(IMP)JBCharge1:(IMP)JBCharge0,&JBHooks[i].charge);
+  JBSwap(cls,@selector(didMoveToWindow),i?(IMP)JBWindow1:(IMP)JBWindow0,&JBHooks[i].window);
+  if(JBSignature(cls,@selector(tintColorDidChange),"v",NULL))
+   JBSwap(cls,@selector(tintColorDidChange),i?(IMP)JBTint1:(IMP)JBTint0,&JBHooks[i].tint);
+  if(JBSignature(cls,@selector(traitCollectionDidChange:),"v","@"))
+   JBSwap(cls,@selector(traitCollectionDidChange:),i?(IMP)JBTraits1:(IMP)JBTraits0,&JBHooks[i].traits);
+ }
+}
+static BOOL JBBoolPref(const char *key,BOOL fallback) {
+ CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
+ BOOL result=fallback;
+ if(value) {if(CFGetTypeID(value)==CFBooleanGetTypeID()) result=CFBooleanGetValue(value);CFRelease(value);}
+ return result;
+}
+static double JBDoublePref(const char *key,double fallback) {
+ CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
+ double result=fallback;
+ if(value) {
+  if(CFGetTypeID(value)==CFStringGetTypeID()) {
+   char buffer[40];
+   if(CFStringGetCString((CFStringRef)value,buffer,sizeof buffer,kCFStringEncodingUTF8)) {
+    char *end=NULL;double parsed=strtod(buffer,&end);
+    if(end&&*end=='\0'&&isfinite(parsed)) result=parsed;
+   }
+  } else if(CFGetTypeID(value)==CFNumberGetTypeID()) {
+   double parsed=0;
+   if(CFNumberGetValue((CFNumberRef)value,kCFNumberDoubleType,&parsed)&&isfinite(parsed)) result=parsed;
+  }
+  CFRelease(value);
+ }
+ return result;
+}
+static int JBIntPref(const char *key,int fallback) {
+ CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
+ int result=fallback;
+ if(value) {
+  if(CFGetTypeID(value)==CFNumberGetTypeID()) {
+   long parsed=0;
+   if(CFNumberGetValue((CFNumberRef)value,kCFNumberLongType,&parsed)) result=(int)parsed;
+  } else if(CFGetTypeID(value)==CFStringGetTypeID()) {
+   char buffer[40];
+   if(CFStringGetCString((CFStringRef)value,buffer,sizeof buffer,kCFStringEncodingUTF8)) {
+    char *end=NULL;long parsed=strtol(buffer,&end,10);
+    if(end&&*end=='\0') result=(int)parsed;
+   }
+  } else if(CFGetTypeID(value)==CFBooleanGetTypeID()) {
+   result=CFBooleanGetValue((CFBooleanRef)value)?1:0;
+  }
+  CFRelease(value);
+ }
+ return result;
+}
+static void JBReload(void) {
+ JBKeysInit();JBDomainInit();
+ CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr("Enabled"),JBDomain);
+ JBEnabled=YES;
+ if(value) {if(CFGetTypeID(value)==CFBooleanGetTypeID()) JBEnabled=CFBooleanGetValue(value); CFRelease(value);}
+ JBShowDigits=JBBoolPref("DigitsEnabled",YES);
+ JBFontSystem=JBBoolPref("SystemFont",NO);
+ JBChargeAnim=JBBoolPref("ChargeAnim",YES);
+ JBSpeed=JBDoublePref("AnimSpeed",1.0);
+ if(JBSpeed<0.2) JBSpeed=0.2;
+ if(JBSpeed>5.0) JBSpeed=5.0;
+ JBFontCap=JBDoublePref("FontCap",8.9);
+ if(JBFontCap<7.5) JBFontCap=7.5;
+ if(JBFontCap>9.5) JBFontCap=9.5;
+ JBShape=JBIntPref("IconShape",0);
+ if(JBShape<0) JBShape=0;
+ if(JBShape>JB_SHAPE_MAX) JBShape=JB_SHAPE_MAX;
+ JBTheme=JBIntPref("Theme",0);
+ if(JBTheme<0) JBTheme=0;
+ if(JBTheme>8) JBTheme=8;
+ JBWaterFill=JBBoolPref("WaterFill",NO);
+ JBGlossOn=JBBoolPref("GlossOn",YES);
+ JBSpinWhen=JBIntPref("SpinWhen",1);
+ if(JBSpinWhen<0) JBSpinWhen=0;
+ if(JBSpinWhen>4) JBSpinWhen=4;
+ JBSpinSeconds=JBDoublePref("SpinSeconds",3.0);
+ if(JBSpinSeconds<0.8) JBSpinSeconds=0.8;
+ if(JBSpinSeconds>8.0) JBSpinSeconds=8.0;
+ JBSpinAxis=JBIntPref("SpinAxis",0);
+ if(JBSpinAxis<0) JBSpinAxis=0;
+ if(JBSpinAxis>1) JBSpinAxis=1;
+ JBStroke=JBIntPref("StrokeWeight",1);
+ if(JBStroke<0) JBStroke=0;
+ if(JBStroke>2) JBStroke=2;
+ JBLowColor=JBBoolPref("LowBatteryColor",YES);
+ JBChargeBreath=JBBoolPref("ChargeBreath",YES);
+ JBDigitStroke=JBBoolPref("DigitStroke",YES);
+ JBFullGlow=JBBoolPref("FullGlow",YES);
+ JBPercentDX=JBDoublePref("OffsetX",0.0);
+ JBPercentDY=JBDoublePref("OffsetY",4.3);
+ if(JBPercentDX<-40.0) JBPercentDX=-40.0;
+ if(JBPercentDX>40.0) JBPercentDX=40.0;
+ if(JBPercentDY<-40.0) JBPercentDY=-40.0;
+ if(JBPercentDY>40.0) JBPercentDY=40.0;
+ JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
+ for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
+}
+
+/* ---- 0.3.0 settings bridge ------------------------------------------------
+   Preferences crashed inside CoreFoundation the moment it touched a string
+   object coming from our dylib (JBSGroupAction -> URLWithString: ->
+   CFStringGetLength), with a PAC-style SIGBUS. So the preferences side now
+   only posts a plain C-level Darwin notification; every piece of UIKit work
+   happens here, in SpringBoard, where the same dylib is already proven to run
+   (the status bar hook applies and draws). --------------------------------- */
+
+static UIImage *JBCardImage(void) {
+ Dl_info location={0};
+ if(!dladdr((const void *)&JBCardImage,&location) || !location.dli_fname) return nil;
+ const char *slash=strrchr(location.dli_fname,'/');
+ if(!slash) return nil;
+ static const char suffix[]="/JiboBatteryIconResources.bundle/SponsorWeChat.jpeg";
+ size_t directoryLength=(size_t)(slash-location.dli_fname);
+ if(directoryLength+sizeof(suffix)>PATH_MAX) return nil;
+ char path[PATH_MAX];
+ int written=snprintf(path,sizeof(path),"%.*s%s",(int)directoryLength,location.dli_fname,suffix);
+ if(written<=0 || (size_t)written>=sizeof(path)) return nil;
+ UIImage *image=[UIImage imageWithContentsOfFile:[NSString stringWithUTF8String:path]];
+ if(!image || image.size.width<=0 || image.size.height<=0) return nil;
+ return image;
+}
+
+static void JBShowSponsorCard(void) {
+ @try {
+  UIImage *image=JBCardImage();
+  if(!image) {JBLog("bridge sponsor: image missing");return;}
+  UIViewController *host=nil;
+  for(UIWindow *window in UIApplication.sharedApplication.windows)
+   if(window.isKeyWindow && window.rootViewController) {host=window.rootViewController;break;}
+  if(!host) {
+   for(UIWindow *window in UIApplication.sharedApplication.windows)
+    if(window.rootViewController) {host=window.rootViewController;break;}
+  }
+  if(!host) {JBLog("bridge sponsor: no host controller");return;}
+  while(host.presentedViewController) host=host.presentedViewController;
+  UIViewController *page=[UIViewController new];
+  UIView *root=page.view;
+  root.backgroundColor=[UIColor colorWithWhite:0.0 alpha:0.92];
+  CGFloat width=root.bounds.size.width,height=root.bounds.size.height;
+  if(width<=0 || height<=0) {width=[UIScreen mainScreen].bounds.size.width;height=[UIScreen mainScreen].bounds.size.height;}
+  CGFloat ratio=image.size.height/image.size.width;
+  CGFloat drawWidth=width*0.80,drawHeight=drawWidth*ratio;
+  if(drawHeight>height*0.62) {drawHeight=height*0.62;drawWidth=drawHeight/ratio;}
+  UIImageView *picture=[[UIImageView alloc] initWithImage:image];
+  picture.frame=CGRectMake((width-drawWidth)/2,(height-drawHeight)/2-30,drawWidth,drawHeight);
+  picture.contentMode=UIViewContentModeScaleAspectFit;
+  picture.accessibilityLabel=JBStr("微信支付赞助二维码");
+  UILabel *hint=[[UILabel alloc] initWithFrame:CGRectMake(0,CGRectGetMaxY(picture.frame)+18,width,44)];
+  hint.text=JBStr("微信扫码赞助，完全自愿");
+  hint.textColor=UIColor.whiteColor;
+  hint.textAlignment=NSTextAlignmentCenter;
+  hint.font=[UIFont systemFontOfSize:16];
+  UIButton *close=[UIButton buttonWithType:UIButtonTypeSystem];
+  close.frame=CGRectMake(width/2-80,height-110,160,52);
+  [close setTitle:JBStr("关闭") forState:UIControlStateNormal];
+  close.titleLabel.font=[UIFont boldSystemFontOfSize:19];
+  close.backgroundColor=[UIColor colorWithWhite:1.0 alpha:0.14];
+  close.layer.cornerRadius=12.0;
+  [close setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+  [close addTarget:JBTapTargetObject() action:JBSel("jb014ClosePage:") forControlEvents:UIControlEventTouchUpInside];
+  [root addSubview:picture];
+  [root addSubview:hint];
+  [root addSubview:close];
+  [host presentViewController:page animated:YES completion:nil];
+  JBLog("bridge sponsor: sheet shown %.0fx%.0f image=%.0fx%.0f",width,height,drawWidth,drawHeight);
+ } @catch(NSException *exception) {
+  JBLog("bridge sponsor threw %s: %s",exception.name.UTF8String,exception.reason.UTF8String);
+ }
+}
+
+static void JBOpenQQFromBridge(void) {
+ @try {
+  NSURL *url=[NSURL URLWithString:JBStr("mqqapi://card/show_pslcard?src_type=internal&version=1&uin=934601686&card_type=group&source=external")];
+  if(!url) {JBLog("bridge qq: url nil");return;}
+  [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+  JBLog("bridge qq: handed to openURL");
+ } @catch(NSException *exception) {
+  JBLog("bridge qq threw %s: %s",exception.name.UTF8String,exception.reason.UTF8String);
+ }
+}
+
+static void JBQQNoteCallback(CFNotificationCenterRef center,void *observer,CFStringRef name,const void *object,CFDictionaryRef info) {
+ (void)center;(void)observer;(void)name;(void)object;(void)info;
+ JBLog("bridge: qq note");JBOpenQQFromBridge();
+}
+static void JBSponsorNoteCallback(CFNotificationCenterRef center,void *observer,CFStringRef name,const void *object,CFDictionaryRef info) {
+ (void)center;(void)observer;(void)name;(void)object;(void)info;
+ JBLog("bridge: sponsor note");JBShowSponsorCard();
+}
+static void JBStartSettingsBridge(void) {
+ CFNotificationCenterRef center=CFNotificationCenterGetDarwinNotifyCenter();
+ CFNotificationCenterAddObserver(center,NULL,JBQQNoteCallback,JBCFStr("local.jibo.batteryicon/qq"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
+ CFNotificationCenterAddObserver(center,NULL,JBSponsorNoteCallback,JBCFStr("local.jibo.batteryicon/sponsor"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
+ JBLog("bridge: registered qq and sponsor notes");
+}
+
+static void JBReloadAdapter(void *context) {(void)context;JBReload();}
+static void JBInstallAdapter(void *context) {(void)context;JBInstall();}
+static void JBProbeAdapter(void *context) {(void)context;JBRunProbe();}
+static void JBPreferencesChanged(CFNotificationCenterRef center,void *observer,CFStringRef name,const void *object,CFDictionaryRef info) {
+ (void)center;(void)observer;(void)name;(void)object;(void)info;
+ dispatch_async_f(dispatch_get_main_queue(),NULL,JBReloadAdapter);
+}
+static void JBLoadMain(void) {
+ JBLog("==== load pid=%d",(int)getpid());
+ JBKeysInit();JBDomainInit();
+ JBLogClasses();
+ JBHosts=[NSHashTable weakObjectsHashTable]; JBReload(); JBInstall(); JBStartSettingsBridge();
+ CFPropertyListRef diag=CFPreferencesCopyAppValue(JBCFStr("DiagBanner"),JBDomain);
+ if(diag) {BOOL on=(CFGetTypeID(diag)==CFBooleanGetTypeID())&&CFBooleanGetValue(diag);CFRelease(diag);if(on) JBRunProbe();}
+ CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,JBPreferencesChanged,JBChanged,NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
+ const double delays[]={1.0,4.0,10.0};
+ for(unsigned i=0;i<sizeof(delays)/sizeof(delays[0]);i++)
+  dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delays[i]*NSEC_PER_SEC)),dispatch_get_main_queue(),NULL,JBInstallAdapter);
+}
+static void JBLoadMainAdapter(void *context) {(void)context;JBLoadMain();}
+__attribute__((constructor)) static void JBLoad(void) {
+ @autoreleasepool {
+  remove(JBLogPath);
+  JBLog("==== constructor entered pid=%d",(int)getpid());
+  if(!objc_getClass("UIApplication")) {JBLog("UIApplication not ready, skip");return;}
+  dispatch_async_f(dispatch_get_main_queue(),NULL,JBLoadMainAdapter);
+ }
+}
