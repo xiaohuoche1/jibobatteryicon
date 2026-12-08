@@ -722,12 +722,13 @@ static void JBBuildShapeCard(id cell) {
     }
 }
 
-/* ---------------- 信号图标卡：单卡 / 双卡 各 5 套 × 5 款 = 25 款 ----------------
- * 单卡 kind=signal、双卡 kind=signalDual 两个 cell 都展示全部 25 款，
- * 按 5 个套系分组（每组小标题 + 一排 5 张）。
- * 单卡/双卡统一联动：两排共用同一个 SignalShape（值域 0..24），点任一排都写它，
- * 蓝勾永远同步在同一款；状态栏按设备卡数自动套形态（单卡画递增条，
- * 双卡主卡画条、副卡画同款主题色点）。
+/* ---------------- 信号图标卡：5 套 × 5 款 = 25 款，单卡/双卡一次只显示一排 ----------------
+ * 只有一个主题 cell（kind=signal），按 5 个套系分组（每组小标题 + 一排 5 张）。
+ * 顶部 signalMode cell 是「单卡｜双卡」二选一切换器（SignalMode：0=单卡预览，1=双卡预览），
+ * 同一时刻只画一排、全局只有一个蓝勾，不会再出现单卡/双卡两块同时勾选。
+ * 主题仍共用同一个 SignalShape（值域 0..24）；切换器只改变设置页预览形态，
+ * 状态栏始终按真机卡数自动套形态（单卡画递增条，双卡主卡画条、副卡画同款主题色点）。
+ * SignalMode 未显式选择（-1/不存在）时，按 SpringBoard 上报的 DeviceDualSIM 自动选默认。
  * 几何/命中全部走 JBSignalTileFrame，构建与点击共用同一套坐标，避免错位。 */
 
 #define JB_SIG_MARGIN      14.0
@@ -747,6 +748,28 @@ static const char *JB_SIG_GROUP_NAMES[JB_SIG_SETS] = {
     "第四套 · 自然森系",
     "第五套 · 机甲航天"
 };
+
+/* 「单卡｜双卡」切换器两段文案（与 JBPillRect 两段布局对应） */
+static const char *JB_SIG_MODE_NAMES[2] = {"单卡", "双卡"};
+
+/* 当前设置页预览形态：
+ *  - SignalMode 为 0/1（用户手动选过）时直接用；
+ *  - 否则（首次安装 / 重置为 -1）实时读 SpringBoard 上报的 DeviceDualSIM：
+ *    明确双卡(1)→1，其余（单卡 0 / 尚未上报 -1）→0。不缓存自动值，
+ *    这样 SB 一旦上报双卡，后续 cell 重建（开关切换/滚动/重进页面）立即纠正。 */
+static int JBSignalMode(void) {
+    int mode = JBBridgeReadInt("SignalMode", -1);
+    if (mode == 0 || mode == 1) return mode;
+    JBBridgeSync();
+    int dual = JBBridgeReadInt("DeviceDualSIM", -1);
+    if (dual == 1) {
+        /* 明确是双卡机：把自动默认落盘，之后直接读 SignalMode，避免反复跨进程刷新 */
+        JBBridgeWriteInt("SignalMode", 1);
+        return 1;
+    }
+    /* 单卡 / SB 尚未上报：本次按单卡预览但不写死，等 DeviceDualSIM=1 后自动纠正 */
+    return 0;
+}
 
 static CGFloat JBSignalSide(CGSize size) {
     CGFloat byWidth = (size.width - 2.0 * JB_SIG_MARGIN - (JB_SIG_COLS - 1) * JB_SIG_GAP)
@@ -784,7 +807,7 @@ static CGRect JBSignalGroupTitleFrame(CGSize size, int set) {
     return CGRectMake(JB_SIG_MARGIN, y, size.width - 2.0 * JB_SIG_MARGIN, 15.0);
 }
 
-/* 注册所有 signal/signalDual cell（weak，不 retain），点任一排时同步重建两排蓝勾 */
+/* 注册主题 signal cell（weak，不 retain），选主题/切形态后重建刷新 */
 static NSHashTable *JBSigCellTable(void) {
     static NSHashTable *table = nil;
     if (!table) {
@@ -899,8 +922,9 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     }
 }
 
-static void JBBuildSignalCard(id cell) { JBBuildSignalRow(cell, NO); }
-static void JBBuildSignalDualCard(id cell) { JBBuildSignalRow(cell, YES); }
+/* 唯一主题 cell：单卡/双卡形态由顶部「单卡｜双卡」切换器（SignalMode）决定，
+ * 主题仍共用 SignalShape；状态栏按真机卡数自动渲染，与该预览切换无关。 */
+static void JBBuildSignalCard(id cell) { JBBuildSignalRow(cell, JBSignalMode() == 1); }
 
 /* ---------------- 胶囊单选题（转圈时机 / 转动方式） ---------------- */
 
@@ -914,9 +938,11 @@ static void JBBuildPills(id cell, const char *kind) {
     CGSize size = JBContentSize(cell);
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
+    BOOL mode = JBEq(kind, "signalMode");
     BOOL axis = JBEq(kind, "spinAxis");
-    int count = axis ? 2 : 5;
-    int current = axis ? JBBridgeReadInt("SpinAxis", 0) : JBBridgeReadInt("SpinWhen", 1);
+    int count = (mode || axis) ? 2 : 5;
+    int current = mode ? JBSignalMode()
+                      : (axis ? JBBridgeReadInt("SpinAxis", 0) : JBBridgeReadInt("SpinWhen", 1));
     if (current < 0) current = 0;
     if (current >= count) current = count - 1;
     UIColor *blue = JBAccentBlue();
@@ -929,7 +955,8 @@ static void JBBuildPills(id cell, const char *kind) {
         JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
         JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
         JBSendV1(content, "addSubview:", pill);
-        const char *text = axis ? JBSpinAxisName[i] : JBSpinWhenName[i];
+        const char *text = mode ? JB_SIG_MODE_NAMES[i]
+                                : (axis ? JBSpinAxisName[i] : JBSpinWhenName[i]);
         id label = JBLabel(text, count > 2 ? 12.5 : 13.5,
                            on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
         if (label) {
@@ -1025,13 +1052,27 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
-    if (JBEq(kind, "signal") || JBEq(kind, "signalDual")) {
-        /* 单卡/双卡统一联动：两排都写同一个 SignalShape，蓝勾同步 */
+    if (JBEq(kind, "signalMode")) {
+        /* 单卡/双卡二选一切换：一次只显示一排，写 SignalMode 后重建主题 cell。
+         * 切换只影响设置页预览；状态栏仍按真机卡数自动出条/副点。 */
+        for (int i = 0; i < 2; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 2), -4, -8), p)) continue;
+            JBBridgeWriteInt("SignalMode", i);
+            JBBridgeLog("grid tap signalMode -> %d", i);
+            JBBridgeCommit();
+            JBRebuildAllSignalCells();
+            return;
+        }
+        return;
+    }
+
+    if (JBEq(kind, "signal")) {
+        /* 唯一主题选择区：写同一个 SignalShape（0..24），全局只有一个蓝勾 */
         for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
             CGRect tile = JBSignalTileFrame(size, i);
             if (!CGRectContainsPoint(CGRectInset(tile, -5, -5), p)) continue;
             JBBridgeWriteInt("SignalShape", i);
-            JBBridgeLog("grid tap signal unified -> %d", i);
+            JBBridgeLog("grid tap signal -> %d", i);
             JBBridgeWriteBool("SignalEnabled", 1);
             JBBridgeCommit();
             JBRebuildAllSignalCells();
@@ -1119,8 +1160,8 @@ static void JBRebuild(id cell) {
     if (!kind) return;
 
     if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
+    else if (JBEq(kind, "signalMode")) JBBuildPills(cell, "signalMode");
     else if (JBEq(kind, "signal")) JBBuildSignalCard(cell);
-    else if (JBEq(kind, "signalDual")) JBBuildSignalDualCard(cell);
     else if (JBEq(kind, "color")) JBBuildChips(cell);
     else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
@@ -1129,7 +1170,7 @@ static void JBRebuild(id cell) {
         JBBuildStepper(cell, kind);
 }
 
-/* 同步重建所有已注册的 signal/signalDual cell（单卡/双卡蓝勾联动） */
+/* 重建已注册的主题 signal cell（当前只有一个；选主题/切形态后刷新蓝勾与预览） */
 static void JBRebuildAllSignalCells(void) {
     id table = JBSigCellTable();
     if (!table) return;
@@ -1189,7 +1230,7 @@ void JBAttachGrid(id cell) {
     const char *kind = JBKind(cell);
     if (!kind) return;
 
-    if (JBEq(kind, "signal") || JBEq(kind, "signalDual")) JBSigCellRegister(cell);
+    if (JBEq(kind, "signal")) JBSigCellRegister(cell);
 
     /* 容器挂在 cell 本体上，不用 contentView（PSTableCell 的 contentView 尺寸/裁剪不可控） */
     id box = objc_getAssociatedObject(cell, &JBBoxKey);

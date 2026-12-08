@@ -178,6 +178,7 @@ static void JBSResetAction(id target,SEL command,id sender) {
  JBSWriteInt("Theme",0);
  JBSWriteInt("StrokeWeight",1);
  JBSWriteInt("SignalShape",0);
+ JBSWriteInt("SignalMode",-1);
  notify_post(JBSChangedNote);
  JBSReloadRows(target);
 }
@@ -393,4 +394,14 @@ void JBBridgeWriteNumber(const char *key, double value) {
 void JBBridgeCommit(void) {
  notify_post(JBSChangedNote);
  JBSReloadRows(JBSController);
+}
+
+/* 强制从 cfprefsd / 磁盘刷新本域偏好：设置页首次决定「单卡/双卡」默认值前，
+ * 要读到 SpringBoard 侧刚写入的 DeviceDualSIM（跨进程 CFPreferences 缓存）。 */
+void JBBridgeSync(void) {
+ CFStringRef domain=CFStringCreateWithCString(NULL,JBSDomain,kCFStringEncodingUTF8);
+ if(domain) {
+  CFPreferencesAppSynchronize(domain);
+  CFRelease(domain);
+ }
 }

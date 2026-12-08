@@ -1050,10 +1050,36 @@ static void JBSigRestore(UIView *host) {
  [CATransaction commit];
  objc_setAssociatedObject(host,&JBSigStateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+
+/* 把真机卡数（当前存活的状态栏信号宿主数 >=2 视为双卡）上报给设置页，
+ * 仅用于「单卡｜双卡」切换器的首次默认选中；状态栏主/副卡渲染仍以每次实时
+ * hostCount/effH 判定为准。只在 0/1 翻转时写一次偏好，避免 layout 高频落盘。
+ * 该上报在信号开关关闭时也会发生（hook 先收集宿主，之后才判断 enabled）。 */
+static void JBSigReportDual(NSUInteger hostCount) {
+ static int lastReported = -1;
+ if(hostCount < 1) return;
+ int dual = (hostCount >= 2) ? 1 : 0;
+ if(dual == lastReported) return;
+ lastReported = dual;
+ JBDomainInit();
+ if(!JBDomain) return;
+ CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &dual);
+ if(number) {
+  CFStringRef key = CFStringCreateWithCString(NULL, "DeviceDualSIM", kCFStringEncodingUTF8);
+  if(key) {
+   CFPreferencesSetAppValue(key, number, JBDomain);
+   CFPreferencesAppSynchronize(JBDomain);
+   CFRelease(key);
+  }
+  CFRelease(number);
+ }
+ JBLog("sig report DeviceDualSIM=%d hosts=%lu", dual, (unsigned long)hostCount);
+}
 static BOOL JBSigBeginNative(UIView *host) {
  if(!NSThread.isMainThread) return NO;
  NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBSigCallKey) unsignedIntegerValue];
  [JBSigHosts addObject:host];
+ JBSigReportDual(JBSigHosts.count);
  if(depth==0) JBSigReveal(objc_getAssociatedObject(host,&JBSigStateKey));
  objc_setAssociatedObject(host,&JBSigCallKey,@(depth+1),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  return YES;

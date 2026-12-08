@@ -12,6 +12,7 @@ void JBBridgeWriteInt(const char *key, int value);
 void JBBridgeWriteBool(const char *key, int value);
 void JBBridgeWriteNumber(const char *key, double value);
 void JBBridgeCommit(void);
+void JBBridgeSync(void);
 void *JBBridgeControllerRaw(void);
 void JBBridgeLog(const char *fmt, ...);
 
