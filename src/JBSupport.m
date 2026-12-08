@@ -171,6 +171,7 @@ static void JBSResetAction(id target,SEL command,id sender) {
  JBSWriteNumber("OffsetX",0.0);
  JBSWriteNumber("OffsetY",4.3);
  JBSWriteNumber("FontCap",8.9);
+ JBSWriteNumber("BatteryScale",1.0);
  JBSWriteNumber("AnimSpeed",1.0);
  JBSWriteInt("IconShape",0);
  JBSWriteInt("Theme",0);

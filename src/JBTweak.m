@@ -28,6 +28,7 @@ static double JBSpeed=1.0;      /* 1.0.14: 动画速度倍数，越大越快 */ 
 static double JBFontCap=8.9;
 static double JBPercentDX=0.0;
 static double JBPercentDY=4.3;
+static double JBBatteryScale=1.0;   /* 1.0.33: 电池整体缩放 0.80-1.30，挂独立 scaleLayer，避开 container 抖动 transform */
 
 /* ---- 0.1.5 diagnostics: append-only log for on-device verification ---- */
 static const char JBLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
@@ -143,6 +144,7 @@ static int JBSpinWhen=1;      /* 0 常亮 1 仅充电 2 仅低电 3 充满脉冲
 static double JBSpinSeconds=3.0;
 static int JBSpinAxis=0;      /* 0 = 3D 翻面（绕竖轴），1 = 平面自转 */
 static char JBSpinKey;
+static char JBScaleKey;   /* 1.0.33: 电池整体缩放层 container->scaleLayer->spin */
 static BOOL JBLowColor=YES;
 static BOOL JBChargeBreath=YES;
 static BOOL JBDigitStroke=YES;
@@ -604,10 +606,13 @@ static void JBApply(UIView *host) {
   state[JBSnapshotsKey]=[NSMapTable weakToStrongObjectsMapTable];
   state[JBLabelKey]=[NSHashTable weakObjectsHashTable];
   CALayer *container=[CALayer layer]; container.name=JBStr("JiboBatteryIcon");
+  CALayer *scaleLayer=[CALayer layer]; scaleLayer.name=JBStr("JiboBatteryScale");
   CALayer *spin=[CALayer layer]; spin.name=JBStr("JiboBatterySpin");
-  [container addSublayer:spin];
+  [container addSublayer:scaleLayer];
+  [scaleLayer addSublayer:spin];
   CATransform3D persp=CATransform3DIdentity; persp.m34=-1.0/520.0;
   container.sublayerTransform=persp;
+  objc_setAssociatedObject(container,&JBScaleKey,scaleLayer,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   objc_setAssociatedObject(container,&JBSpinKey,spin,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   CAShapeLayer *fill=[CAShapeLayer layer],*outline=[CAShapeLayer layer];
   CALayer *clip=[CALayer layer]; clip.backgroundColor=UIColor.blackColor.CGColor;
@@ -678,6 +683,16 @@ static void JBApply(UIView *host) {
  double sc=JBPixelScale();
  container.frame=CGRectMake(JBSnap(-padX,sc),JBSnap(-padY,sc),JBSnap(hostW+padX*2.0,sc),JBSnap(hostH+padY*2.0,sc));
  container.zPosition=10;
+ CALayer *scaleLayer=objc_getAssociatedObject(container,&JBScaleKey);
+ if(scaleLayer) {
+  scaleLayer.bounds=container.bounds;
+  scaleLayer.position=CGPointMake(CGRectGetMidX(container.bounds),CGRectGetMidY(container.bounds));
+  CGFloat bs=(CGFloat)JBBatteryScale;
+  if(!(bs>0.0)||!isfinite((double)bs)) bs=1.0;
+  if(bs<0.8) bs=0.8;
+  if(bs>1.3) bs=1.3;
+  scaleLayer.transform=CATransform3DMakeScale(bs,bs,1.0);
+ }
  CALayer *spinLayer=objc_getAssociatedObject(container,&JBSpinKey);
  if(spinLayer) spinLayer.frame=container.bounds;
  fill.frame=container.bounds; outline.frame=container.bounds;
@@ -1064,11 +1079,27 @@ static void JBSigApply(UIView *host) {
  [JBSigHosts addObject:host];
  if([(NSNumber *)objc_getAssociatedObject(host,&JBSigCallKey) unsignedIntegerValue]) return;
  NSString *logName=NSStringFromClass(host.class);
- if(JBShouldLog([JBStr("sigenter/") stringByAppendingString:logName],6))
-  JBLog("sig apply %s enabled=%d window=%d statusbar=%d",object_getClassName(host),JBSigEnabled,host.window!=nil,JBIsStatusBar(host));
- if(!JBSigEnabled || !host.window || !JBIsStatusBar(host)) {JBSigRestore(host);return;}
+ Class sigSup=class_getSuperclass(host.class);
+ NSString *sigSupName=sigSup?NSStringFromClass(sigSup):JBStr("-");
+ UIView *sigSV=host.superview;
+ NSString *sigSVName=sigSV?NSStringFromClass(sigSV.class):JBStr("-");
+ CGAffineTransform sigTF=host.layer.affineTransform;
+ if(JBShouldLog([JBStr("sigenter/") stringByAppendingString:logName],12))
+  JBLog("sig apply %s super=%s enabled=%d window=%d statusbar=%d sv=%s bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f",
+        object_getClassName(host),sigSupName.UTF8String,JBSigEnabled,host.window!=nil,JBIsStatusBar(host),
+        sigSVName.UTF8String,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds),
+        host.bounds.origin.x,host.bounds.origin.y,sigTF.a,sigTF.d);
+ if(!JBSigEnabled || !host.window || !JBIsStatusBar(host)) {
+  if(JBShouldLog([JBStr("sigskip/") stringByAppendingString:logName],12))
+   JBLog("sig skip %s reason=enabled/window/statusbar enabled=%d window=%d statusbar=%d",
+         object_getClassName(host),JBSigEnabled,host.window!=nil,JBIsStatusBar(host));
+  JBSigRestore(host);return;
+ }
  if(![host respondsToSelector:JBSel("numberOfActiveBars")] ||
-    ![host respondsToSelector:JBSel("numberOfBars")]) {JBSigRestore(host);return;}
+    ![host respondsToSelector:JBSel("numberOfBars")]) {
+  JBLog("sig skip %s reason=no-bars-selector",object_getClassName(host));
+  JBSigRestore(host);return;
+ }
  long long active=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfActiveBars"));
  long long total=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfBars"));
  if(total<=0) total=4;
@@ -1076,10 +1107,15 @@ static void JBSigApply(UIView *host) {
  if(active<0) active=0;
  if(active>total) active=total;
  double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
- if(hostW<4.0 || hostH<4.0) {JBSigRestore(host);return;}
- if(JBShouldLog([JBStr("sigok/") stringByAppendingString:logName],4))
-  JBLog("sig apply %s active=%lld total=%lld bounds=%.1fx%.1f style=%d -> draw",
-        object_getClassName(host),active,total,hostW,hostH,JBSigShape);
+ if(hostW<2.0 || hostH<2.0) {
+  if(JBShouldLog([JBStr("sigtiny/") stringByAppendingString:logName],12))
+   JBLog("sig skip %s reason=tiny-bounds %.1fx%.1f",object_getClassName(host),hostW,hostH);
+  JBSigRestore(host);return;
+ }
+ if(JBShouldLog([JBStr("sigok/") stringByAppendingString:logName],12))
+  JBLog("sig apply %s super=%s active=%lld total=%lld bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f style=%d -> draw",
+        object_getClassName(host),sigSupName.UTF8String,active,total,hostW,hostH,
+        host.bounds.origin.x,host.bounds.origin.y,sigTF.a,sigTF.d,JBSigShape);
 
  NSMutableDictionary *state=objc_getAssociatedObject(host,&JBSigStateKey);
  if(!state) {
@@ -1101,13 +1137,16 @@ static void JBSigApply(UIView *host) {
  state[JBSigSuppressedKey]=@YES;
  container.hidden=NO;
  double sc=JBPixelScale();
- /* 轻微外扩给霓虹发光 / 电摩闪电留边；对称外扩不改变信号中心，也不会压到相邻 WiFi */
+ /* 轻微外扩给霓虹发光 / 电摩闪电留边；对称外扩不改变信号中心，也不会压到相邻 WiFi。
+  * 用 bounds+position 显式居中到 host.bounds 中心，避免双卡副卡 host 的 bounds.origin
+  * 非零或 anchorPoint 异常时 frame 定位偏移（双卡上下两行错位的常见来源）。 */
  double padX=hostW*0.08, padY=hostH*0.16;
- CGRect frame=CGRectMake(JBSnap(-padX,sc),JBSnap(-padY,sc),
-                         JBSnap(hostW+padX*2.0,sc),JBSnap(hostH+padY*2.0,sc));
- container.frame=frame;
- CGImageRef img=JBSignalCreateImage(JBSigShape,(int)active,(int)total,
-                                    CGRectGetWidth(frame),CGRectGetHeight(frame),sc);
+ double frameW=JBSnap(hostW+padX*2.0,sc);
+ double frameH=JBSnap(hostH+padY*2.0,sc);
+ container.anchorPoint=CGPointMake(0.5,0.5);
+ container.bounds=CGRectMake(0,0,frameW,frameH);
+ container.position=CGPointMake(CGRectGetMidX(host.bounds),CGRectGetMidY(host.bounds));
+ CGImageRef img=JBSignalCreateImage(JBSigShape,(int)active,(int)total,frameW,frameH,sc);
  if(img) {
   container.contents=(__bridge id)img;
   CGImageRelease(img);
@@ -1303,6 +1342,11 @@ static void JBReload(void) {
  if(JBPercentDX>40.0) JBPercentDX=40.0;
  if(JBPercentDY<-40.0) JBPercentDY=-40.0;
  if(JBPercentDY>40.0) JBPercentDY=40.0;
+ JBBatteryScale=JBDoublePref("BatteryScale",1.0);
+ if(!(JBBatteryScale>0.0)||!isfinite(JBBatteryScale)) JBBatteryScale=1.0;
+ if(JBBatteryScale<0.8) JBBatteryScale=0.8;
+ if(JBBatteryScale>1.3) JBBatteryScale=1.3;
+ JBLog("reload battery scale=%.2f",JBBatteryScale);
  JBSigEnabled=JBBoolPref("SignalEnabled",NO);
  JBSigShape=JBIntPref("SignalShape",0);
  if(JBSigShape<0) JBSigShape=0;
@@ -1310,7 +1354,10 @@ static void JBReload(void) {
  JBLog("reload signal enabled=%d shape=%d",(int)JBSigEnabled,JBSigShape);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
- if(JBSigHosts) for(UIView *host in JBSigHosts.allObjects) {JBSigApply(host);[host setNeedsLayout];}
+ if(JBSigHosts) {
+  JBLog("reload signal hosts=%lu",(unsigned long)JBSigHosts.count);
+  for(UIView *host in JBSigHosts.allObjects) {JBSigApply(host);[host setNeedsLayout];}
+ }
 }
 
 /* ---- 0.3.0 settings bridge ------------------------------------------------

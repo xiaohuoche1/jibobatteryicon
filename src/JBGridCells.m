@@ -273,6 +273,7 @@ static const char *JBStepperKey(const char *kind) {
     if (JBEq(kind, "offsetX")) return "OffsetX";
     if (JBEq(kind, "offsetY")) return "OffsetY";
     if (JBEq(kind, "spinSpeed")) return "SpinSeconds";
+    if (JBEq(kind, "batterySize")) return "BatteryScale";
     return "";
 }
 
@@ -281,6 +282,7 @@ static double JBStepperValue(const char *kind) {
     if (JBEq(kind, "offsetX")) return JBBridgeReadNumber("OffsetX", 0);
     if (JBEq(kind, "offsetY")) return JBBridgeReadNumber("OffsetY", 4.3);
     if (JBEq(kind, "spinSpeed")) return JBBridgeReadNumber("SpinSeconds", 3.0);
+    if (JBEq(kind, "batterySize")) return JBBridgeReadNumber("BatteryScale", 1.0);
     return 0;
 }
 
@@ -291,6 +293,9 @@ static void JBStepperApply(const char *kind, double value) {
     } else if (JBEq(kind, "spinSpeed")) {
         if (value < 0.8) value = 0.8;
         if (value > 8.0) value = 8.0;
+    } else if (JBEq(kind, "batterySize")) {
+        if (value < 0.80) value = 0.80;
+        if (value > 1.30) value = 1.30;
     } else {
         if (value < -40) value = -40;
         if (value > 40) value = 40;
@@ -879,7 +884,10 @@ static void JBBuildStepper(id cell, const char *kind) {
         JBSendV1(boxView, "addSubview:", plus);
     }
     char valueText[16];
-    snprintf(valueText, sizeof valueText, "%.1f", JBStepperValue(kind));
+    if (JBEq(kind, "batterySize"))
+        snprintf(valueText, sizeof valueText, "%.2f", JBStepperValue(kind));
+    else
+        snprintf(valueText, sizeof valueText, "%.1f", JBStepperValue(kind));
     id value = JBLabel(valueText, 17, JBColorWhite(0.0, 1.0), NO, 1);
     if (value) {
         JBSetFrame(value, CGRectMake(38, 0, box.size.width - 76, box.size.height));
@@ -989,10 +997,10 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
-        JBEq(kind, "spinSpeed")) {
+        JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize")) {
         CGRect box = JBStepperBox(size);
         if (!CGRectContainsPoint(CGRectInset(box, -8, -14), p)) return;
-        double step = JBEq(kind, "font") ? 0.2 : 0.1;
+        double step = JBEq(kind, "font") ? 0.2 : (JBEq(kind, "batterySize") ? 0.05 : 0.1);
         if (p.x < box.origin.x + 38) {
             JBStepperApply(kind, JBStepperValue(kind) - step);
         } else if (p.x > CGRectGetMaxX(box) - 38) {
@@ -1027,7 +1035,7 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
-             JBEq(kind, "spinSpeed"))
+             JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize"))
         JBBuildStepper(cell, kind);
 }
 
