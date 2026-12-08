@@ -274,6 +274,7 @@ static const char *JBStepperKey(const char *kind) {
     if (JBEq(kind, "offsetY")) return "OffsetY";
     if (JBEq(kind, "spinSpeed")) return "SpinSeconds";
     if (JBEq(kind, "batterySize")) return "BatteryScale";
+    if (JBEq(kind, "signalSize")) return "SignalScale";
     return "";
 }
 
@@ -283,6 +284,7 @@ static double JBStepperValue(const char *kind) {
     if (JBEq(kind, "offsetY")) return JBBridgeReadNumber("OffsetY", 4.3);
     if (JBEq(kind, "spinSpeed")) return JBBridgeReadNumber("SpinSeconds", 3.0);
     if (JBEq(kind, "batterySize")) return JBBridgeReadNumber("BatteryScale", 1.0);
+    if (JBEq(kind, "signalSize")) return JBBridgeReadNumber("SignalScale", 1.0);
     return 0;
 }
 
@@ -293,7 +295,7 @@ static void JBStepperApply(const char *kind, double value) {
     } else if (JBEq(kind, "spinSpeed")) {
         if (value < 0.8) value = 0.8;
         if (value > 8.0) value = 8.0;
-    } else if (JBEq(kind, "batterySize")) {
+    } else if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize")) {
         if (value < 0.80) value = 0.80;
         if (value > 1.30) value = 1.30;
     } else {
@@ -720,37 +722,51 @@ static void JBBuildShapeCard(id cell) {
     }
 }
 
-/* ---------------- 信号图标卡：五款蜂窝信号主题（单行五张，无分组标签） ----------------
- * 与电池形状卡同一套卡片语言（灰底圆角 13 + 选中蓝框 + 右上蓝勾 + 下方名称），
- * 区别只在卡内放 JBSignalDraw 渲染的满格 4/4 位图。后期加款超过 5 个时，
- * 把 JBSignalTile 改成多行网格（参考 JBChipTile）即可，点击分发按 COUNT 自动扩展。 */
+/* ---------------- 信号图标卡：单卡 / 双卡 各一排五张 ----------------
+ * 与电池形状卡同一套卡片语言（灰底圆角 13 + 选中蓝框 + 右上蓝勾 + 下方名称）。
+ * 单卡 kind=signal（SignalShape）：五款 4 格递增条；
+ * 双卡 kind=signalDual（SignalDualShape）：五款「主卡条 + 副卡主题色点」组合。
+ * 两排共用同一套卡片语言与几何，仅顶部小标题、位图来源、写入 key 不同。
+ * 后期加款超过 5 个时，把 JBSignalRowTile 改成多行网格（参考 JBChipTile）即可。 */
 
-static CGFloat JBSignalSide(CGSize size) {
+#define JB_SIGNAL_TOP_INSET 28.0
+
+static CGFloat JBSignalRowSide(CGSize size) {
     CGFloat byWidth = (size.width - 28.0 - 4.0 * 7.0) / 5.0;
-    CGFloat byHeight = size.height - 12.0 - 15.0 - 12.0; /* 上下留白 + 名称行 */
+    CGFloat byHeight = size.height - JB_SIGNAL_TOP_INSET - 15.0 - 8.0; /* 标题 + 名称行 + 底留白 */
     CGFloat side = byWidth < byHeight ? byWidth : byHeight;
     if (side < 12.0) side = 12.0;
     return side;
 }
 
-static CGRect JBSignalTile(CGSize size, int index) {
-    CGFloat side = JBSignalSide(size);
+static CGRect JBSignalRowTile(CGSize size, int index) {
+    CGFloat side = JBSignalRowSide(size);
     CGFloat total = side * 5.0 + 4.0 * 7.0;
     CGFloat x0 = (size.width - total) * 0.5;
     CGFloat blockH = side + 2.0 + 15.0;
-    CGFloat y0 = (size.height - blockH) * 0.5;
-    if (y0 < 8.0) y0 = 8.0;
+    CGFloat availH = size.height - JB_SIGNAL_TOP_INSET - 8.0;
+    CGFloat y0 = JB_SIGNAL_TOP_INSET + (availH - blockH) * 0.5;
+    if (y0 < JB_SIGNAL_TOP_INSET) y0 = JB_SIGNAL_TOP_INSET;
     return CGRectMake(x0 + index * (side + 7.0), y0, side, side);
 }
 
-static void JBBuildSignalCard(id cell) {
+static void JBBuildSignalRow(id cell, BOOL dual) {
     CGSize size = JBContentSize(cell);
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
 
-    int current = JBBridgeReadInt("SignalShape", 0);
+    int current = dual ? JBBridgeReadInt("SignalDualShape", 0)
+                       : JBBridgeReadInt("SignalShape", 0);
     if (current < 0) current = 0;
     if (current >= JB_SIGNAL_STYLE_COUNT) current = JB_SIGNAL_STYLE_COUNT - 1;
+
+    /* 顶部小标题：单卡 / 双卡 */
+    id title = JBLabel(dual ? "双卡 · 5 款（上主卡 / 下副卡）" : "单卡 · 5 款",
+                       12.5, JBColorWhite(0.42, 1.0), NO, 0);
+    if (title) {
+        JBSetFrame(title, CGRectMake(16, 7, size.width - 32, 18));
+        JBSendV1(content, "addSubview:", title);
+    }
 
     UIColor *blue = JBAccentBlue();
     id screen = JBSend0(JBC("UIScreen"), "mainScreen");
@@ -758,7 +774,7 @@ static void JBBuildSignalCard(id cell) {
     if (scale < 1.0) scale = 2.0;
 
     for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
-        CGRect frame = JBSignalTile(size, i);
+        CGRect frame = JBSignalRowTile(size, i);
         CGFloat side = frame.size.width;
         BOOL selected = (i == current);
 
@@ -774,13 +790,16 @@ static void JBBuildSignalCard(id cell) {
         }
         JBSendV1(content, "addSubview:", tile);
 
-        /* 满格 4/4 缩略图：位图按 imageView 尺寸生成，JBSignalDraw 内部等比 fit，不变形 */
+        /* 满格 4/4 缩略图：单卡设计盒 120x96，双卡组合盒 120x112；内部等比 fit 不变形 */
         CGFloat imgW = side * 0.96;
-        CGFloat imgH = imgW / (120.0 / 96.0);
+        CGFloat ratio = dual ? (120.0 / 112.0) : (120.0 / 96.0);
+        CGFloat imgH = imgW / ratio;
         CGRect imgFrame = CGRectMake((side - imgW) * 0.5, (side - imgH) * 0.5, imgW, imgH);
         id iv = JBViewNew("UIImageView", imgFrame);
         if (iv) {
-            CGImageRef sig = JBSignalCreateImage(i, 4, 4, imgW, imgH, scale);
+            CGImageRef sig = dual
+                ? JBSignalCreateDualImage(i, 4, 4, imgW, imgH, scale)
+                : JBSignalCreateImage(i, 4, 4, imgW, imgH, scale);
             if (sig) {
                 id uiImage = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
                     (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), sig);
@@ -815,6 +834,9 @@ static void JBBuildSignalCard(id cell) {
         }
     }
 }
+
+static void JBBuildSignalCard(id cell) { JBBuildSignalRow(cell, NO); }
+static void JBBuildSignalDualCard(id cell) { JBBuildSignalRow(cell, YES); }
 
 /* ---------------- 胶囊单选题（转圈时机 / 转动方式） ---------------- */
 
@@ -884,7 +906,7 @@ static void JBBuildStepper(id cell, const char *kind) {
         JBSendV1(boxView, "addSubview:", plus);
     }
     char valueText[16];
-    if (JBEq(kind, "batterySize"))
+    if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize"))
         snprintf(valueText, sizeof valueText, "%.2f", JBStepperValue(kind));
     else
         snprintf(valueText, sizeof valueText, "%.1f", JBStepperValue(kind));
@@ -938,13 +960,19 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
-    if (JBEq(kind, "signal")) {
+    if (JBEq(kind, "signal") || JBEq(kind, "signalDual")) {
+        BOOL dual = JBEq(kind, "signalDual");
         for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
-            CGRect tile = JBSignalTile(size, i);
+            CGRect tile = JBSignalRowTile(size, i);
             if (!CGRectContainsPoint(CGRectInset(tile, -5, -5), p)) continue;
-            JBBridgeWriteInt("SignalShape", i);
+            if (dual) {
+                JBBridgeWriteInt("SignalDualShape", i);
+                JBBridgeLog("grid tap signalDual -> %d", i);
+            } else {
+                JBBridgeWriteInt("SignalShape", i);
+                JBBridgeLog("grid tap signal -> %d", i);
+            }
             JBBridgeWriteBool("SignalEnabled", 1);
-            JBBridgeLog("grid tap signal -> %d", i);
             JBBridgeCommit();
             JBRebuild(cell);
             return;
@@ -997,10 +1025,11 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
-        JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize")) {
+        JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize")) {
         CGRect box = JBStepperBox(size);
         if (!CGRectContainsPoint(CGRectInset(box, -8, -14), p)) return;
-        double step = JBEq(kind, "font") ? 0.2 : (JBEq(kind, "batterySize") ? 0.05 : 0.1);
+        double step = JBEq(kind, "font") ? 0.2
+                     : ((JBEq(kind, "batterySize") || JBEq(kind, "signalSize")) ? 0.05 : 0.1);
         if (p.x < box.origin.x + 38) {
             JBStepperApply(kind, JBStepperValue(kind) - step);
         } else if (p.x > CGRectGetMaxX(box) - 38) {
@@ -1031,11 +1060,12 @@ static void JBRebuild(id cell) {
 
     if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
     else if (JBEq(kind, "signal")) JBBuildSignalCard(cell);
+    else if (JBEq(kind, "signalDual")) JBBuildSignalDualCard(cell);
     else if (JBEq(kind, "color")) JBBuildChips(cell);
     else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
-             JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize"))
+             JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize"))
         JBBuildStepper(cell, kind);
 }
 

@@ -976,18 +976,23 @@ static void JBSwap(Class cls,SEL sel,IMP replacement,_Atomic(IMP) *slot) {
  * ==========================================================================*/
 static BOOL JBSigEnabled=NO;
 static int JBSigShape=0;
+static int JBSigDualShape=0;   /* 1.0.33 同版本：双卡主题（主卡条 + 副卡点） */
+static double JBSigScale=1.0;  /* 1.0.33 同版本：信号整体缩放 0.80-1.30 */
+static CGFloat JBSigMaxEffH=0.0; /* 已见 host 的最大有效高度，用于主/副卡相对判定 */
 static NSHashTable<UIView *> *JBSigHosts;
 static char JBSigStateKey;
 static char JBSigCallKey;
 static NSString *JBSigContainerKey;
 static NSString *JBSigSnapshotsKey;
 static NSString *JBSigSuppressedKey;
+static NSString *JBSigScaleKey;
 
 static void JBSigKeysInit(void) {
  if(JBSigContainerKey) return;
  JBSigContainerKey=JBStr("sigContainer");
  JBSigSnapshotsKey=JBStr("sigSnapshots");
  JBSigSuppressedKey=JBStr("sigSuppressed");
+ JBSigScaleKey=JBStr("sigScale");
 }
 
 /* 启动时 dump 所有状态栏信号相关类，真机日志可确认实际类名 / 方法 / ivar */
@@ -1112,10 +1117,25 @@ static void JBSigApply(UIView *host) {
    JBLog("sig skip %s reason=tiny-bounds %.1fx%.1f",object_getClassName(host),hostW,hostH);
   JBSigRestore(host);return;
  }
+ /* 有效高度：兼容 host.layer 被 affineTransform 缩放的情况（d 为 y 向缩放）。
+  * 双卡状态栏主卡信号视图更高（约 16-22pt），副卡更矮（约 9-13pt）。
+  * 主/副判定：host 数>=2 视为双卡；绝对阈值 13.5pt 兜底，再用已见最大高度的 0.72 相对判定。
+  * 精确阈值待真机 sig apply 日志回传后按机型校准。 */
+ double effH=hostH*fabs(sigTF.d);
+ if(effH>JBSigMaxEffH) JBSigMaxEffH=effH;
+ NSUInteger hostCount=JBSigHosts?JBSigHosts.count:1;
+ BOOL dual=(hostCount>=2);
+ BOOL secondary=NO;
+ if(dual) {
+  if(effH<13.5) secondary=YES;
+  else if(JBSigMaxEffH>0.0 && effH<JBSigMaxEffH*0.72) secondary=YES;
+ }
+ int sigStyle=dual?JBSigDualShape:JBSigShape;
  if(JBShouldLog([JBStr("sigok/") stringByAppendingString:logName],12))
-  JBLog("sig apply %s super=%s active=%lld total=%lld bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f style=%d -> draw",
+  JBLog("sig apply %s super=%s active=%lld total=%lld bounds=%.1fx%.1f@(%.1f,%.1f) effH=%.1f tf=%.3f,%.3f hosts=%lu dual=%d role=%s style=%d scale=%.2f -> draw",
         object_getClassName(host),sigSupName.UTF8String,active,total,hostW,hostH,
-        host.bounds.origin.x,host.bounds.origin.y,sigTF.a,sigTF.d,JBSigShape);
+        host.bounds.origin.x,host.bounds.origin.y,effH,sigTF.a,sigTF.d,
+        (unsigned long)hostCount,(int)dual,secondary?"secondary":"primary",sigStyle,JBSigScale);
 
  NSMutableDictionary *state=objc_getAssociatedObject(host,&JBSigStateKey);
  if(!state) {
@@ -1124,12 +1144,19 @@ static void JBSigApply(UIView *host) {
   CALayer *container=[CALayer layer];
   container.name=JBStr("JiboSignalIcon");
   container.zPosition=10;
+  /* 独立缩放层：container 负责在 host 上居中定位，scaleLayer 负责 SignalScale 缩放，
+   * 二者 transform 互不干扰（与电池 scaleLayer 同一思路）。 */
+  CALayer *scaleLayer=[CALayer layer];
+  scaleLayer.name=JBStr("JiboSignalScale");
+  [container addSublayer:scaleLayer];
   [host.layer addSublayer:container];
   state[JBSigContainerKey]=container;
+  state[JBSigScaleKey]=scaleLayer;
   objc_setAssociatedObject(host,&JBSigStateKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  }
  JBSigReveal(state);
  CALayer *container=state[JBSigContainerKey];
+ CALayer *scaleLayer=state[JBSigScaleKey];
  NSMapTable *snap=state[JBSigSnapshotsKey];
  [snap removeAllObjects];
  [CATransaction begin]; [CATransaction setDisableActions:YES];
@@ -1139,18 +1166,34 @@ static void JBSigApply(UIView *host) {
  double sc=JBPixelScale();
  /* 轻微外扩给霓虹发光 / 电摩闪电留边；对称外扩不改变信号中心，也不会压到相邻 WiFi。
   * 用 bounds+position 显式居中到 host.bounds 中心，避免双卡副卡 host 的 bounds.origin
-  * 非零或 anchorPoint 异常时 frame 定位偏移（双卡上下两行错位的常见来源）。 */
- double padX=hostW*0.08, padY=hostH*0.16;
+  * 非零或 anchorPoint 异常时 frame 定位偏移（双卡上下两行错位的常见来源）。
+  * 副卡是小尺寸点状视图，外扩更小，让 4 个点尽量填满副卡 host。 */
+ double padX=secondary?hostW*0.06:hostW*0.08;
+ double padY=secondary?hostH*0.05:hostH*0.16;
  double frameW=JBSnap(hostW+padX*2.0,sc);
  double frameH=JBSnap(hostH+padY*2.0,sc);
  container.anchorPoint=CGPointMake(0.5,0.5);
  container.bounds=CGRectMake(0,0,frameW,frameH);
  container.position=CGPointMake(CGRectGetMidX(host.bounds),CGRectGetMidY(host.bounds));
- CGImageRef img=JBSignalCreateImage(JBSigShape,(int)active,(int)total,frameW,frameH,sc);
- if(img) {
-  container.contents=(__bridge id)img;
+ if(scaleLayer) {
+  scaleLayer.bounds=CGRectMake(0,0,frameW,frameH);
+  scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
+  CGFloat ss=(CGFloat)JBSigScale;
+  if(!(ss>0.0)||!isfinite((double)ss)) ss=1.0;
+  if(ss<0.8) ss=0.8;
+  if(ss>1.3) ss=1.3;
+  scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
+ }
+ /* 主卡画 4 格递增条；副卡画 4 个等大主题色点（双卡主题同款配色）。 */
+ CGImageRef img=secondary
+   ? JBSignalCreateDotsImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
+   : JBSignalCreateImage(sigStyle,(int)active,(int)total,frameW,frameH,sc);
+ if(img && scaleLayer) {
+  scaleLayer.contents=(__bridge id)img;
+  scaleLayer.contentsScale=sc;
   CGImageRelease(img);
-  container.contentsScale=sc;
+ } else if(img) {
+  CGImageRelease(img);
  }
  [CATransaction commit];
 }
@@ -1351,7 +1394,15 @@ static void JBReload(void) {
  JBSigShape=JBIntPref("SignalShape",0);
  if(JBSigShape<0) JBSigShape=0;
  if(JBSigShape>=JB_SIGNAL_STYLE_COUNT) JBSigShape=JB_SIGNAL_STYLE_COUNT-1;
- JBLog("reload signal enabled=%d shape=%d",(int)JBSigEnabled,JBSigShape);
+ JBSigDualShape=JBIntPref("SignalDualShape",0);
+ if(JBSigDualShape<0) JBSigDualShape=0;
+ if(JBSigDualShape>=JB_SIGNAL_STYLE_COUNT) JBSigDualShape=JB_SIGNAL_STYLE_COUNT-1;
+ JBSigScale=JBDoublePref("SignalScale",1.0);
+ if(!(JBSigScale>0.0)||!isfinite(JBSigScale)) JBSigScale=1.0;
+ if(JBSigScale<0.8) JBSigScale=0.8;
+ if(JBSigScale>1.3) JBSigScale=1.3;
+ JBLog("reload signal enabled=%d shape=%d dual=%d scale=%.2f",
+       (int)JBSigEnabled,JBSigShape,JBSigDualShape,JBSigScale);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
  if(JBSigHosts) {

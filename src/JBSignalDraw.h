@@ -29,6 +29,22 @@ void JBSignalDraw(CGContextRef ctx, CGRect rect, int style,
 CGImageRef JBSignalCreateImage(int style, int activeBars, int totalBars,
                                double wPt, double hPt, double scale);
 
+/* 副卡信号：在 rect 内自适应绘制 4 个等大圆角方块点（方案 A：点随主题配色/质感）。
+ * 供 SpringBoard 双卡副卡 host（独立小视图）使用，4 点在 rect 内均匀填满、垂直居中。 */
+void JBSignalDrawDots(CGContextRef ctx, CGRect rect, int style,
+                      int activeBars, int totalBars, int dark);
+
+/* 双卡组合预览：一个 120x112 设计盒内，上半为主卡 4 格递增条、下半为 4 个等大主题色点，
+ * 副卡点与主卡条逐列对齐（设置页「双卡」卡片用，所见即所得）。 */
+void JBSignalDrawDualCombo(CGContextRef ctx, CGRect rect, int style,
+                           int activeBars, int totalBars, int dark);
+
+/* 副卡点位图（SpringBoard 副卡 host 用）/ 双卡组合位图（设置页卡片用）。 */
+CGImageRef JBSignalCreateDotsImage(int style, int activeBars, int totalBars,
+                                   double wPt, double hPt, double scale);
+CGImageRef JBSignalCreateDualImage(int style, int activeBars, int totalBars,
+                                   double wPt, double hPt, double scale);
+
 #ifdef __cplusplus
 }
 #endif

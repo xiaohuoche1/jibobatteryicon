@@ -453,6 +453,18 @@ const char *JBSignalStyleDesc(int style) {
 
 /* ---------------- 主绘制入口 ---------------- */
 
+/* 五款主题分发。调用前 CTM 必须已进入「120x96 设计盒、原点左上、y 向下」坐标系。
+ * 抽出独立函数是为了让双卡组合预览能把主卡嵌套映射到子 rect 后复用同一套画法。 */
+static void sigDrawStyle(CGContextRef ctx, int style, int activeBars) {
+    switch (style) {
+        case 0: sigDrawNeon(ctx, activeBars); break;
+        case 1: sigDrawCandy(ctx, activeBars); break;
+        case 2: sigDrawHeart(ctx, activeBars); break;
+        case 3: sigDrawMoto(ctx, activeBars); break;
+        default: sigDrawPixel(ctx, activeBars); break;
+    }
+}
+
 void JBSignalDraw(CGContextRef ctx, CGRect rect, int style,
                   int activeBars, int totalBars, int dark) {
     (void)totalBars; (void)dark;
@@ -475,13 +487,7 @@ void JBSignalDraw(CGContextRef ctx, CGRect rect, int style,
     CGContextTranslateCTM(ctx, 0.0, SIG_H);
     CGContextScaleCTM(ctx, 1.0, -1.0);
 
-    switch (style) {
-        case 0: sigDrawNeon(ctx, activeBars); break;
-        case 1: sigDrawCandy(ctx, activeBars); break;
-        case 2: sigDrawHeart(ctx, activeBars); break;
-        case 3: sigDrawMoto(ctx, activeBars); break;
-        default: sigDrawPixel(ctx, activeBars); break;
-    }
+    sigDrawStyle(ctx, style, activeBars);
 
     CGContextRestoreGState(ctx);
 }
@@ -504,6 +510,225 @@ CGImageRef JBSignalCreateImage(int style, int activeBars, int totalBars,
 
     CGContextScaleCTM(ctx, scale, scale); /* 之后用 pt 坐标 */
     JBSignalDraw(ctx, CGRectMake(0.0, 0.0, wPt, hPt), style, activeBars, totalBars, 0);
+
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
+/* ==========================================================================
+ * 双卡副卡「点状」方案（定稿：tools/render_signal_dual_dots_preview.py 方案 A）
+ * 主卡 = 各款 4 格递增条（复用 sigDrawStyle）；副卡 = 4 个等大圆角方块点，
+ * 点随主题配色/质感，与主卡逐列对齐。本区块同时服务：
+ *   - 设置页双卡组合预览（JBSignalDrawDualCombo，固定几何对齐）
+ *   - SpringBoard 双卡副卡 host（JBSignalDrawDots，在小 rect 内自适应填满）
+ * ==========================================================================*/
+
+/* 画一个副卡方块点。调用前 CTM 必须已进入「y 向下」设计坐标系；
+ * cx=中心点 x，top=点顶 y，d=边长。active=0 时整体压到 25% 不透明度。 */
+static void sigDrawOneDotAt(CGContextRef c, int style, int i,
+                            double cx, double top, double d, int active) {
+    if (!isfinite(cx) || !isfinite(top) || !isfinite(d) || d <= 0.0) return;
+    double x = cx - d * 0.5;
+    double y = top;
+    double r = d * 0.30;
+
+    CGContextSaveGState(c);
+    CGContextSetAlpha(c, active ? 1.0 : 0.25);
+
+    if (style == 0) {
+        /* 霓虹：同色 shadow 外发光 + 顶部主色→底部浅色竖向渐变 + 顶部高光 */
+        const double *main = NEON_MAIN[i];
+        const double *light = NEON_LIGHT[i];
+        CGContextSaveGState(c);
+        CGColorRef glow = CGColorCreateGenericRGB(main[0], main[1], main[2], 110.0/255.0);
+        CGContextSetShadowWithColor(c, CGSizeMake(0, 0), d * 0.22, glow);
+        CGColorRelease(glow);
+        sigFillRoundRect(c, x, y, d, d, r, main[0], main[1], main[2], 1.0);
+        CGContextRestoreGState(c);
+
+        CGContextSaveGState(c);
+        sigAddRoundRect(c, x, y, d, d, r);
+        CGContextClip(c);
+        sigVerticalGradient(c, x, y, d, d, main, light, 1.0);
+        double hw = d * 0.42, hh = d * 0.26;
+        sigFillRoundRect(c, cx - hw * 0.5, y + d * 0.16, hw, hh, hw * 0.5,
+                         1.0, 1.0, 1.0, 110.0/255.0);
+        CGContextRestoreGState(c);
+    } else if (style == 1) {
+        /* 糖果：粉彩填充 + 墨色粗描边 + 顶部椭圆高光 */
+        const double *col = CANDY_COL[i];
+        sigAddRoundRect(c, x, y, d, d, r);
+        sigFillRGB(c, col[0], col[1], col[2], 1.0);
+        sigStrokeRGB(c, CANDY_INK_R, CANDY_INK_G, CANDY_INK_B, 1.0);
+        CGContextSetLineWidth(c, d * 0.17);
+        CGContextSetLineJoin(c, kCGLineJoinRound);
+        CGContextDrawPath(c, kCGPathFillStroke);
+        sigFillEllipse(c, cx, y + d * 0.34, d * 0.17, d * 0.10,
+                       1.0, 1.0, 1.0, 150.0/255.0);
+    } else if (style == 2) {
+        /* 爱心款副卡：玫红圆角方块点（保持「点」的统一形态）+ 深玫红描边 + 高光 */
+        sigAddRoundRect(c, x, y, d, d, r);
+        sigFillRGB(c, 225.0/255.0, 29.0/255.0, 72.0/255.0, 1.0);
+        sigStrokeRGB(c, HEART_EDGE_R, HEART_EDGE_G, HEART_EDGE_B, 1.0);
+        CGContextSetLineWidth(c, d * 0.16);
+        CGContextSetLineJoin(c, kCGLineJoinRound);
+        CGContextDrawPath(c, kCGPathFillStroke);
+        sigFillEllipse(c, cx - d * 0.09, y + d * 0.31, d * 0.11, d * 0.11,
+                       1.0, 1.0, 1.0, 150.0/255.0);
+    } else if (style == 3) {
+        /* 电摩：右上切角五边形 + 顶浅黄绿→底深绿竖向渐变 + 深色描边 */
+        double cut = d * 0.26;
+        CGMutablePathRef p = CGPathCreateMutable();
+        CGPathMoveToPoint(p, NULL, x, y);
+        CGPathAddLineToPoint(p, NULL, x + d - cut, y);
+        CGPathAddLineToPoint(p, NULL, x + d, y + cut);
+        CGPathAddLineToPoint(p, NULL, x + d, y + d);
+        CGPathAddLineToPoint(p, NULL, x, y + d);
+        CGPathCloseSubpath(p);
+        CGContextAddPath(c, p);
+        CGContextSaveGState(c);
+        CGContextClip(c);
+        sigVerticalGradient(c, x, y, d, d, MOTO_TOP, MOTO_BOT, 1.0);
+        CGContextRestoreGState(c);
+        CGContextAddPath(c, p);
+        sigStrokeRGB(c, MOTO_INK_R, MOTO_INK_G, MOTO_INK_B, 1.0);
+        CGContextSetLineWidth(c, d * 0.16);
+        CGContextSetLineJoin(c, kCGLineJoinRound);
+        CGContextStrokePath(c);
+        CGPathRelease(p);
+    } else {
+        /* 像素：直角方块 + 深绿描边 + 顶部亮条 + 内部像素点 */
+        sigAddRoundRect(c, x, y, d, d, 0.0);
+        sigFillRGB(c, PIX_BODY_R, PIX_BODY_G, PIX_BODY_B, 1.0);
+        sigStrokeRGB(c, PIX_DARK_R, PIX_DARK_G, PIX_DARK_B, 1.0);
+        CGContextSetLineWidth(c, d * 0.16);
+        CGContextDrawPath(c, kCGPathFillStroke);
+        double inset = d * 0.13;
+        sigFillRoundRect(c, x + inset, y + inset, d - 2.0 * inset, d * 0.30, 0.0,
+                         PIX_LITE_R, PIX_LITE_G, PIX_LITE_B, 1.0);
+        sigFillRoundRect(c, cx - d * 0.12, y + d * 0.52, d * 0.24, d * 0.20, 0.0,
+                         PIX_DOT_R, PIX_DOT_G, PIX_DOT_B, 220.0/255.0);
+    }
+
+    CGContextRestoreGState(c);
+}
+
+/* 副卡 host：在任意 rect 内自适应画 4 个等大点（均匀填满、垂直居中）。
+ * 与设置页组合预览不同，这里不要求与主卡逐列对齐——主/副是状态栏里两个独立视图，
+ * iOS 已各自定位，副卡只需在自己的小 bounds 内把 4 个点画饱满。 */
+void JBSignalDrawDots(CGContextRef ctx, CGRect rect, int style,
+                      int activeBars, int totalBars, int dark) {
+    (void)totalBars; (void)dark;
+    if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+    if (style < 0 || style >= JB_SIGNAL_STYLE_COUNT) style = 0;
+    if (activeBars < 0) activeBars = 0;
+    if (activeBars > 4) activeBars = 4;
+
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, rect.origin.x, rect.origin.y);
+    CGContextTranslateCTM(ctx, 0.0, rect.size.height);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    /* 此后坐标：原点在 rect 左上角，x 向右、y 向下，范围 W x H */
+    double W = rect.size.width, H = rect.size.height;
+    const double gapRatio = 0.62;
+    double dByW = W * 0.92 / (4.0 + 3.0 * gapRatio);
+    double d = fmin(dByW, H * 0.86);
+    if (!isfinite(d) || d <= 0.0) d = fmin(W / 6.0, H * 0.8);
+    double gap = d * gapRatio;
+    double totalW = 4.0 * d + 3.0 * gap;
+    double x0 = (W - totalW) * 0.5;
+    double top = (H - d) * 0.5;
+    for (int i = 0; i < 4; i++) {
+        double cx = x0 + d * 0.5 + (double)i * (d + gap);
+        sigDrawOneDotAt(ctx, style, i, cx, top, d, i < activeBars);
+    }
+    CGContextRestoreGState(ctx);
+}
+
+/* 双卡组合预览：120x112 设计盒，主卡条在上、副卡点在下且逐列对齐。 */
+void JBSignalDrawDualCombo(CGContextRef ctx, CGRect rect, int style,
+                           int activeBars, int totalBars, int dark) {
+    (void)totalBars; (void)dark;
+    if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+    if (style < 0 || style >= JB_SIGNAL_STYLE_COUNT) style = 0;
+    if (activeBars < 0) activeBars = 0;
+    if (activeBars > 4) activeBars = 4;
+
+    const double DW = 120.0, DH = 112.0;
+    double s = fmin(rect.size.width / DW, rect.size.height / DH);
+    if (!isfinite(s) || s <= 0.0) s = 1.0;
+    double dw = DW * s, dh = DH * s;
+    double tx = rect.origin.x + (rect.size.width - dw) * 0.5;
+    double ty = rect.origin.y + (rect.size.height - dh) * 0.5;
+
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, tx, ty);
+    CGContextScaleCTM(ctx, s, s);
+    CGContextTranslateCTM(ctx, 0.0, DH);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    /* 此后进入 120x112 组合盒、原点左上、y 向下 */
+
+    /* 主卡：把 120x96 单卡盒映射到 (M_X,M_Y,M_W,M_H)，K=M_W/120。
+     * 内外都是 y 向下，只需平移+缩放，不能再翻转。 */
+    const double M_X = 11.0, M_Y = 6.0, M_W = 98.0, M_H = 78.4;
+    /* 98:78.4 = 120:96，宽高缩放一致；用 fmin 兜底，比例万一偏差也不会拉伸变形 */
+    const double K = fmin(M_W / SIG_W, M_H / SIG_H);
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, M_X, M_Y);
+    CGContextScaleCTM(ctx, K, K);
+    sigDrawStyle(ctx, style, activeBars);
+    CGContextRestoreGState(ctx);
+
+    /* 副卡点：点中心与主卡第 i 根条中心同列（M_X + scx(i)*K），几何与 Pillow 定稿一致 */
+    double dotD = SIG_BW * K * 0.92;
+    double dotTop = M_Y + SIG_BASE * K + 9.0 * K;
+    for (int i = 0; i < 4; i++) {
+        double cx = M_X + sigCenterX(i) * K;
+        sigDrawOneDotAt(ctx, style, i, cx, dotTop, dotD, i < activeBars);
+    }
+
+    CGContextRestoreGState(ctx);
+}
+
+CGImageRef JBSignalCreateDotsImage(int style, int activeBars, int totalBars,
+                                   double wPt, double hPt, double scale) {
+    if (wPt <= 0.0 || hPt <= 0.0) return NULL;
+    if (scale <= 0.0) scale = 2.0;
+    size_t wPx = (size_t)ceil(wPt * scale);
+    size_t hPx = (size_t)ceil(hPt * scale);
+    if (wPx < 2 || hPx < 2) return NULL;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, wPx, hPx, 8, 0, cs,
+                                             kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+
+    CGContextScaleCTM(ctx, scale, scale);
+    JBSignalDrawDots(ctx, CGRectMake(0.0, 0.0, wPt, hPt), style, activeBars, totalBars, 0);
+
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
+CGImageRef JBSignalCreateDualImage(int style, int activeBars, int totalBars,
+                                   double wPt, double hPt, double scale) {
+    if (wPt <= 0.0 || hPt <= 0.0) return NULL;
+    if (scale <= 0.0) scale = 2.0;
+    size_t wPx = (size_t)ceil(wPt * scale);
+    size_t hPx = (size_t)ceil(hPt * scale);
+    if (wPx < 2 || hPx < 2) return NULL;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, wPx, hPx, 8, 0, cs,
+                                             kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+
+    CGContextScaleCTM(ctx, scale, scale);
+    JBSignalDrawDualCombo(ctx, CGRectMake(0.0, 0.0, wPt, hPt), style, activeBars, totalBars, 0);
 
     CGImageRef img = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
