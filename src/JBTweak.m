@@ -101,7 +101,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.34 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.35 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);

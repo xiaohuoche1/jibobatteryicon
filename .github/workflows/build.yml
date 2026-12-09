@@ -47,3 +47,29 @@ jobs:
           name: jibobatteryicon-debs
           path: packages/*.deb
           retention-days: 14
+
+  # 独立并行 job：在 macOS 上用原生 CoreGraphics/CoreText 把 25 款蜂窝徽章渲染成 PNG，
+  # 出包前肉眼核对文字重影/描边/渐变。与 build job 互不影响，失败也不影响 deb 产物。
+  render:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 编译并运行蜂窝原生渲染自检
+        run: |
+          set -e
+          clang -O2 -Isrc tools/render_cellular_native.c src/JBCellularDraw.c \
+            -framework CoreGraphics -framework CoreText -framework CoreFoundation \
+            -framework ImageIO -o /tmp/render_cell
+          mkdir -p /tmp/cellrender
+          /tmp/render_cell /tmp/cellrender
+          echo "png count: $(ls /tmp/cellrender/*.png | wc -l | tr -d ' ')"
+          ls -l /tmp/cellrender | head -6
+
+      - name: 上传蜂窝渲染自检图
+        uses: actions/upload-artifact@v4
+        with:
+          name: cellular-render
+          path: /tmp/cellrender/*.png
+          retention-days: 14

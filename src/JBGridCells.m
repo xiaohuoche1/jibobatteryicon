@@ -1398,6 +1398,40 @@ static void JBRebuild(id cell);
 static void JBRebuildAllSignalCells(void);
 static void JBRebuildAllCellularCells(void);
 
+/* 递归在视图树里找 UISwitch 并同步开关状态（蜂窝子页只有一个“启用蜂窝图标”开关）。 */
+static void JBSetSwitchOnInView(UIView *view, BOOL on) {
+    if (!view) return;
+    if ([view isKindOfClass:[UISwitch class]]) {
+        [(UISwitch *)view setOn:on animated:YES];
+        return;
+    }
+    for (UIView *sub in view.subviews) JBSetSwitchOnInView(sub, on);
+}
+
+/* 点选蜂窝主题后，把当前设置页可见的启用开关视觉同步为 ON。
+ * 偏好已由 JBBridgeCommit 写入并通知 SpringBoard，这里只补 PSSwitchCell 的 UI 刷新，
+ * 否则直接写 NSUserDefaults 后系统开关仍停在 off（1.0.34 真机反馈）。 */
+static void JBRefreshCellularSwitch(void) {
+    void *raw = JBBridgeControllerRaw();
+    id ctrl = raw ? (id)raw : nil;
+    if (!ctrl) return;
+    id table = nil;
+    if (JBResponds(ctrl, "tableView")) table = JBSend0(ctrl, "tableView");
+    if (!table && JBResponds(ctrl, "table")) table = JBSend0(ctrl, "table");
+    if (!table) {
+        id view = JBSend0(ctrl, "view");
+        if (view && JBResponds(view, "visibleCells")) table = view;
+    }
+    if (!table || !JBResponds(table, "visibleCells")) return;
+    id cells = JBSend0(table, "visibleCells");
+    if (!cells) return;
+    NSUInteger n = ((NSUInteger (*)(id, SEL))objc_msgSend)(cells, sel_registerName("count"));
+    for (NSUInteger i = 0; i < n; i++) {
+        id cell = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(cells, sel_registerName("objectAtIndex:"), i);
+        JBSetSwitchOnInView(cell, YES);
+    }
+}
+
 /* ---------------- 点击 ---------------- */
 
 static void JBTapAtPoint(id cell, CGPoint p) {
@@ -1501,6 +1535,7 @@ static void JBTapAtPoint(id cell, CGPoint p) {
             JBBridgeWriteBool("CellularEnabled", 1);
             JBBridgeCommit();
             JBRebuildAllCellularCells();
+            JBRefreshCellularSwitch();
             return;
         }
         return;

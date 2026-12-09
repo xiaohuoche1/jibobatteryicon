@@ -278,9 +278,15 @@ static void cellText(CGContextRef c, const char *utf8, double cx, double cy, dou
         CGFloat by = (CGFloat)((descent - ascent) * 0.5); /* 让字形视觉中心对齐原点 */
         CGContextSetTextPosition(c, bx, by);
 
+        /* 关键：CTLineDraw 会把 context 的 text position 推进到行尾，而多层绘制时
+         * Save/Restore 对该位置的恢复并不可靠；发光/描边/渐变填充每一层都必须在
+         * CTLineDraw 前显式重新定位到同一原点 (bx,by)，否则后一层会整体右移一个
+         * 字宽，表现为徽章里出现两个错开的“5G”重影（1.0.34 真机反馈）。 */
+
         /* 1) 外发光底层：同色填充文字 + 柔和 shadow（shadow 由 context retain，用完即 release） */
         if (glow && gb > 0) {
             CGContextSaveGState(c);
+            CGContextSetTextPosition(c, bx, by);
             CGContextSetTextDrawingMode(c, kCGTextFill);
             cellFillRGB(c, glow[0], glow[1], glow[2], 1.0);
             CGColorRef gc = CGColorCreateGenericRGB(glow[0], glow[1], glow[2], 1.0);
@@ -293,6 +299,7 @@ static void cellText(CGContextRef c, const char *utf8, double cx, double cy, dou
         /* 2) 描边底层（深色，保证小尺寸/任意壁纸上的笔画清晰） */
         if (stroke && sw > 0) {
             CGContextSaveGState(c);
+            CGContextSetTextPosition(c, bx, by);
             CGContextSetTextDrawingMode(c, kCGTextStroke);
             cellStrokeRGB(c, stroke[0], stroke[1], stroke[2], 1.0);
             CGContextSetLineWidth(c, (CGFloat)sw);
@@ -304,6 +311,7 @@ static void cellText(CGContextRef c, const char *utf8, double cx, double cy, dou
         /* 3) 渐变填充：先用文字路径建 clip，再在字形包围盒内画竖向渐变 */
         if (top && bot) {
             CGContextSaveGState(c);
+            CGContextSetTextPosition(c, bx, by);
             CGContextSetTextDrawingMode(c, kCGTextClip);
             CTLineDraw(line, c);
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -322,6 +330,7 @@ static void cellText(CGContextRef c, const char *utf8, double cx, double cy, dou
         } else {
             /* 无渐变时用 top 纯色填充 */
             CGContextSaveGState(c);
+            CGContextSetTextPosition(c, bx, by);
             CGContextSetTextDrawingMode(c, kCGTextFill);
             const double *fc = top ? top : bot;
             if (fc) cellFillRGB(c, fc[0], fc[1], fc[2], 1.0);
