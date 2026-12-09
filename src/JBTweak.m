@@ -667,6 +667,8 @@ static void JBApply(UIView *host) {
  }
  JBReveal(state);
  CALayer *container=state[JBContainerKey];
+ /* 挂载自愈：App 切换 / 系统重建子 layer 后 container 可能被移出 host.layer。 */
+ if(container && container.superlayer!=host.layer) [host.layer addSublayer:container];
  CAShapeLayer *fill=state[JBFillKey],*outline=state[JBOutlineKey];
  CALayer *clip=state[JBClipKey];
  NSMapTable *snapshots=state[JBSnapshotsKey]; [snapshots removeAllObjects];
@@ -1236,11 +1238,29 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
 
  long long topA=active,topT=total;
  CGRect unionRect=JBSigDualUnion(dual,&topA,&topT);
- CGRect fitRect=(JBSigRectValid(unionRect)&&unionRect.size.width>2.0&&unionRect.size.height>2.0)
-                ?unionRect:dual.bounds;
+ /* 几何无效（子视图尚未布局 / 被系统隐藏 / App 切换过渡态）时绝不隐藏原生，
+  * 避免「原生已藏、combo 没画」的空白；等下一次有效 layout 再处理。 */
+ if(!JBSigRectValid(unionRect) || unionRect.size.width<2.0 || unionRect.size.height<2.0) {
+  JBLog("dual combo skip cls=%s reason=union-invalid dualB=%.1fx%.1f",class_getName(dual.class),W,H);
+  return;
+ }
+ CGRect fitRect=unionRect;
 
  int style=JBSigShape;
  double sc=JBPixelScale();
+
+ /* 先按宽度预算几何，异常小则放弃，不进入 hide。 */
+ double frameW=JBSnap(fitRect.size.width*1.08,sc);
+ double frameH=JBSnap(frameW*(112.0/120.0),sc);
+ double capH=fmax(fitRect.size.height*2.4,dual.bounds.size.height*2.6);
+ if(frameH>capH) frameH=JBSnap(capH,sc);
+ double capW=fitRect.size.width*1.30;
+ if(frameW>capW) frameW=JBSnap(capW,sc);
+ if(!(frameW>=4.0) || !(frameH>=4.0)) {
+  JBLog("dual combo skip cls=%s reason=frame-tiny frame=%.1fx%.1f fit=%.1fx%.1f",
+        class_getName(dual.class),frameW,frameH,fitRect.size.width,fitRect.size.height);
+  return;
+ }
 
  /* 重绘签名：几何/格数/样式/缩放/模式变化才重建位图，避免 layout 高频重绘。 */
  char sigBuf[192];
@@ -1252,7 +1272,9 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
  BOOL same=(lastSig && [lastSig isEqualToString:sig]);
 
  NSMutableDictionary *state=objc_getAssociatedObject(dual,&JBSigStateKey);
+ BOOL created=NO;
  if(!state) {
+  created=YES;
   state=[NSMutableDictionary dictionary];
   state[JBSigSnapshotsKey]=[NSMapTable weakToStrongObjectsMapTable];
   CALayer *container=[CALayer layer];
@@ -1269,6 +1291,20 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
  CALayer *container=state[JBSigContainerKey];
  CALayer *scaleLayer=state[JBSigScaleKey];
 
+ /* 挂载自愈：App 切换 / 系统重建子 layer 后 container 可能被移出 dual.layer，
+  * 但 associated state 仍缓存它；检测到脱离就重新挂回，否则会「原生被藏、combo 孤儿」空白。 */
+ BOOL reattached=NO;
+ if(container && container.superlayer!=dual.layer) {
+  [dual.layer addSublayer:container];
+  reattached=YES;
+ }
+ if(scaleLayer && scaleLayer.superlayer!=container) {
+  [container addSublayer:scaleLayer];
+  reattached=YES;
+ }
+ if(container) { container.hidden=NO; container.opacity=1.0f; }
+ if(scaleLayer) scaleLayer.hidden=NO;
+
  /* 每次都先恢复再重新隐藏，保证系统重建的原生子层也被盖住（幂等）。 */
  JBSigReveal(state);
  NSMapTable *snap=state[JBSigSnapshotsKey];
@@ -1279,17 +1315,10 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
  state[JBSigSuppressedKey]=@YES;
  container.hidden=NO;
 
- if(!same) {
+ if(!same || reattached) {
   /* 宽度优先：combo 设计盒 120x112（宽高比 1.071），按信号区宽度定画布、
    * 高度按同比例，内部 fmin fit 时恰好填满；垂直居中于实际子视图并集。
-   * 宽松上限防止异常几何压到相邻 WiFi/电池。 */
-  double frameW=JBSnap(fitRect.size.width*1.08,sc);
-  double frameH=JBSnap(frameW*(112.0/120.0),sc);
-  double capH=fmax(fitRect.size.height*2.4,dual.bounds.size.height*2.6);
-  if(frameH>capH) frameH=JBSnap(capH,sc);
-  double capW=fitRect.size.width*1.30;
-  if(frameW>capW) frameW=JBSnap(capW,sc);
-
+   * 宽松上限防止异常几何压到相邻 WiFi/电池。reattached 时即使签名相同也重设。 */
   container.anchorPoint=CGPointMake(0.5,0.5);
   container.bounds=CGRectMake(0,0,frameW,frameH);
   container.position=CGPointMake(CGRectGetMidX(fitRect),CGRectGetMidY(fitRect));
@@ -1308,10 +1337,10 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
    scaleLayer.contentsScale=sc;
    CGImageRelease(img);
    objc_setAssociatedObject(dual,&JBSigDualSigKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
-   JBLog("dual combo cls=%s dualB=%.1fx%.1f fit=(%.1f,%.1f %.1fx%.1f) frame=%.1fx%.1f active=%lld/%lld style=%d scale=%.2f -> draw",
+   JBLog("dual combo cls=%s dualB=%.1fx%.1f fit=(%.1f,%.1f %.1fx%.1f) frame=%.1fx%.1f active=%lld/%lld style=%d scale=%.2f reattach=%d created=%d -> draw",
          class_getName(dual.class),W,H,
          fitRect.origin.x,fitRect.origin.y,fitRect.size.width,fitRect.size.height,
-         frameW,frameH,topA,topT,style,JBSigScale);
+         frameW,frameH,topA,topT,style,JBSigScale,reattached,created);
   } else {
    JBSigReveal(state); /* 出图失败：恢复原生，避免空白；不记录签名以便下次重试 */
   }
@@ -1338,19 +1367,27 @@ static void JBSigApply(UIView *host) {
         object_getClassName(host),sigSupName.UTF8String,JBSigEnabled,host.window!=nil,JBIsStatusBar(host),
         sigSVName.UTF8String,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds),
         host.bounds.origin.x,host.bounds.origin.y,sigTF.a,sigTF.d);
- if(!JBSigEnabled || !host.window || !JBIsStatusBar(host)) {
+ if(!JBSigEnabled) {
+  /* 全局开关关闭：任意 host 触发都清理容器 combo 并恢复原生。 */
   if(JBShouldLog([JBStr("sigskip/") stringByAppendingString:logName],12))
-   JBLog("sig skip %s reason=enabled/window/statusbar enabled=%d window=%d statusbar=%d",
-         object_getClassName(host),JBSigEnabled,host.window!=nil,JBIsStatusBar(host));
+   JBLog("sig skip %s reason=disabled",object_getClassName(host));
   JBSigRestore(host);
   if(sigDualBox) JBSigRestore(sigDualBox);
   return;
  }
+ if(!host.window || !JBIsStatusBar(host)) {
+  /* 单个 host 临时不在窗 / 非状态栏（App 切换瞬间常见）：只恢复该 host，
+   * 不 restore 共享 dual 容器，避免 4 个 host 互相撤掉已画好的 combo。 */
+  if(JBShouldLog([JBStr("sigskip/") stringByAppendingString:logName],12))
+   JBLog("sig skip %s reason=window/statusbar window=%d statusbar=%d dual=%p",
+         object_getClassName(host),host.window!=nil,JBIsStatusBar(host),sigDualBox);
+  JBSigRestore(host);
+  return;
+ }
  if(![host respondsToSelector:JBSel("numberOfActiveBars")] ||
     ![host respondsToSelector:JBSel("numberOfBars")]) {
-  JBLog("sig skip %s reason=no-bars-selector",object_getClassName(host));
+  JBLog("sig skip %s reason=no-bars-selector dual=%p",object_getClassName(host),sigDualBox);
   JBSigRestore(host);
-  if(sigDualBox) JBSigRestore(sigDualBox);
   return;
  }
  long long active=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfActiveBars"));
@@ -1362,9 +1399,8 @@ static void JBSigApply(UIView *host) {
  double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
  if(hostW<2.0 || hostH<2.0) {
   if(JBShouldLog([JBStr("sigtiny/") stringByAppendingString:logName],12))
-   JBLog("sig skip %s reason=tiny-bounds %.1fx%.1f",object_getClassName(host),hostW,hostH);
+   JBLog("sig skip %s reason=tiny-bounds %.1fx%.1f dual=%p",object_getClassName(host),hostW,hostH,sigDualBox);
   JBSigRestore(host);
-  if(sigDualBox) JBSigRestore(sigDualBox);
   return;
  }
  /* 有效高度：兼容 host.layer 被 affineTransform 缩放的情况（d 为 y 向缩放）。
@@ -1429,6 +1465,9 @@ static void JBSigApply(UIView *host) {
  JBSigReveal(state);
  CALayer *container=state[JBSigContainerKey];
  CALayer *scaleLayer=state[JBSigScaleKey];
+ /* 挂载自愈：App 切换 / 系统重建子 layer 后重新挂回 host.layer。 */
+ if(container && container.superlayer!=host.layer) [host.layer addSublayer:container];
+ if(scaleLayer && scaleLayer.superlayer!=container) [container addSublayer:scaleLayer];
  NSMapTable *snap=state[JBSigSnapshotsKey];
  [snap removeAllObjects];
  [CATransaction begin]; [CATransaction setDisableActions:YES];
