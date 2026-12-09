@@ -101,7 +101,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.36 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.37 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -1553,6 +1553,81 @@ static void JBSigActive1(UIView *s,SEL c,long long v){JBSigRunBars(s,c,v,&JBSigH
 static void JBSigTraits0(UIView *s,SEL c,UITraitCollection *v){JBSigRunTraits(s,c,v,&JBSigHooks[0].traits);}
 static void JBSigTraits1(UIView *s,SEL c,UITraitCollection *v){JBSigRunTraits(s,c,v,&JBSigHooks[1].traits);}
 
+/* ============================================================================
+ * 1.0.37 iOS17+ 新状态栏（STUIStatusBar）信号类兼容
+ *
+ * 真机 15 Pro Max / iOS17.1 日志：旧 _UIStatusBarCellularSignalView 虽 hook 成功，
+ * 但状态栏实际使用 iOS17 重构后的 STUIStatusBarCellularSignalView 平行类树
+ * （STUIStatusBarCellularSignalView : STUIStatusBarSignalView :
+ *  STUIStatusBarPersistentAnimationView），不继承旧 _UIStatusBar 系列，旧 hook
+ * 回调不触发 -> JBSigHosts 恒为 0 -> 日志反复 reload signal hosts=0、开关无效。
+ *
+ * 只 hook 蜂窝专用的 3 个类（Cellular / Small / Flat）；刻意不 hook 通用基类
+ * STUIStatusBarSignalView，因为 STUIStatusBarWifiSignalView 也继承它，hook 基类
+ * 会误伤 WiFi。Small/Flat 与 Cellular 有继承关系：每个槽用独立 trampoline（固定
+ * 取本槽 original，不按 self 反查），JBSwap 对「类自身未实现」的方法走
+ * class_addMethod 新增、不改父类 Method，调用链沿 子类回调->父类回调->原生 单向
+ * 向下不成环；配合 JBSigBegin/EndNative 的 depth 计数，多层嵌套也只在最外层 apply 一次。
+ * 渲染 / host 收集 / 双卡容器全部复用旧子系统，本块只负责把 ST 类的回调接进来。
+ * ==========================================================================*/
+typedef struct {Class cls; _Atomic(IMP) layout,window,active,traits;} JBSigSTHook;
+#define JBSIG_ST_MAX 4
+static JBSigSTHook JBSigSTHooks[JBSIG_ST_MAX];
+
+/* 每个槽一套独立 trampoline：固定取本槽 original。若改用统一回调按 self 反查槽，
+ * 在继承链上（子类未实现某方法、slot.original 指向父类 trampoline）会形成
+ * 子类->父类->子类 的递归；独立函数彻底规避。 */
+#define JBSIG_ST_DEFINE(i) \
+static void JBSigSTLayout##i(UIView *s,SEL c){JBSigRunVoid(s,c,&JBSigSTHooks[i].layout);} \
+static void JBSigSTWindow##i(UIView *s,SEL c){JBSigRunVoid(s,c,&JBSigSTHooks[i].window);} \
+static void JBSigSTActive##i(UIView *s,SEL c,long long v){JBSigRunBars(s,c,v,&JBSigSTHooks[i].active);} \
+static void JBSigSTTraits##i(UIView *s,SEL c,UITraitCollection *v){JBSigRunTraits(s,c,v,&JBSigSTHooks[i].traits);}
+JBSIG_ST_DEFINE(0)
+JBSIG_ST_DEFINE(1)
+JBSIG_ST_DEFINE(2)
+JBSIG_ST_DEFINE(3)
+static IMP const JBSigSTLayoutImp[JBSIG_ST_MAX]={(IMP)JBSigSTLayout0,(IMP)JBSigSTLayout1,(IMP)JBSigSTLayout2,(IMP)JBSigSTLayout3};
+static IMP const JBSigSTWindowImp[JBSIG_ST_MAX]={(IMP)JBSigSTWindow0,(IMP)JBSigSTWindow1,(IMP)JBSigSTWindow2,(IMP)JBSigSTWindow3};
+static IMP const JBSigSTActiveImp[JBSIG_ST_MAX]={(IMP)JBSigSTActive0,(IMP)JBSigSTActive1,(IMP)JBSigSTActive2,(IMP)JBSigSTActive3};
+static IMP const JBSigSTTraitsImp[JBSIG_ST_MAX]={(IMP)JBSigSTTraits0,(IMP)JBSigSTTraits1,(IMP)JBSigSTTraits2,(IMP)JBSigSTTraits3};
+
+static void JBSigInstallST(void) {
+ static const char *names[]={
+  "STUIStatusBarCellularSignalView",
+  "STUIStatusBarCellularSmallSignalView",
+  "STUIStatusBarCellularFlatSignalView"
+ };
+ for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
+  if(JBSigSTHooks[i].cls) continue;
+  Class cls=objc_getClass(names[i]);
+  if(!cls || ![cls isSubclassOfClass:UIView.class]) {
+   JBLog("sig install: candidate %s missing",names[i]);
+   continue;
+  }
+  Method mActive=class_getInstanceMethod(cls,JBSel("numberOfActiveBars"));
+  Method mBars=class_getInstanceMethod(cls,JBSel("numberOfBars"));
+  if(!JBSignature(cls,@selector(layoutSubviews),"v",NULL) ||
+     !JBSignature(cls,@selector(didMoveToWindow),"v",NULL) ||
+     !mActive || !mBars) {
+   JBLog("sig install: %s rejected layout=%d window=%d active=%d bars=%d",names[i],
+    JBSignature(cls,@selector(layoutSubviews),"v",NULL),
+    JBSignature(cls,@selector(didMoveToWindow),"v",NULL),
+    mActive!=NULL,mBars!=NULL);
+   continue;
+  }
+  JBSigSTHooks[i].cls=cls;
+  JBLog("sig install: hooked %s activeType=%s barsType=%s",names[i],
+   mActive?method_getTypeEncoding(mActive):"-",
+   mBars?method_getTypeEncoding(mBars):"-");
+  JBSwap(cls,@selector(layoutSubviews),JBSigSTLayoutImp[i],&JBSigSTHooks[i].layout);
+  JBSwap(cls,@selector(didMoveToWindow),JBSigSTWindowImp[i],&JBSigSTHooks[i].window);
+  Method mSet=class_getInstanceMethod(cls,JBSel("setNumberOfActiveBars:"));
+  if(mSet) JBSwap(cls,JBSel("setNumberOfActiveBars:"),JBSigSTActiveImp[i],&JBSigSTHooks[i].active);
+  if(JBSignature(cls,@selector(traitCollectionDidChange:),"v","@"))
+   JBSwap(cls,@selector(traitCollectionDidChange:),JBSigSTTraitsImp[i],&JBSigSTHooks[i].traits);
+ }
+}
+
 static void JBSigInstall(void) {
  const char *names[]={"_UIStatusBarCellularSignalView","_UIStatusBarSignalView"};
  for(unsigned i=0;i<2;i++) {
@@ -1583,6 +1658,8 @@ static void JBSigInstall(void) {
   if(JBSignature(cls,@selector(traitCollectionDidChange:),"v","@"))
    JBSwap(cls,@selector(traitCollectionDidChange:),i?(IMP)JBSigTraits1:(IMP)JBSigTraits0,&JBSigHooks[i].traits);
  }
+ /* 1.0.37：iOS17+ ST 状态栏信号类（与旧 _UIStatusBar 体系平行、互不重叠）。 */
+ JBSigInstallST();
 }
 
 /* ============================================================================
