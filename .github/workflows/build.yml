@@ -12,8 +12,12 @@ on:
 
 jobs:
   build:
-    # 临时：macos-latest 高峰排队约 15 分钟仍分不到 runner 被取消，改用固定 macos-14 镜像池调度；出包后恢复 macos-latest
-    runs-on: macos-14
+    # 2026-12 临时调度：macos-latest(现 macOS26 arm64) 托管池容量不足，job 排队约 15 分钟被
+    # “not acquired by Runner of type hosted” 取消；macos-14 镜像已于 2026-11-02 退役（配置不支持）。
+    # 改走 macos-15-intel 池：Intel 宿主机用 Xcode 交叉编译 arm64/arm64e，Apple 官方工具链产出的
+    # arm64e PAC/CPU 子类型与 Apple Silicon 宿主机一致（build_fat.py 仅按 sys.platform==darwin 分支）。
+    # 出包后恢复为 macos-latest 并移除本注释。
+    runs-on: macos-15-intel
     steps:
       - name: Checkout 源码
         uses: actions/checkout@v4
