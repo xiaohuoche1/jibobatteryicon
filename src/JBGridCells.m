@@ -23,6 +23,7 @@
 
 #include "JBIconCore.h"
 #include "JBSignalDraw.h"
+#include "JBCellularDraw.h"
 #include "JBBridge.h"
 
 static const CGFloat JBThemePalette[9][3] = {
@@ -275,6 +276,7 @@ static const char *JBStepperKey(const char *kind) {
     if (JBEq(kind, "spinSpeed")) return "SpinSeconds";
     if (JBEq(kind, "batterySize")) return "BatteryScale";
     if (JBEq(kind, "signalSize")) return "SignalScale";
+    if (JBEq(kind, "cellularSize")) return "CellularScale";
     return "";
 }
 
@@ -285,6 +287,7 @@ static double JBStepperValue(const char *kind) {
     if (JBEq(kind, "spinSpeed")) return JBBridgeReadNumber("SpinSeconds", 3.0);
     if (JBEq(kind, "batterySize")) return JBBridgeReadNumber("BatteryScale", 1.0);
     if (JBEq(kind, "signalSize")) return JBBridgeReadNumber("SignalScale", 1.0);
+    if (JBEq(kind, "cellularSize")) return JBBridgeReadNumber("CellularScale", 1.0);
     return 0;
 }
 
@@ -295,7 +298,8 @@ static void JBStepperApply(const char *kind, double value) {
     } else if (JBEq(kind, "spinSpeed")) {
         if (value < 0.8) value = 0.8;
         if (value > 8.0) value = 8.0;
-    } else if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize")) {
+    } else if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
+               JBEq(kind, "cellularSize")) {
         if (value < 0.80) value = 0.80;
         if (value > 1.30) value = 1.30;
     } else {
@@ -927,6 +931,183 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
  * 控制状态栏渲染（0 强制单卡 / 1 强制双卡 / -1 按真机卡数自动）。 */
 static void JBBuildSignalCard(id cell) { JBBuildSignalRow(cell, JBSignalMode() == 1); }
 
+/* ================= 蜂窝图标（网络制式徽章）25 款网格 =================
+ * 与信号网格同构：5 套 × 5 款；徽章是横向胶囊（设计盒 120x64），故 tile 用横向矩形。
+ * 主题共用 CellularShape（0..24）；状态栏文字由 SB 侧 hook 读当前网络在 5G/4G/LTE
+ * 间自动切换（5GA 预留），设置页缩略图固定演示 5G。几何/命中走 JBCellTileFrame，
+ * 构建与点击共用同一套坐标，避免错位。 */
+
+#define JB_CELL_MARGIN      14.0
+#define JB_CELL_GAP         7.0
+#define JB_CELL_COLS        5
+#define JB_CELL_SETS        5
+#define JB_CELL_TOP_H       24.0
+#define JB_CELL_GTITLE_H    18.0
+#define JB_CELL_NAME_GAP    2.0
+#define JB_CELL_NAME_H      15.0
+#define JB_CELL_GROUP_PAD   6.0
+#define JB_CELL_TILE_PADY   5.0   /* 徽章在 tile 内的上下留白 */
+
+static const char *JB_CELL_GROUP_NAMES[JB_CELL_SETS] = {
+    "第一套 · 经典五款",
+    "第二套 · 潮酷材质",
+    "第三套 · 国潮东方",
+    "第四套 · 自然森系",
+    "第五套 · 机甲航天"
+};
+
+/* 横向 tile 宽：5 列均分，clamp 46..72 */
+static CGFloat JBCellTileW(CGSize size) {
+    CGFloat byWidth = (size.width - 2.0 * JB_CELL_MARGIN - (JB_CELL_COLS - 1) * JB_CELL_GAP)
+                      / (CGFloat)JB_CELL_COLS;
+    if (byWidth > 72.0) byWidth = 72.0;
+    if (byWidth < 46.0) byWidth = 46.0;
+    return byWidth;
+}
+/* 徽章图宽/高（120x64 等比），tile 背景高 = 徽章高 + 上下留白 */
+static CGFloat JBCellImgW(CGSize size) { return JBCellTileW(size) * 0.94; }
+static CGFloat JBCellImgH(CGSize size) { return JBCellImgW(size) * 64.0 / 120.0; }
+static CGFloat JBCellTileH(CGSize size) { return JBCellImgH(size) + 2.0 * JB_CELL_TILE_PADY; }
+
+static CGFloat JBCellGroupH(CGSize size) {
+    return JB_CELL_GTITLE_H + JBCellTileH(size) + JB_CELL_NAME_GAP
+           + JB_CELL_NAME_H + JB_CELL_GROUP_PAD;
+}
+static CGFloat JBCellGridWidth(CGSize size) {
+    return JBCellTileW(size) * JB_CELL_COLS + (JB_CELL_COLS - 1) * JB_CELL_GAP;
+}
+static CGFloat JBCellX0(CGSize size) {
+    return (size.width - JBCellGridWidth(size)) * 0.5;
+}
+
+/* 全局 index（0..24）→ 横向 tile frame；构建与点击命中共用 */
+static CGRect JBCellTileFrame(CGSize size, int index) {
+    int set = index / JB_CELL_COLS;
+    int col = index % JB_CELL_COLS;
+    CGFloat w = JBCellTileW(size);
+    CGFloat h = JBCellTileH(size);
+    CGFloat y = JB_CELL_TOP_H + (CGFloat)set * JBCellGroupH(size) + JB_CELL_GTITLE_H;
+    CGFloat x = JBCellX0(size) + (CGFloat)col * (w + JB_CELL_GAP);
+    return CGRectMake(x, y, w, h);
+}
+
+static CGRect JBCellGroupTitleFrame(CGSize size, int set) {
+    CGFloat y = JB_CELL_TOP_H + (CGFloat)set * JBCellGroupH(size) + 2.0;
+    return CGRectMake(JB_CELL_MARGIN, y, size.width - 2.0 * JB_CELL_MARGIN, 15.0);
+}
+
+/* 注册主题 cellular cell（weak，不 retain），选主题后重建刷新 */
+static NSHashTable *JBCellCellTable(void) {
+    static NSHashTable *table = nil;
+    if (!table) {
+        id t = JBSend0((id)JBC("NSHashTable"), "weakObjectsHashTable");
+        if (t) {
+            JBSend0(t, "retain");   /* MRC 下静态单例持有一次，进程生命周期不释放 */
+            table = (NSHashTable *)t;
+        }
+    }
+    return table;
+}
+static void JBCellCellRegister(id cell) {
+    if (!cell) return;
+    JBSendV1(JBCellCellTable(), "addObject:", cell);
+}
+
+static void JBBuildCellularRow(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+
+    int current = JBBridgeReadInt("CellularShape", 0);
+    if (current < 0) current = 0;
+    if (current >= JB_CELLULAR_STYLE_COUNT) current = JB_CELLULAR_STYLE_COUNT - 1;
+
+    /* 顶部总标题 */
+    id title = JBLabel("蜂窝 · 25 款（点卡片即选，状态栏 5G/4G/LTE 自动切换）",
+                       12.5, JBColorWhite(0.42, 1.0), NO, 0);
+    if (title) {
+        JBSetFrame(title, CGRectMake(14, 5, size.width - 28, 18));
+        JBSendV1(content, "addSubview:", title);
+    }
+
+    UIColor *blue = JBAccentBlue();
+    id screen = JBSend0(JBC("UIScreen"), "mainScreen");
+    double scale = screen ? ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale")) : 2.0;
+    if (scale < 1.0) scale = 2.0;
+
+    for (int s = 0; s < JB_CELL_SETS; s++) {
+        /* 套系小标题 */
+        CGRect gt = JBCellGroupTitleFrame(size, s);
+        id gl = JBLabel(JB_CELL_GROUP_NAMES[s], 11.5, JBColorWhite(0.50, 1.0), NO, 0);
+        if (gl) {
+            JBSetFrame(gl, gt);
+            JBSendV1(content, "addSubview:", gl);
+        }
+
+        for (int col = 0; col < JB_CELL_COLS; col++) {
+            int i = s * JB_CELL_COLS + col;
+            CGRect frame = JBCellTileFrame(size, i);
+            CGFloat tw = frame.size.width, th = frame.size.height;
+            BOOL selected = (i == current);
+
+            id tile = JBViewNew("UIView", frame);
+            if (!tile) continue;
+            JBSendV1(tile, "setBackgroundColor:", JBColorWhite(1.0, selected ? 0.10 : 0.05));
+            id tileLayer = JBSend0(tile, "layer");
+            JBSendD(tileLayer, "setCornerRadius:", 13.0);
+            if (selected) {
+                JBSendD(tileLayer, "setBorderWidth:", 2.0);
+                CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(blue, sel_registerName("CGColor"));
+                ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tileLayer, sel_registerName("setBorderColor:"), cg);
+            }
+            JBSendV1(content, "addSubview:", tile);
+
+            /* 横向徽章缩略图：设计盒 120x64，内部等比 fit 不变形 */
+            CGFloat imgW = JBCellImgW(size);
+            CGFloat imgH = JBCellImgH(size);
+            CGRect imgFrame = CGRectMake((tw - imgW) * 0.5, (th - imgH) * 0.5, imgW, imgH);
+            id iv = JBViewNew("UIImageView", imgFrame);
+            if (iv) {
+                CGImageRef cg = JBCellularCreateImage(i, "5G", imgW, imgH, scale);
+                if (cg) {
+                    id uiImage = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+                        (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), cg);
+                    if (uiImage) JBSendV1(iv, "setImage:", uiImage);
+                    CGImageRelease(cg);
+                }
+                JBSendV1(tile, "addSubview:", iv);
+            }
+
+            id label = JBLabel(JBCellularStyleName(i), tw < 56 ? 9.0 : 10.0,
+                               selected ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.29, 1.0), NO, 1);
+            if (label) {
+                JBSetFrame(label, CGRectMake(frame.origin.x - 8, CGRectGetMaxY(frame) + 2,
+                                             tw + 16, 15));
+                JBSendV1(content, "addSubview:", label);
+            }
+
+            if (selected) {
+                CGFloat d = tw * 0.26;
+                id badge = JBViewNew("UIView", CGRectMake(CGRectGetMaxX(frame) - d - 4,
+                                                          frame.origin.y + 4, d, d));
+                if (badge) {
+                    JBSendV1(badge, "setBackgroundColor:", blue);
+                    JBSendD(JBSend0(badge, "layer"), "setCornerRadius:", d * 0.5);
+                    JBSendV1(content, "addSubview:", badge);
+                    id check = JBLabel("✓", d * 0.72, JBColorWhite(1.0, 1.0), YES, 1);
+                    if (check) {
+                        JBSetFrame(check, CGRectMake(0, 0, d, d));
+                        JBSendV1(badge, "addSubview:", check);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* 唯一主题 cell：蜂窝没有单双卡切换器，直接按 CellularShape 渲染 25 款 */
+static void JBBuildCellularCard(id cell) { JBBuildCellularRow(cell); }
+
 /* ---------------- hub 分组主页：2×2 入口卡片 + 子页返回行 ---------------- */
 
 #define JB_HUB_GAP 12.0
@@ -943,14 +1124,14 @@ static CGRect JBHubCardFrame(CGSize size, int index) {
 }
 
 static const char *JB_HUB_NAME[4] = {"电池图标", "信号图标", "WiFi 图标", "蜂窝图标"};
-static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "25 款主题 · 单双卡", "即将推出", "即将推出"};
-static const int JB_HUB_AVAIL[4]  = {1, 1, 0, 0};
-/* 图标底色（饱和）RGB；不可用项统一灰 */
+static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "25 款主题 · 单双卡", "即将推出", "25 款主题 · 5G/4G/LTE"};
+static const int JB_HUB_AVAIL[4]  = {1, 1, 0, 1};
+/* 图标底色（饱和）RGB；不可用项统一灰。蜂窝用青蓝 teal，区别于信号紫/WiFi 蓝/电池绿 */
 static const double JB_HUB_ICON_RGB[4][3] = {
     {0.180, 0.810, 0.340},
     {0.420, 0.360, 0.980},
     {0.000, 0.478, 1.000},
-    {0.560, 0.580, 0.620}
+    {0.050, 0.720, 0.780}
 };
 
 /* 在 side×side 位图上画白色 glyph（电池/信号条/WiFi/SIM），返回 UIImage。
@@ -1193,7 +1374,7 @@ static void JBBuildStepper(id cell, const char *kind) {
         JBSendV1(boxView, "addSubview:", plus);
     }
     char valueText[16];
-    if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize"))
+    if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize") || JBEq(kind, "cellularSize"))
         snprintf(valueText, sizeof valueText, "%.2f", JBStepperValue(kind));
     else
         snprintf(valueText, sizeof valueText, "%.1f", JBStepperValue(kind));
@@ -1215,6 +1396,7 @@ static void JBBuildStepper(id cell, const char *kind) {
 
 static void JBRebuild(id cell);
 static void JBRebuildAllSignalCells(void);
+static void JBRebuildAllCellularCells(void);
 
 /* ---------------- 点击 ---------------- */
 
@@ -1241,6 +1423,7 @@ static void JBTapAtPoint(id cell, CGPoint p) {
             if (!CGRectContainsPoint(CGRectInset(f, -10, -10), p)) continue;
             if (i == 0) { JBBridgeLog("hub tap battery -> page1"); JBSSwitchPage(1); return; }
             if (i == 1) { JBBridgeLog("hub tap signal -> page2"); JBSSwitchPage(2); return; }
+            if (i == 3) { JBBridgeLog("hub tap cellular -> page4"); JBSSwitchPage(4); return; }
             JBBridgeLog("hub tap entry %d coming soon", i);
             return;
         }
@@ -1308,6 +1491,21 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
+    if (JBEq(kind, "cellular")) {
+        /* 蜂窝主题选择区：写同一个 CellularShape（0..24），点选即启用 */
+        for (int i = 0; i < JB_CELLULAR_STYLE_COUNT; i++) {
+            CGRect tile = JBCellTileFrame(size, i);
+            if (!CGRectContainsPoint(CGRectInset(tile, -5, -5), p)) continue;
+            JBBridgeWriteInt("CellularShape", i);
+            JBBridgeLog("grid tap cellular -> %d", i);
+            JBBridgeWriteBool("CellularEnabled", 1);
+            JBBridgeCommit();
+            JBRebuildAllCellularCells();
+            return;
+        }
+        return;
+    }
+
     if (JBEq(kind, "color")) {
         BOOL isColor = JBEq(kind, "color");
         int count = isColor ? 9 : 20;
@@ -1353,11 +1551,13 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
-        JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize")) {
+        JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
+        JBEq(kind, "cellularSize")) {
         CGRect box = JBStepperBox(size);
         if (!CGRectContainsPoint(CGRectInset(box, -8, -14), p)) return;
         double step = JBEq(kind, "font") ? 0.2
-                     : ((JBEq(kind, "batterySize") || JBEq(kind, "signalSize")) ? 0.05 : 0.1);
+                     : ((JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
+                         JBEq(kind, "cellularSize")) ? 0.05 : 0.1);
         if (p.x < box.origin.x + 38) {
             JBStepperApply(kind, JBStepperValue(kind) - step);
         } else if (p.x > CGRectGetMaxX(box) - 38) {
@@ -1391,17 +1591,32 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
     else if (JBEq(kind, "signalMode")) JBBuildPills(cell, "signalMode");
     else if (JBEq(kind, "signal")) JBBuildSignalCard(cell);
+    else if (JBEq(kind, "cellular")) JBBuildCellularCard(cell);
     else if (JBEq(kind, "color")) JBBuildChips(cell);
     else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
-             JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize"))
+             JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
+             JBEq(kind, "cellularSize"))
         JBBuildStepper(cell, kind);
 }
 
 /* 重建已注册的主题 signal cell（当前只有一个；选主题/切形态后刷新蓝勾与预览） */
 static void JBRebuildAllSignalCells(void) {
     id table = JBSigCellTable();
+    if (!table) return;
+    id arr = JBSend0(table, "allObjects");
+    if (!arr) return;
+    NSUInteger n = ((NSUInteger (*)(id, SEL))objc_msgSend)(arr, sel_registerName("count"));
+    for (NSUInteger i = 0; i < n; i++) {
+        id cell = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(arr, sel_registerName("objectAtIndex:"), i);
+        if (cell) JBRebuild(cell);
+    }
+}
+
+/* 重建已注册的主题 cellular cell（选蜂窝主题后刷新蓝勾与缩略图） */
+static void JBRebuildAllCellularCells(void) {
+    id table = JBCellCellTable();
     if (!table) return;
     id arr = JBSend0(table, "allObjects");
     if (!arr) return;
@@ -1469,6 +1684,7 @@ void JBAttachGrid(id cell) {
         JBSendI(cell, "setSelectionStyle:", 0 /* UITableViewCellSelectionStyleNone */);
 
     if (JBEq(kind, "signal")) JBSigCellRegister(cell);
+    if (JBEq(kind, "cellular")) JBCellCellRegister(cell);
 
     /* 容器挂在 cell 本体上，不用 contentView（PSTableCell 的 contentView 尺寸/裁剪不可控） */
     id box = objc_getAssociatedObject(cell, &JBBoxKey);

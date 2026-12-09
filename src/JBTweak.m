@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include "JBIconCore.h"
 #include "JBSignalDraw.h"
+#include "JBCellularDraw.h"
 
 static const char JBStateKey=0;
 static const char JBCallKey=0;
@@ -100,7 +101,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.33 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.34 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -1584,6 +1585,428 @@ static void JBSigInstall(void) {
  }
 }
 
+/* ============================================================================
+ * 1.0.34 蜂窝图标替换子系统（5G/4G/LTE 网络制式文字徽章，25 款）
+ *
+ * 与信号图标同构：hook 状态栏网络类型文字视图 → 读当前制式文本做严格守卫 →
+ * 隐藏原生文字（递归子 layer + host 自身 textColor 置透明双保险）→ 加 CALayer
+ * container，contents 放 JBCellularDraw 位图。关键差异：
+ *  1) host 是小尺寸文字视图（约 29x9pt），徽章横向 120x64，外扩必须克制，
+ *     不伸向相邻的信号 / WiFi / 电池；
+ *  2) 兜底类 _UIStatusBarStringView 被时间 / 运营商 / 网络类型共用，必须按文本
+ *     精确匹配 5G/4G/LTE/5GA，不匹配一律恢复原生，避免误伤；
+ *  3) 切网络只改文本，layout 时比对文本签名，变化即重建位图；
+ *  4) 专用类名 _UIStatusBarCellularNetworkTypeView 未经真机证实，首包带诊断 dump。
+ * ==========================================================================*/
+static BOOL JBCellEnabled=NO;
+static int JBCellShape=0;
+static double JBCellScale=1.0;
+static NSHashTable<UIView *> *JBCellHosts;
+static char JBCellStateKey;
+static char JBCellCallKey;
+static char JBCellTextSigKey;
+static char JBCellDumpKey;
+static NSString *JBCellContainerKey;
+static NSString *JBCellSnapshotsKey;
+static NSString *JBCellSuppressedKey;
+static NSString *JBCellScaleKey;
+static NSString *JBCellSelfColorKey;
+
+static void JBCellKeysInit(void) {
+ if(JBCellContainerKey) return;
+ JBCellContainerKey=JBStr("cellContainer");
+ JBCellSnapshotsKey=JBStr("cellSnapshots");
+ JBCellSuppressedKey=JBStr("cellSuppressed");
+ JBCellScaleKey=JBStr("cellScale");
+ JBCellSelfColorKey=JBStr("cellSelfColor");
+}
+
+/* 启动时 dump 状态栏里所有与网络类型 / 通用文字相关的类，确认真机类名与方法。 */
+static void JBCellLogClasses(void) {
+ int count=objc_getClassList(NULL,0);
+ if(count<=0) return;
+ Class *classes=(Class *)malloc(sizeof(Class)*(size_t)count);
+ if(!classes) return;
+ count=objc_getClassList(classes,count);
+ for(int i=0;i<count;i++) {
+  Class cls=classes[i]; const char *name=class_getName(cls);
+  if(!name) continue;
+  if(!(strstr(name,"CellularNetwork")||strstr(name,"NetworkType")||
+       strstr(name,"StatusBarString")||strstr(name,"StatusBarCellular"))) continue;
+  Class super=class_getSuperclass(cls);
+  BOOL view=super && [cls isSubclassOfClass:UIView.class];
+  BOOL layout=class_getInstanceMethod(cls,@selector(layoutSubviews))!=NULL;
+  BOOL text=class_getInstanceMethod(cls,@selector(text))!=NULL;
+  BOOL setText=class_getInstanceMethod(cls,@selector(setText:))!=NULL;
+  BOOL attr=class_getInstanceMethod(cls,@selector(attributedText))!=NULL;
+  JBLog("cellclass %s view=%d layout=%d text=%d setText=%d attr=%d super=%s",
+        name,view,layout,text,setText,attr,super?class_getName(super):"-");
+ }
+ free(classes);
+}
+
+/* 只读当前节点自身的文字（dump 用，不递归，避免 O(n^2)）。 */
+static NSString *JBCellSimpleText(UIView *v) {
+ if(!v) return nil;
+ if([v isKindOfClass:[UILabel class]]) return ((UILabel *)v).text;
+ if([v respondsToSelector:@selector(text)]) {
+  id t=((id(*)(id,SEL))objc_msgSend)(v,@selector(text));
+  if([t isKindOfClass:[NSString class]]) return (NSString *)t;
+ }
+ return nil;
+}
+
+/* 从 host 自身或其子视图树读取当前网络制式文本（UILabel.text / 任意 text getter），
+ * 找到第一个非空字符串即返回（ARC 下 autoreleased）。 */
+static NSString *JBCellReadText(UIView *host) {
+ if(!host) return nil;
+ SEL selfSels[3]={@selector(text),@selector(string),@selector(attributedText)};
+ for(unsigned i=0;i<3;i++) {
+  SEL sel=selfSels[i];
+  if(![host respondsToSelector:sel]) continue;
+  id v=((id(*)(id,SEL))objc_msgSend)(host,sel);
+  if([v isKindOfClass:[NSString class]]) {
+   NSString *s=(NSString *)v;
+   if(s.length>0) return s;
+  } else if([v isKindOfClass:[NSAttributedString class]]) {
+   NSString *s=((NSAttributedString *)v).string;
+   if(s.length>0) return s;
+  }
+ }
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:host];
+ while(stack.count) {
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  if(v!=host) {
+   if([v isKindOfClass:[UILabel class]]) {
+    NSString *t=((UILabel *)v).text;
+    if(t.length>0) return t;
+   }
+   if([v respondsToSelector:@selector(text)]) {
+    id t=((id(*)(id,SEL))objc_msgSend)(v,@selector(text));
+    if([t isKindOfClass:[NSString class]] && [(NSString *)t length]>0) return (NSString *)t;
+   }
+  }
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ return nil;
+}
+
+/* 把系统文本规范化为我们支持的制式短串；不匹配返回 nil。
+ * 接受 5G/4G/LTE/5GA/5G-A/3G/2G（去空格、大写、去连字符）。 */
+static NSString *JBCellNormalize(NSString *raw) {
+ if(!raw || raw.length==0) return nil;
+ NSString *s=[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+ s=[s uppercaseString];
+ s=[s stringByReplacingOccurrencesOfString:JBStr(" ") withString:JBStr("")];
+ s=[s stringByReplacingOccurrencesOfString:JBStr("-") withString:JBStr("")];
+ if([s isEqualToString:JBStr("5G")]) return JBStr("5G");
+ if([s isEqualToString:JBStr("4G")]) return JBStr("4G");
+ if([s isEqualToString:JBStr("LTE")]) return JBStr("LTE");
+ if([s isEqualToString:JBStr("5GA")]) return JBStr("5GA");
+ if([s isEqualToString:JBStr("3G")]) return JBStr("3G");
+ if([s isEqualToString:JBStr("2G")]) return JBStr("2G");
+ /* 宽松包含兜底：仅短文本，顺序 5GA→5G→4G→LTE→3G→2G（"4G LTE" 优先判 4G） */
+ if(s.length<=6) {
+  if([s containsString:JBStr("5GA")]) return JBStr("5GA");
+  if([s containsString:JBStr("5G")]) return JBStr("5G");
+  if([s containsString:JBStr("4G")]) return JBStr("4G");
+  if([s containsString:JBStr("LTE")]) return JBStr("LTE");
+  if([s containsString:JBStr("3G")]) return JBStr("3G");
+  if([s containsString:JBStr("2G")]) return JBStr("2G");
+ }
+ return nil;
+}
+
+/* 递归隐藏 host 上除我们 container 外的所有原生子层，快照 opacity 供恢复。 */
+static void JBCellHideTree(CALayer *layer,CALayer *container,NSMapTable *snap) {
+ for(CALayer *sub in layer.sublayers) {
+  if(sub==container) continue;
+  [snap setObject:@(sub.opacity) forKey:sub];
+  sub.opacity=0.0f;
+  JBCellHideTree(sub,container,snap);
+ }
+}
+static void JBCellReveal(NSMutableDictionary *state) {
+ if(!state || ![state[JBCellSuppressedKey] boolValue]) return;
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ ((CALayer *)state[JBCellContainerKey]).hidden=YES;
+ NSMapTable *snap=state[JBCellSnapshotsKey];
+ for(CALayer *layer in snap.keyEnumerator) {
+  NSNumber *opacity=[snap objectForKey:layer];
+  if(layer && opacity) layer.opacity=opacity.floatValue;
+ }
+ state[JBCellSuppressedKey]=@NO;
+ [CATransaction commit];
+}
+static void JBCellRestore(UIView *host) {
+ JBCellKeysInit();
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBCellStateKey);
+ if(!state) return;
+ JBCellReveal(state);
+ /* 恢复 host 自身文字颜色（host 本身就是 label、文字直接画在自己 layer 的情况） */
+ UIColor *orig=state[JBCellSelfColorKey];
+ if(orig && [host respondsToSelector:@selector(setTextColor:)]) {
+  ((void(*)(id,SEL,UIColor*))objc_msgSend)(host,@selector(setTextColor:),orig);
+ }
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ [((CALayer *)state[JBCellContainerKey]) removeFromSuperlayer];
+ [CATransaction commit];
+ objc_setAssociatedObject(host,&JBCellStateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static BOOL JBCellBeginNative(UIView *host) {
+ if(!NSThread.isMainThread) return NO;
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBCellCallKey) unsignedIntegerValue];
+ [JBCellHosts addObject:host];
+ if(depth==0) JBCellReveal(objc_getAssociatedObject(host,&JBCellStateKey));
+ objc_setAssociatedObject(host,&JBCellCallKey,@(depth+1),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ return YES;
+}
+static void JBCellApply(UIView *host);
+static void JBCellApplyRetainedAdapter(void *context) {
+ UIView *host=(__bridge_transfer UIView *)context;
+ if(host) JBCellApply(host);
+}
+static void JBCellUpdate(UIView *host) {
+ if(NSThread.isMainThread) JBCellApply(host);
+ else dispatch_async_f(dispatch_get_main_queue(),(void *)CFBridgingRetain(host),JBCellApplyRetainedAdapter);
+}
+static void JBCellEndNative(UIView *host,BOOL tracked,BOOL completed) {
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBCellCallKey) unsignedIntegerValue];
+ if(tracked && depth) {
+  depth--;
+  if(depth) {objc_setAssociatedObject(host,&JBCellCallKey,@(depth),OBJC_ASSOCIATION_RETAIN_NONATOMIC);return;}
+  objc_setAssociatedObject(host,&JBCellCallKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ if(completed) JBCellUpdate(host);
+ else if(NSThread.isMainThread) JBCellRestore(host);
+}
+
+/* 首次 / 子树结构变化时 dump 一次，供真机校准类名与文字所在层级。 */
+static void JBCellDumpNode(UIView *v,int depth) {
+ if(!v || depth>5) return;
+ NSString *t=JBCellSimpleText(v);
+ JBLog("celldump d%d %s frame=(%.1f,%.1f %.1fx%.1f) hidden=%d alpha=%.2f text=%@",
+       depth,class_getName(v.class),v.frame.origin.x,v.frame.origin.y,
+       v.frame.size.width,v.frame.size.height,v.hidden?1:0,v.alpha,t?:JBStr("-"));
+ for(UIView *sub in v.subviews) JBCellDumpNode(sub,depth+1);
+}
+static void JBCellDumpTree(UIView *host) {
+ char sigBuf[2048];
+ size_t off=0;
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:host];
+ while(stack.count) {
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  NSString *t=JBCellSimpleText(v);
+  size_t remain=sizeof(sigBuf)-off;
+  int n=snprintf(sigBuf+off,remain,"%s|%.1f,%.1f,%.1f,%.1f|%d,%.2f|%s|",
+    class_getName(v.class),v.frame.origin.x,v.frame.origin.y,v.frame.size.width,v.frame.size.height,
+    v.hidden?1:0,v.alpha,t?t.UTF8String:"-");
+  if(n<0) break;
+  size_t written=(size_t)n;
+  if(written>=remain) written=remain-1;
+  off+=written;
+  if(off>=sizeof(sigBuf)-1) break;
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ NSString *sig=JBStr(sigBuf);
+ NSString *last=objc_getAssociatedObject(host,&JBCellDumpKey);
+ if(last && [last isEqualToString:sig]) return;
+ objc_setAssociatedObject(host,&JBCellDumpKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
+ JBLog("celldump begin cls=%s bounds=%.1fx%.1f",class_getName(host.class),
+       host.bounds.size.width,host.bounds.size.height);
+ JBCellDumpNode(host,0);
+}
+
+static void JBCellApply(UIView *host) {
+ if(![NSThread isMainThread]) return;
+ JBCellKeysInit();
+ [JBCellHosts addObject:host];
+ if([(NSNumber *)objc_getAssociatedObject(host,&JBCellCallKey) unsignedIntegerValue]) return;
+ NSString *logName=NSStringFromClass(host.class);
+ Class cellSup=class_getSuperclass(host.class);
+ NSString *cellSupName=cellSup?NSStringFromClass(cellSup):JBStr("-");
+ UIView *cellSV=host.superview;
+ NSString *cellSVName=cellSV?NSStringFromClass(cellSV.class):JBStr("-");
+ CGAffineTransform cellTF=host.layer.affineTransform;
+ NSString *rawText=JBCellReadText(host);
+ NSString *net=JBCellNormalize(rawText);
+ if(JBShouldLog([JBStr("cellenter/") stringByAppendingString:logName],12))
+  JBLog("cell apply %s super=%s enabled=%d window=%d statusbar=%d sv=%s bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f text=%@ net=%@",
+        object_getClassName(host),cellSupName.UTF8String,JBCellEnabled,host.window!=nil,JBIsStatusBar(host),
+        cellSVName.UTF8String,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds),
+        host.bounds.origin.x,host.bounds.origin.y,cellTF.a,cellTF.d,
+        rawText?:JBStr("-"),net?:JBStr("-"));
+ if(!JBCellEnabled) {
+  if(JBShouldLog([JBStr("cellskip/") stringByAppendingString:logName],12))
+   JBLog("cell skip %s reason=disabled",object_getClassName(host));
+  JBCellRestore(host);
+  return;
+ }
+ if(!host.window || !JBIsStatusBar(host)) {
+  JBCellRestore(host);
+  return;
+ }
+ /* 文本守卫：通用 _UIStatusBarStringView 被时间 / 运营商共用，非网络制式一律恢复原生 */
+ if(!net) {
+  if(JBShouldLog([JBStr("celltext/") stringByAppendingString:logName],12))
+   JBLog("cell skip %s reason=text-not-network raw=%@",object_getClassName(host),rawText?:JBStr("-"));
+  JBCellRestore(host);
+  return;
+ }
+ /* 可见性 / 尺寸守卫：隐藏、透明、异常尺寸不画，避免过渡态 / 离屏残留 */
+ double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
+ if(host.hidden || host.alpha<0.05 || hostW<2.0 || hostH<2.0 || hostW>90.0 || hostH>40.0) {
+  if(JBShouldLog([JBStr("cellvis/") stringByAppendingString:logName],12))
+   JBLog("cell skip %s reason=visibility hidden=%d alpha=%.2f bounds=%.1fx%.1f",
+         object_getClassName(host),host.hidden?1:0,host.alpha,hostW,hostH);
+  JBCellRestore(host);
+  return;
+ }
+ /* 首次 / 结构变化 dump 子树，供真机校准类名与文字所在层级 */
+ JBCellDumpTree(host);
+
+ int cellStyle=JBCellShape;
+ double sc=JBPixelScale();
+ /* 克制几何：徽章设计盒 120x64（比例 1.875）。以 host 有效高度为基准定目标高，
+  * 宽度按比例并保证覆盖 host 文字宽；整体 clamp 到小尺寸区间，绝不伸向相邻电池/WiFi。 */
+ double effH=hostH*fabs(cellTF.d);
+ double targetH=effH*2.0;
+ if(targetH<15.0) targetH=15.0;
+ if(targetH>22.0) targetH=22.0;
+ double targetW=targetH*(120.0/64.0);
+ double coverW=hostW*1.06;
+ if(targetW<coverW) targetW=coverW;
+ if(targetW<28.0) targetW=28.0;
+ if(targetW>54.0) targetW=54.0;
+ double frameW=JBSnap(targetW,sc);
+ double frameH=JBSnap(frameW*(64.0/120.0),sc);
+ if(frameH<12.0) frameH=JBSnap(12.0,sc);
+
+ /* 文字 + 几何 + 样式 + 缩放 + 像素 签名：切网络 / 改设置才重建位图 */
+ char sigBuf[192];
+ snprintf(sigBuf,sizeof(sigBuf),"%s|%d|%.2f,%.2f|%.2f|%.2f",
+          net.UTF8String?net.UTF8String:"5G",cellStyle,frameW,frameH,JBCellScale,sc);
+ NSString *sig=JBStr(sigBuf);
+ NSString *lastSig=objc_getAssociatedObject(host,&JBCellTextSigKey);
+ BOOL same=(lastSig && [lastSig isEqualToString:sig]);
+
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBCellStateKey);
+ BOOL created=NO;
+ if(!state) {
+  created=YES;
+  state=[NSMutableDictionary dictionary];
+  state[JBCellSnapshotsKey]=[NSMapTable weakToStrongObjectsMapTable];
+  CALayer *container=[CALayer layer];
+  container.name=JBStr("JiboCellularIcon");
+  container.zPosition=10;
+  CALayer *scaleLayer=[CALayer layer];
+  scaleLayer.name=JBStr("JiboCellularScale");
+  [container addSublayer:scaleLayer];
+  [host.layer addSublayer:container];
+  state[JBCellContainerKey]=container;
+  state[JBCellScaleKey]=scaleLayer;
+  objc_setAssociatedObject(host,&JBCellStateKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ CALayer *container=state[JBCellContainerKey];
+ CALayer *scaleLayer=state[JBCellScaleKey];
+ /* 挂载自愈：App 切换 / 系统重建子 layer 后重新挂回 host.layer */
+ if(container && container.superlayer!=host.layer) [host.layer addSublayer:container];
+ if(scaleLayer && scaleLayer.superlayer!=container) [container addSublayer:scaleLayer];
+ if(container) {container.hidden=NO;container.opacity=1.0f;}
+ if(scaleLayer) scaleLayer.hidden=NO;
+
+ JBCellReveal(state);
+ NSMapTable *snap=state[JBCellSnapshotsKey];
+ [snap removeAllObjects];
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ JBCellHideTree(host.layer,container,snap);
+ state[JBCellSuppressedKey]=@YES;
+ container.hidden=NO;
+ /* host 自身若是 label（文字直接画在自己 layer，隐藏子 layer 无效），额外把自身
+  * 文字颜色置透明；原颜色存 state，Restore 时恢复。 */
+ if([host respondsToSelector:@selector(setTextColor:)] &&
+    [host respondsToSelector:@selector(textColor)]) {
+  UIColor *orig=state[JBCellSelfColorKey];
+  if(!orig) {
+   UIColor *cur=((UIColor*(*)(id,SEL))objc_msgSend)(host,@selector(textColor));
+   if(cur) {state[JBCellSelfColorKey]=cur;orig=cur;}
+  }
+  if(orig) ((void(*)(id,SEL,UIColor*))objc_msgSend)(host,@selector(setTextColor:),[UIColor clearColor]);
+ }
+
+ if(!same || created) {
+  container.anchorPoint=CGPointMake(0.5,0.5);
+  container.bounds=CGRectMake(0,0,frameW,frameH);
+  container.position=CGPointMake(CGRectGetMidX(host.bounds),CGRectGetMidY(host.bounds));
+  if(scaleLayer) {
+   scaleLayer.bounds=CGRectMake(0,0,frameW,frameH);
+   scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
+   CGFloat ss=(CGFloat)JBCellScale;
+   if(!(ss>0.0)||!isfinite((double)ss)) ss=1.0;
+   if(ss<0.8) ss=0.8;
+   if(ss>1.3) ss=1.3;
+   scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
+  }
+  const char *netC=net.UTF8String;
+  if(!netC || !*netC) netC="5G";
+  CGImageRef img=JBCellularCreateImage(cellStyle,netC,frameW,frameH,sc);
+  if(img && scaleLayer) {
+   scaleLayer.contents=(__bridge id)img;
+   scaleLayer.contentsScale=sc;
+   CGImageRelease(img);
+   objc_setAssociatedObject(host,&JBCellTextSigKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
+   JBLog("cell draw cls=%s net=%s bounds=%.1fx%.1f frame=%.1fx%.1f style=%d scale=%.2f created=%d -> draw",
+         object_getClassName(host),netC,hostW,hostH,frameW,frameH,cellStyle,JBCellScale,created);
+  } else {
+   JBCellReveal(state); /* 出图失败：恢复原生，避免空白；不记录签名以便下次重试 */
+   JBLog("cell draw FAIL cls=%s net=%s frame=%.1fx%.1f",object_getClassName(host),netC,frameW,frameH);
+  }
+ }
+ [CATransaction commit];
+}
+
+typedef struct {Class cls; _Atomic(IMP) layout,window;} JBCellHook;
+static JBCellHook JBCellHooks[2];
+
+static void JBCellRunVoid(UIView *s,SEL c,_Atomic(IMP)*slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBCellBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL))original)(s,c);completed=YES;}
+ @finally {JBCellEndNative(s,tracked,completed);}
+}
+static void JBCellLayout0(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[0].layout);}
+static void JBCellLayout1(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[1].layout);}
+static void JBCellWindow0(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[0].window);}
+static void JBCellWindow1(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[1].window);}
+
+static void JBCellInstall(void) {
+ const char *names[]={"_UIStatusBarCellularNetworkTypeView","_UIStatusBarStringView"};
+ for(unsigned i=0;i<2;i++) {
+  if(JBCellHooks[i].cls) continue;
+  Class cls=objc_getClass(names[i]);
+  if(!cls || ![cls isSubclassOfClass:UIView.class]) {JBLog("cell install: candidate %s missing",names[i]);continue;}
+  BOOL related=NO;
+  for(unsigned j=0;j<2;j++) if(JBCellHooks[j].cls &&
+      ([cls isSubclassOfClass:JBCellHooks[j].cls] || [JBCellHooks[j].cls isSubclassOfClass:cls])) related=YES;
+  if(related) {JBLog("cell install: %s related to hooked, skip",names[i]);continue;}
+  if(!JBSignature(cls,@selector(layoutSubviews),"v",NULL) ||
+     !JBSignature(cls,@selector(didMoveToWindow),"v",NULL)) {
+   JBLog("cell install: %s rejected layout=%d window=%d",names[i],
+     JBSignature(cls,@selector(layoutSubviews),"v",NULL),
+     JBSignature(cls,@selector(didMoveToWindow),"v",NULL));
+   continue;
+  }
+  JBCellHooks[i].cls=cls;
+  JBLog("cell install: hooked %s",names[i]);
+  JBSwap(cls,@selector(layoutSubviews),i?(IMP)JBCellLayout1:(IMP)JBCellLayout0,&JBCellHooks[i].layout);
+  JBSwap(cls,@selector(didMoveToWindow),i?(IMP)JBCellWindow1:(IMP)JBCellWindow0,&JBCellHooks[i].window);
+ }
+}
+
 static void JBInstall(void) {
  const char *names[]={"_UIBatteryView","STUIBatteryView"};
  for(unsigned i=0;i<2;i++) {
@@ -1613,6 +2036,7 @@ static void JBInstall(void) {
    JBSwap(cls,@selector(traitCollectionDidChange:),i?(IMP)JBTraits1:(IMP)JBTraits0,&JBHooks[i].traits);
  }
  JBSigInstall();
+ JBCellInstall();
 }
 static BOOL JBBoolPref(const char *key,BOOL fallback) {
  CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
@@ -1723,11 +2147,25 @@ static void JBReload(void) {
  if(JBSigMode< -1 || JBSigMode>1) JBSigMode=-1;
  JBLog("reload signal enabled=%d shape=%d scale=%.2f mode=%d",
        (int)JBSigEnabled,JBSigShape,JBSigScale,JBSigMode);
+ JBCellEnabled=JBBoolPref("CellularEnabled",NO);
+ JBCellShape=JBIntPref("CellularShape",0);
+ if(JBCellShape<0) JBCellShape=0;
+ if(JBCellShape>=JB_CELLULAR_STYLE_COUNT) JBCellShape=JB_CELLULAR_STYLE_COUNT-1;
+ JBCellScale=JBDoublePref("CellularScale",1.0);
+ if(!(JBCellScale>0.0)||!isfinite(JBCellScale)) JBCellScale=1.0;
+ if(JBCellScale<0.8) JBCellScale=0.8;
+ if(JBCellScale>1.3) JBCellScale=1.3;
+ JBLog("reload cellular enabled=%d shape=%d scale=%.2f",
+       (int)JBCellEnabled,JBCellShape,JBCellScale);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
  if(JBSigHosts) {
   JBLog("reload signal hosts=%lu",(unsigned long)JBSigHosts.count);
   for(UIView *host in JBSigHosts.allObjects) {JBSigApply(host);[host setNeedsLayout];}
+ }
+ if(JBCellHosts) {
+  JBLog("reload cellular hosts=%lu",(unsigned long)JBCellHosts.count);
+  for(UIView *host in JBCellHosts.allObjects) {JBCellApply(host);[host setNeedsLayout];}
  }
 }
 
@@ -1841,8 +2279,10 @@ static void JBLoadMain(void) {
  JBKeysInit();JBDomainInit();
  JBLogClasses();
  JBSigLogClasses();
+ JBCellLogClasses();
  JBHosts=[NSHashTable weakObjectsHashTable];
  JBSigHosts=[NSHashTable weakObjectsHashTable];
+ JBCellHosts=[NSHashTable weakObjectsHashTable];
  JBReload(); JBInstall(); JBStartSettingsBridge();
  CFPropertyListRef diag=CFPreferencesCopyAppValue(JBCFStr("DiagBanner"),JBDomain);
  if(diag) {BOOL on=(CFGetTypeID(diag)==CFBooleanGetTypeID())&&CFBooleanGetValue(diag);CFRelease(diag);if(on) JBRunProbe();}

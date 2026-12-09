@@ -40,12 +40,12 @@ else:
 
 TWEAKS = {
     'JiboBatteryIcon': {
-        'sources': ['src/JBTweak.m', 'src/JBIconCore.c', 'src/JBSignalDraw.c'],
-        'frameworks': ['UIKit', 'Foundation', 'QuartzCore', 'CoreFoundation', 'CoreGraphics'],
+        'sources': ['src/JBTweak.m', 'src/JBIconCore.c', 'src/JBSignalDraw.c', 'src/JBCellularDraw.c'],
+        'frameworks': ['UIKit', 'Foundation', 'QuartzCore', 'CoreFoundation', 'CoreGraphics', 'CoreText'],
     },
     'JiboBatteryPrefsActions': {
-        'sources': ['src/JBSupport.m', 'src/JBGridCells.m', 'src/JBIconCore.c', 'src/JBSignalDraw.c'],
-        'frameworks': ['UIKit', 'Foundation', 'CoreGraphics', 'QuartzCore'],
+        'sources': ['src/JBSupport.m', 'src/JBGridCells.m', 'src/JBIconCore.c', 'src/JBSignalDraw.c', 'src/JBCellularDraw.c'],
+        'frameworks': ['UIKit', 'Foundation', 'CoreGraphics', 'QuartzCore', 'CoreText'],
         # 自定义格子继承 Preferences 自己的 PSTableCell，符号在宿主里，链接期动态查
         'dynamic_lookup': True,
     },

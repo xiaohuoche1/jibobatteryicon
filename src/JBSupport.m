@@ -264,7 +264,7 @@ static void JBSApplyPage(id controller,int page) {
  SEL setSpecs=sel_registerName("setSpecifiers:");
  if([controller respondsToSelector:setSpecs])
   ((void(*)(id,SEL,id))objc_msgSend)(controller,setSpecs,specs);
- const char *title=(page==1)?"电池图标":(page==2?"信号图标":"季伯状态栏");
+ const char *title=(page==1)?"电池图标":(page==2?"信号图标":(page==4?"蜂窝图标":"季伯状态栏"));
  SEL setTitle=sel_registerName("setTitle:");
  if([controller respondsToSelector:setTitle])
   ((void(*)(id,SEL,id))objc_msgSend)(controller,setTitle,[NSString stringWithUTF8String:title]);
