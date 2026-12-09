@@ -1548,6 +1548,8 @@ static id JBSCellForRow(id self, SEL _cmd, id table, id indexPath) {
     if (!JBOrigCellForRow) return nil;
     /* 渲染钩子一定在我们的页面触发，这里回传真实 controller，不依赖 viewWillAppear */
     JBSSetControllerRaw((void *)self);
+    /* 系统若在 viewWillAppear 后重载主 plist，这里异步把 specifiers 纠正回当前页 */
+    JBSEnsureFiltered((void *)self);
     id cell = ((id (*)(id, SEL, id, id))JBOrigCellForRow)(self, _cmd, table, indexPath);
     if (cell) JBAttachOrProbe(cell);
     return cell;

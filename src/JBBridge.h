@@ -24,6 +24,10 @@ void JBSSwitchPage(int page);
  * 不依赖 viewWillAppear（PSListItemsController 可能重写它，导致 JBSController 为 nil）。 */
 void JBSSetControllerRaw(void *controller);
 
+/* cellForRow 钩子调用：系统若延迟/重载主 plist 导致 specifiers 与当前 jbPage 不符，
+ * 异步重新筛选应用，保证 hub/电池/信号三页不被完整 45 项覆盖。 */
+void JBSEnsureFiltered(void *controller);
+
 #ifdef __cplusplus
 }
 #endif

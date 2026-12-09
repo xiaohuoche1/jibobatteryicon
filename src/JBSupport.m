@@ -1,5 +1,4 @@
 #import "JBBridge.h"
-#import "JBEmbeddedPlists.h"
 #include <stdlib.h>
 
 /* 运行时建自定义格子类（类数据不能落进 arm64e 旧 ABI 镜像，否则 readClass SIGBUS） */
@@ -26,7 +25,6 @@ static void JBSQueueSweep(id controller);
 #include <time.h>
 #include <unistd.h>
 #include <string.h>
-#include <dlfcn.h>
 #include <stdint.h>
 
 static const char JBSLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
@@ -130,23 +128,20 @@ static void JBSWriteNumber(const char *key,double number) {
 static int JBSCurrentPage=0;
 static void JBSReloadRows(id target) {
  if(!target) return;
- if(JBSCurrentPage!=0) {
-  id table=nil;
-  SEL tv=sel_registerName("tableView");
-  if([target respondsToSelector:tv]) table=((id(*)(id,SEL))objc_msgSend)(target,tv);
-  if(!table) {
-   SEL tb=sel_registerName("table");
-   if([target respondsToSelector:tb]) table=((id(*)(id,SEL))objc_msgSend)(target,tb);
-  }
-  if(table) {
-   SEL rd=sel_registerName("reloadData");
-   if([table respondsToSelector:rd]) ((void(*)(id,SEL))objc_msgSend)(table,rd);
-  }
-  return;
+ /* 1.0.33 第四轮：主 plist 已合并 hub+电池+信号共 45 项，所有页都只刷新当前筛选
+  * 结果（tableView reloadData）。绝不能调 reloadSpecifiers——那会从主 plist 重新加载
+  * 完整 45 项，冲掉 jbPage 筛选，把电池/信号项直接铺到 hub 页。 */
+ id table=nil;
+ SEL tv=sel_registerName("tableView");
+ if([target respondsToSelector:tv]) table=((id(*)(id,SEL))objc_msgSend)(target,tv);
+ if(!table) {
+  SEL tb=sel_registerName("table");
+  if([target respondsToSelector:tb]) table=((id(*)(id,SEL))objc_msgSend)(target,tb);
  }
- SEL reload=sel_registerName("reloadSpecifiers");
- if(!reload) return;
- if([target respondsToSelector:reload]) [target reloadSpecifiers];
+ if(table) {
+  SEL rd=sel_registerName("reloadData");
+  if([table respondsToSelector:rd]) ((void(*)(id,SEL))objc_msgSend)(table,rd);
+ }
 }
 static void JBSWriteInt(const char *key,int value) {
  CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8);
@@ -224,6 +219,113 @@ static BOOL JBSIsOurPage(id self) {
   if(strcmp(text,titles[i])==0) return YES;
  return NO;
 }
+/* 1.0.33 第四轮点击修复（第三份真机日志定位）：动态 loadSpecifiersFromPlistName:
+ * bundle: 在 PSListItemsController 上始终返回 0（即便子 plist 字节已写入沙盒 tmp
+ * 临时 bundle、pathForResource 与字典解析都成功），私有 +[PSSpecifier
+ * specifierWithDictionary:] 在 iOS16.5 也不存在（responds=0）。改为把电池(31)/信号(7)
+ * 子项直接合并进主 plist 的 items/entry.items（每项带 jbPage 标记 0=hub/1=电池/2=信号），
+ * 由 PreferenceLoader/PSListController 原生一次性构造全部 45 个 specifier；运行时把完整
+ * 数组用关联对象挂在 controller 上缓存（随 controller 释放，避免全局指针复用），换页只在
+ * 缓存里按 jbPage 筛选后 setSpecifiers，不读文件、不调动态加载、不做私有转换。 */
+static const char JBSAllSpecsAssocKey;
+static NSArray *JBSAllSpecsFor(id controller) {
+ if(!controller) return nil;
+ NSArray *all=objc_getAssociatedObject(controller,&JBSAllSpecsAssocKey);
+ if([all isKindOfClass:[NSArray class]] && all.count>0) return all;
+ SEL gs=sel_registerName("specifiers");
+ if(![controller respondsToSelector:gs]) return nil;
+ NSArray *cur=((NSArray*(*)(id,SEL))objc_msgSend)(controller,gs);
+ if(![cur isKindOfClass:[NSArray class]] || cur.count==0) return nil;
+ objc_setAssociatedObject(controller,&JBSAllSpecsAssocKey,cur,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ JBSLog("capture all specs=%lu",(unsigned long)cur.count);
+ return cur;
+}
+static int JBSSpecPage(id spec) {
+ if(!spec) return 0;
+ SEL k=sel_registerName("propertyForKey:");
+ if(![spec respondsToSelector:k]) return 0;
+ id v=((id(*)(id,SEL,id))objc_msgSend)(spec,k,[NSString stringWithUTF8String:"jbPage"]);
+ if([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v intValue];
+ return 0;
+}
+static NSArray *JBSFilterPage(id controller,int page) {
+ NSArray *all=JBSAllSpecsFor(controller);
+ NSMutableArray *out=[NSMutableArray array];
+ if(!all) return out;
+ for(id spec in all)
+  if(JBSSpecPage(spec)==page) [out addObject:spec];
+ return out;
+}
+static void JBSApplyPage(id controller,int page) {
+ if(!controller) return;
+ NSArray *specs=JBSFilterPage(controller,page);
+ if(specs.count==0) { JBSLog("apply page=%d FAILED: 0 specs",page); return; }
+ JBSCurrentPage=page;
+ SEL setSpecs=sel_registerName("setSpecifiers:");
+ if([controller respondsToSelector:setSpecs])
+  ((void(*)(id,SEL,id))objc_msgSend)(controller,setSpecs,specs);
+ const char *title=(page==1)?"电池图标":(page==2?"信号图标":"季伯状态栏");
+ SEL setTitle=sel_registerName("setTitle:");
+ if([controller respondsToSelector:setTitle])
+  ((void(*)(id,SEL,id))objc_msgSend)(controller,setTitle,[NSString stringWithUTF8String:title]);
+ id table=nil;
+ SEL tv=sel_registerName("tableView");
+ if([controller respondsToSelector:tv]) table=((id(*)(id,SEL))objc_msgSend)(controller,tv);
+ if(!table) {
+  SEL tb=sel_registerName("table");
+  if([controller respondsToSelector:tb]) table=((id(*)(id,SEL))objc_msgSend)(controller,tb);
+ }
+ if(table) {
+  SEL rd=sel_registerName("reloadData");
+  if([table respondsToSelector:rd]) ((void(*)(id,SEL))objc_msgSend)(table,rd);
+  SEL li=sel_registerName("layoutIfNeeded");
+  if([table respondsToSelector:li]) ((void(*)(id,SEL))objc_msgSend)(table,li);
+ }
+ JBSLog("apply page=%d specs=%lu",page,(unsigned long)specs.count);
+}
+/* 延迟兜底：个别 PSListItemsController 在 viewWillAppear 时 specifiers 尚未加载完，
+ * 250ms 后再抓一次；若同步阶段已缓存则直接返回，不打断当前页。 */
+static void JBSDeferredCapture(void *ctx) {
+ (void)ctx;
+ id controller=JBSController;
+ if(!controller) return;
+ if(objc_getAssociatedObject(controller,&JBSAllSpecsAssocKey)) return;
+ JBSAllSpecsFor(controller);
+ JBSApplyPage(controller,JBSCurrentPage);
+}
+/* cellForRow 渲染钩子的最终保险：系统若在 viewWillAppear 之后才加载/重载主 plist，
+ * controller.specifiers 会变回完整 45 项（出现不属于当前页的 jbPage）。检测到这种错位时
+ * 异步到下一个 runloop 重新应用当前页，避免在 cellForRow 调用栈内 setSpecifiers/reloadData
+ * 造成 tableView 重入。正常已过滤状态下每次只做一次轻量遍历，不调度。 */
+static BOOL JBSEnsureScheduled=NO;
+static void JBSEnsureApply(void *ctx) {
+ (void)ctx;
+ JBSEnsureScheduled=NO;
+ id controller=JBSController;
+ if(!controller) return;
+ JBSApplyPage(controller,JBSCurrentPage);
+}
+void JBSEnsureFiltered(void *controllerPtr) {
+ id controller=controllerPtr?(__bridge id)controllerPtr:JBSController;
+ if(!controller || !JBSIsOurPage(controller)) return;
+ SEL gs=sel_registerName("specifiers");
+ if(![controller respondsToSelector:gs]) return;
+ NSArray *cur=((NSArray*(*)(id,SEL))objc_msgSend)(controller,gs);
+ if(![cur isKindOfClass:[NSArray class]] || cur.count==0) return;
+ int page=JBSCurrentPage;
+ SEL pk=sel_registerName("propertyForKey:");
+ BOOL mismatch=NO;
+ for(id spec in cur) {
+  if(![spec respondsToSelector:pk]) continue;
+  id v=((id(*)(id,SEL,id))objc_msgSend)(spec,pk,[NSString stringWithUTF8String:"jbPage"]);
+  if([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v intValue]!=page) { mismatch=YES; break; }
+ }
+ if(!mismatch || JBSEnsureScheduled) return;
+ JBSController=controller;
+ JBSEnsureScheduled=YES;
+ JBSLog("ensure mismatch page=%d cur=%lu -> schedule reapply",page,(unsigned long)cur.count);
+ dispatch_async_f(dispatch_get_main_queue(),NULL,JBSEnsureApply);
+}
 static void JBSWillAppear(id self,SEL command,BOOL animated) {
  /* 保险：万一原始 IMP 被记成了自己，绝不再调一次，否则无限递归直到爆栈 */
  if(JBSOrigWillAppear && JBSOrigWillAppear!=(IMP)JBSWillAppear)
@@ -233,19 +335,13 @@ static void JBSWillAppear(id self,SEL command,BOOL animated) {
   notify_post(JBSChangedNote);
   /* 同一 controller 内 setSpecifiers 切子页不触发 viewWillAppear；这里只在页面真正
    * 重新出现（首次进入 / 后台返回 / 系统重建）时触发。若静态页号停在子页而 controller
-   * 已被系统重建为 hub，统一回 hub，避免页号与实际 specifiers 不一致。 */
-  if(JBSCurrentPage!=0) {
-   JBSCurrentPage=0;
-   SEL reload=sel_registerName("reloadSpecifiers");
-   if([self respondsToSelector:reload]) [self reloadSpecifiers];
-   [self setTitle:[NSString stringWithUTF8String:"季伯状态栏"]];
-   JBSLog("page appear -> reset to hub");
-  } else {
-   /* 从选项页返回时刷新一次，让链接行右边的当前值跟着更新 */
-   JBSReloadRows(self);
-  }
+   * 已被系统重建，统一回 hub，避免页号与实际 specifiers 不一致。 */
+  if(JBSCurrentPage!=0) JBSCurrentPage=0;
+  JBSApplyPage(self,JBSCurrentPage);
+  dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(250*NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(),NULL,JBSDeferredCapture);
   JBSQueueSweep(self);
-  JBSLog("page appear -> notify+reload page=%d",JBSCurrentPage);
+  JBSLog("page appear -> apply page=%d",JBSCurrentPage);
  }
 }
 static void JBSInstallSwizzle(Class cls) {
@@ -383,245 +479,17 @@ void JBSSetControllerRaw(void *controller) {
  if(JBSIsOurPage(c)) JBSController=c;
 }
 
-/* 1.0.33 第二轮点击修复（真机日志定位）：roothide 的 Preferences 进程里写死的
- * /var/jb、/Library 候选路径 access 全部失败（roothide 重定向 + 进程沙盒视图），
- * 但本 dylib 已被 dyld 加载运行。用 dladdr 取本镜像真实加载路径；Resources.bundle
- * 与本 dylib 在 deb 内同目录（DynamicLibraries/），据此推导，rootless/roothide/任意
- * jbroot 都适配。仅在点击换页时调用（此时 ObjC runtime 已就绪，constructor 内不用）。 */
-static NSString *JBSDylibPath(void) {
- Dl_info info;
- memset(&info,0,sizeof(info));
- if(dladdr((void *)(uintptr_t)JBSSwitchPage,&info) && info.dli_fname)
-  return [NSString stringWithUTF8String:info.dli_fname];
- return nil;
-}
-
-/* ---- 1.0.33 hub 分组主页 / 电池·信号子页切换 -----------------------------
- * 同一个 PSListController 内用 setSpecifiers: 换页，不 push 新控制器
- * （PSListItemsController 在 iOS16.5 真机整页空白的历史死路）。
- * 主方案：从 Resources.bundle 加载标准 PreferenceSpecifiers 子 plist；
- * 兜底：读主 plist 额外的 batteryItems/signalItems，用 PSSpecifier
- * specifierWithDictionary: 转换并把 target 设回 controller。 */
-static const char *JBSPrefsDirs[2] = {
- "/var/jb/Library/PreferenceLoader/Preferences",
- "/Library/PreferenceLoader/Preferences"
-};
-static const char *JBSBundles[2] = {
- "/var/jb/Library/MobileSubstrate/DynamicLibraries/JiboBatteryIconResources.bundle",
- "/Library/MobileSubstrate/DynamicLibraries/JiboBatteryIconResources.bundle"
-};
-/* 候选去重保序：dladdr 推导的同目录路径优先，写死路径兜底。 */
-static NSArray *JBSUniqPaths(NSMutableArray *raw) {
- NSMutableArray *out=[NSMutableArray arrayWithCapacity:raw.count];
- for(NSString *p in raw) if(p && ![out containsObject:p]) [out addObject:p];
- return out;
-}
-static NSArray *JBSBundleCandidates(void) {
- NSMutableArray *raw=[NSMutableArray array];
- NSString *dylib=JBSDylibPath();
- if(dylib) {
-  NSString *dir=[dylib stringByDeletingLastPathComponent];
-  [raw addObject:[dir stringByAppendingPathComponent:@"JiboBatteryIconResources.bundle"]];
- }
- for(int i=0;i<2;i++) [raw addObject:[NSString stringWithUTF8String:JBSBundles[i]]];
- return JBSUniqPaths(raw);
-}
-static NSArray *JBSPrefsDirCandidates(void) {
- NSMutableArray *raw=[NSMutableArray array];
- NSString *dylib=JBSDylibPath();
- if(dylib) {
-  NSString *dir=[dylib stringByDeletingLastPathComponent];
-  /* dylib: <root>/Library/MobileSubstrate/DynamicLibraries/x.dylib；
-   * 主 plist: <root>/Library/PreferenceLoader/Preferences/，上两级再进 Preferences。 */
-  NSString *p=[[dir stringByAppendingPathComponent:@"../../PreferenceLoader/Preferences"] stringByStandardizingPath];
-  [raw addObject:p];
- }
- for(int i=0;i<2;i++) [raw addObject:[NSString stringWithUTF8String:JBSPrefsDirs[i]]];
- return JBSUniqPaths(raw);
-}
-
-/* 1.0.33 第三轮点击修复（第二份真机日志定位）：roothide 隐藏 jbroot 下 dladdr
- * 推导出的 TweakInject/JiboBatteryIconResources.bundle 目录 access=1、NSBundle 非 nil，
- * 但 loadSpecifiersFromPlistName:bundle: 仍返回 0（映射 bundle 的资源查找/读取在
- * Preferences 沙盒视图下失效）。终极兜底：子 plist 字节已编译进 dylib
- * （JBEmbeddedPlists.h，由 tools 脚本从 layout 子 plist 生成），运行时写到
- * Preferences 沙盒 tmp 下的临时 .bundle，再走系统 loadSpecifiers；若系统方法仍空，
- * 则直接用私有 PSSpecifier specifierWithDictionary: 转换。彻底不依赖 roothide 文件映射。 */
-static NSArray *JBSLoadEmbeddedSpecs(int page, id controller) {
- const unsigned char *bytes=NULL;
- unsigned long len=0;
- const char *base=NULL;
- if(page==1) { bytes=JBEmbeddedBatteryPlist; len=JBEmbeddedBatteryPlistLen; base="JiboBatteryIconBattery"; }
- else        { bytes=JBEmbeddedSignalPlist; len=JBEmbeddedSignalPlistLen; base="JiboBatteryIconSignal"; }
- if(!bytes || len==0) { JBSLog("switch page %d: embed empty bytes",page); return nil; }
-
- NSString *tmp=NSTemporaryDirectory();
- if(!tmp || tmp.length==0) tmp=@"/tmp/";
- NSString *bundlePath=[[tmp stringByAppendingPathComponent:
-   [NSString stringWithFormat:@"JiboEmbedded-%d.bundle",(int)getpid()]] stringByStandardizingPath];
- NSFileManager *fm=[NSFileManager defaultManager];
- NSError *err=nil;
- if(![fm createDirectoryAtPath:bundlePath withIntermediateDirectories:YES attributes:nil error:&err])
-  JBSLog("switch page %d: embed mkdir fail %s",page,err?[[err localizedDescription] UTF8String]:"?");
-
- NSString *plistName=[NSString stringWithFormat:@"%s.plist",base];
- NSString *plistPath=[bundlePath stringByAppendingPathComponent:plistName];
- NSData *data=[NSData dataWithBytes:bytes length:len];
- BOOL wrote=[data writeToFile:plistPath atomically:YES];
- JBSLog("switch page %d: embed write=%d bytes=%lu path=%s",page,wrote,(unsigned long)len,[plistPath UTF8String]);
- if(!wrote) return nil;
-
- /* 最小 Info.plist，使临时目录成为标准 BNDL bundle（资源查找更稳） */
- NSDictionary *info=@{@"CFBundleIdentifier":@"local.jibo.batteryicon.embedded",
-                      @"CFBundleName":@"JiboEmbedded",
-                      @"CFBundlePackageType":@"BNDL"};
- [info writeToFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
-
- NSBundle *tb=[NSBundle bundleWithPath:bundlePath];
- JBSLog("switch page %d: embed bundle=%p",page,(__bridge void *)tb);
- if(!tb) return nil;
-
- NSString *name=[NSString stringWithUTF8String:base];
- NSString *found=[tb pathForResource:name ofType:@"plist"];
- JBSLog("switch page %d: embed pathForResource=%s",page,found?[found UTF8String]:"(nil)");
-
- NSDictionary *root=[NSDictionary dictionaryWithContentsOfFile:plistPath];
- NSArray *raw=nil;
- if([root isKindOfClass:[NSDictionary class]]) {
-  id pr=[root objectForKey:@"PreferenceSpecifiers"];
-  if([pr isKindOfClass:[NSArray class]]) raw=pr;
- }
- JBSLog("switch page %d: embed root=%p raw=%lu",page,(__bridge void *)root,(unsigned long)raw.count);
-
- /* 路径 A：系统标准加载器（内部完成 plist dict -> PSSpecifier） */
- SEL load=sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
- if([controller respondsToSelector:load]) {
-  NSArray *loaded=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,tb);
-  JBSLog("switch page %d: embed loadSpecifiers -> %lu",page,(unsigned long)loaded.count);
-  if(loaded.count>0) return loaded;
- } else {
-  JBSLog("switch page %d: embed load selector missing",page);
- }
-
- /* 路径 B：系统加载器仍空，直接用私有 specifierWithDictionary: 逐个转换 */
- Class ps=objc_getClass("PSSpecifier");
- SEL conv=sel_registerName("specifierWithDictionary:");
- SEL setTarget=sel_registerName("setTarget:");
- JBSLog("switch page %d: embed direct conv PSSpecifier=%p responds=%d",page,(__bridge void *)ps,(ps&&[ps respondsToSelector:conv]));
- if(ps && [ps respondsToSelector:conv] && raw.count>0) {
-  NSMutableArray *out=[NSMutableArray arrayWithCapacity:raw.count];
-  for(NSDictionary *dict in raw) {
-   if(![dict isKindOfClass:[NSDictionary class]]) continue;
-   id spec=((id(*)(id,SEL,id))objc_msgSend)(ps,conv,dict);
-   if(spec) {
-    if([spec respondsToSelector:setTarget])
-     ((void(*)(id,SEL,id))objc_msgSend)(spec,setTarget,controller);
-    [out addObject:spec];
-   }
-  }
-  JBSLog("switch page %d: embed direct out=%lu",page,(unsigned long)out.count);
-  if(out.count>0) return out;
- }
- return nil;
-}
-
+/* 1.0.33 第四轮点击修复（第三份真机日志定位）：动态 loadSpecifiersFromPlistName:
+ * bundle: 在 PSListItemsController 上始终返回 0（即便子 plist 字节已写入沙盒 tmp
+ * 临时 bundle、pathForResource 与字典解析都成功），私有 +[PSSpecifier
+ * specifierWithDictionary:] 在 iOS16.5 也不存在（responds=0）。子项已合并进主 plist
+ * （items/entry.items 各 45 项，jbPage 标记 0=hub/1=电池/2=信号），完整 specifier 由
+ * 系统原生构造并在 JBSAllSpecsFor 缓存；这里只按 jbPage 筛选后 setSpecifiers，不再读
+ * 文件、不调动态加载、不做私有转换。 */
 void JBSSwitchPage(int page) {
  __unsafe_unretained id controller=JBSController;
- if(!controller) { JBSLog("switch page %d ABORT: JBSController nil (viewWillAppear hook missed?)",page); return; }
- if(page==0) {
-  JBSCurrentPage=0;
-  SEL reload=sel_registerName("reloadSpecifiers");
-  if([controller respondsToSelector:reload])
-   ((void(*)(id,SEL))objc_msgSend)(controller,reload);
-  SEL setTitle=sel_registerName("setTitle:");
-  if([controller respondsToSelector:setTitle])
-   ((void(*)(id,SEL,id))objc_msgSend)(controller,setTitle,[NSString stringWithUTF8String:"季伯状态栏"]);
-  JBSLog("switch -> hub");
-  return;
- }
- const char *subName=(page==1)?"JiboBatteryIconBattery":"JiboBatteryIconSignal";
- const char *title=(page==1)?"电池图标":"信号图标";
- NSArray *specs=nil;
- /* 主方案：Resources.bundle 里的标准 PreferenceSpecifiers 子 plist。遍历 dladdr
-  * 推导 + 写死候选，不预先用 access 否决（沙盒下 access 可能误报，直接让 NSBundle/
-  * loadSpecifiers 尝试），第一个加载出非空 specs 的候选即采用。 */
- NSString *dylibNow=JBSDylibPath();
- JBSLog("switch page %d: dylib=%s",page,dylibNow?[dylibNow UTF8String]:"(nil)");
- SEL load=sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
- BOOL loadOK=[controller respondsToSelector:load];
- if(!loadOK) JBSLog("switch page %d: loadSpecifiers selector missing",page);
- for(NSString *bundlePath in JBSBundleCandidates()) {
-  const char *bp=[bundlePath UTF8String];
-  JBSLog("switch page %d: bundle cand=%s access=%d",page,bp,access(bp,F_OK)==0);
-  if(!loadOK) break;
-  NSBundle *bundle=[NSBundle bundleWithPath:bundlePath];
-  JBSLog("switch page %d:   bundle=%p",page,(__bridge void *)bundle);
-  if(!bundle) continue;
-  NSString *name=[NSString stringWithUTF8String:subName];
-  NSArray *loaded=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,bundle);
-  JBSLog("switch page %d:   loadSpecifiers -> %lu",page,(unsigned long)loaded.count);
-  if(loaded.count>0) { specs=loaded; break; }
- }
- if(!specs || specs.count==0) {
-  /* 第三轮真机日志：roothide 映射 bundle 里 loadSpecifiers 返回 0，改用编译进
-   * dylib 的子 plist 字节写沙盒临时 bundle 加载（JBSLoadEmbeddedSpecs）。 */
-  specs=JBSLoadEmbeddedSpecs(page,controller);
- }
- if(!specs || specs.count==0) {
-  /* 兜底：遍历 dladdr 推导 + 写死的 PreferenceLoader/Preferences 目录读主 plist
-   * 额外 batteryItems/signalItems，用 PSSpecifier specifierWithDictionary: 转换
-   * （该类方法未在公开头声明，运行时 respondsToSelector 探测，存在才用）。 */
-  Class ps=objc_getClass("PSSpecifier");
-  SEL conv=sel_registerName("specifierWithDictionary:");
-  SEL setTarget=sel_registerName("setTarget:");
-  NSString *key=[NSString stringWithUTF8String:(page==1?"batteryItems":"signalItems")];
-  for(NSString *prefsDir in JBSPrefsDirCandidates()) {
-   const char *pd=[prefsDir UTF8String];
-   NSString *mainPath=[prefsDir stringByAppendingPathComponent:@"JiboBatteryIcon.plist"];
-   NSDictionary *root=[NSDictionary dictionaryWithContentsOfFile:mainPath];
-   JBSLog("switch page %d: fallback dir=%s access=%d root=%p",page,pd,access(pd,F_OK)==0,(__bridge void *)root);
-   if(!root) continue;
-   id rawDicts=[root objectForKey:key];
-   NSArray *dicts=([rawDicts isKindOfClass:[NSArray class]])?rawDicts:nil;
-   JBSLog("switch page %d: fallback dicts=%lu",page,(unsigned long)dicts.count);
-   if(!dicts || dicts.count==0) continue;
-   JBSLog("switch page %d: PSSpecifier=%p conv=%d",page,(__bridge void *)ps,(ps&&[ps respondsToSelector:conv]));
-   if(!ps || ![ps respondsToSelector:conv]) continue;
-   NSMutableArray *out=[NSMutableArray arrayWithCapacity:dicts.count];
-   for(NSDictionary *dict in dicts) {
-    id spec=((id(*)(id,SEL,id))objc_msgSend)(ps,conv,dict);
-    if(spec) {
-     if([spec respondsToSelector:setTarget])
-      ((void(*)(id,SEL,id))objc_msgSend)(spec,setTarget,controller);
-     [out addObject:spec];
-    }
-   }
-   if(out.count>0) { specs=out; JBSLog("switch page %d: fallback out=%lu",page,(unsigned long)out.count); break; }
-  }
- }
- if(!specs || specs.count==0) { JBSLog("switch page %d FAILED: no specs",page); return; }
- JBSCurrentPage=page;
- SEL setSpecs=sel_registerName("setSpecifiers:");
- if([controller respondsToSelector:setSpecs])
-  ((void(*)(id,SEL,id))objc_msgSend)(controller,setSpecs,specs);
- SEL setTitle=sel_registerName("setTitle:");
- if([controller respondsToSelector:setTitle])
-  ((void(*)(id,SEL,id))objc_msgSend)(controller,setTitle,[NSString stringWithUTF8String:title]);
- id table=nil;
- SEL tv=sel_registerName("tableView");
- if([controller respondsToSelector:tv]) table=((id(*)(id,SEL))objc_msgSend)(controller,tv);
- if(!table) {
-  SEL tb=sel_registerName("table");
-  if([controller respondsToSelector:tb]) table=((id(*)(id,SEL))objc_msgSend)(controller,tb);
- }
- if(table) {
-  SEL rd=sel_registerName("reloadData");
-  if([table respondsToSelector:rd]) ((void(*)(id,SEL))objc_msgSend)(table,rd);
-  /* 再强制一次布局，避免 PSListItemsController 复用旧 cell 高度/行数导致子页空白 */
-  SEL li=sel_registerName("layoutIfNeeded");
-  if([table respondsToSelector:li]) ((void(*)(id,SEL))objc_msgSend)(table,li);
- }
- JBSLog("switch -> page %d specs=%lu",page,(unsigned long)specs.count);
+ if(!controller) { JBSLog("switch page %d ABORT: JBSController nil",page); return; }
+ JBSApplyPage(controller,page);
 }
 
 int JBBridgeReadInt(const char *key, int fallback) {
