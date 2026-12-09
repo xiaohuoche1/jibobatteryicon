@@ -370,6 +370,16 @@ void JBBridgeLog(const char *fmt, ...) {
 
 void *JBBridgeControllerRaw(void) { return (__bridge void *)JBSController; }
 
+/* 1.0.33 点击修复：cellForRow / willDisplayCell / sweep 钩子在渲染时把真实
+ * controller 回传。PSListItemsController 可能重写 viewWillAppear:，导致只在
+ * viewWillAppear 里赋值的 JBSController 一直为 nil、JBSSwitchPage 首行 return，
+ * 表现为 hub 卡片点了没反应。这里用 JBSIsOurPage 白名单过滤，避免被其它设置页覆盖。 */
+void JBSSetControllerRaw(void *controller) {
+ if(!controller) return;
+ id c=(__bridge id)controller;
+ if(JBSIsOurPage(c)) JBSController=c;
+}
+
 /* ---- 1.0.33 hub 分组主页 / 电池·信号子页切换 -----------------------------
  * 同一个 PSListController 内用 setSpecifiers: 换页，不 push 新控制器
  * （PSListItemsController 在 iOS16.5 真机整页空白的历史死路）。
@@ -391,7 +401,7 @@ static NSString *JBSFirstPath(const char *const *cands,int n) {
 }
 void JBSSwitchPage(int page) {
  __unsafe_unretained id controller=JBSController;
- if(!controller) { JBSLog("switch page %d: no controller",page); return; }
+ if(!controller) { JBSLog("switch page %d ABORT: JBSController nil (viewWillAppear hook missed?)",page); return; }
  if(page==0) {
   JBSCurrentPage=0;
   SEL reload=sel_registerName("reloadSpecifiers");
@@ -408,27 +418,36 @@ void JBSSwitchPage(int page) {
  NSArray *specs=nil;
  /* 主方案：Resources.bundle 里的标准 PreferenceSpecifiers 子 plist */
  NSString *bundlePath=JBSFirstPath(JBSBundles,2);
+ JBSLog("switch page %d: bundlePath=%s",page,bundlePath?[bundlePath UTF8String]:"(nil)");
  if(bundlePath) {
   NSBundle *bundle=[NSBundle bundleWithPath:bundlePath];
+  JBSLog("switch page %d: bundle=%p",page,(__bridge void *)bundle);
   if(bundle) {
    SEL load=sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
    if([controller respondsToSelector:load]) {
     NSString *name=[NSString stringWithUTF8String:subName];
     specs=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,bundle);
+    JBSLog("switch page %d: loadSpecifiers -> %lu",page,(unsigned long)specs.count);
+   } else {
+    JBSLog("switch page %d: loadSpecifiers selector missing",page);
    }
   }
  }
- /* 兜底：主 plist 额外 key + PSSpecifier specifierWithDictionary: */
+ /* 兜底：主 plist 额外 key + PSSpecifier specifierWithDictionary:（运行时探测，
+  * 该类方法未在公开头声明，存在才用；主方案成功时不会走到这里）。 */
  if(!specs || specs.count==0) {
   NSString *prefsDir=JBSFirstPath(JBSPrefsDirs,2);
+  JBSLog("switch page %d: fallback prefsDir=%s",page,prefsDir?[prefsDir UTF8String]:"(nil)");
   if(prefsDir) {
    NSString *mainPath=[prefsDir stringByAppendingPathComponent:@"JiboBatteryIcon.plist"];
    NSDictionary *root=[NSDictionary dictionaryWithContentsOfFile:mainPath];
    NSString *key=[NSString stringWithUTF8String:(page==1?"batteryItems":"signalItems")];
    id rawDicts=root?[root objectForKey:key]:nil;
    NSArray *dicts=([rawDicts isKindOfClass:[NSArray class]])?rawDicts:nil;
+   JBSLog("switch page %d: fallback dicts=%lu",page,(unsigned long)dicts.count);
    Class ps=objc_getClass("PSSpecifier");
    SEL conv=sel_registerName("specifierWithDictionary:");
+   JBSLog("switch page %d: PSSpecifier=%p conv=%d",page,(__bridge void *)ps,(ps&&[ps respondsToSelector:conv]));
    if(dicts && ps && [ps respondsToSelector:conv]) {
     NSMutableArray *out=[NSMutableArray arrayWithCapacity:dicts.count];
     SEL setTarget=sel_registerName("setTarget:");
@@ -441,6 +460,7 @@ void JBSSwitchPage(int page) {
      }
     }
     if(out.count>0) specs=out;
+    JBSLog("switch page %d: fallback out=%lu",page,(unsigned long)out.count);
    }
   }
  }
@@ -462,6 +482,9 @@ void JBSSwitchPage(int page) {
  if(table) {
   SEL rd=sel_registerName("reloadData");
   if([table respondsToSelector:rd]) ((void(*)(id,SEL))objc_msgSend)(table,rd);
+  /* 再强制一次布局，避免 PSListItemsController 复用旧 cell 高度/行数导致子页空白 */
+  SEL li=sel_registerName("layoutIfNeeded");
+  if([table respondsToSelector:li]) ((void(*)(id,SEL))objc_msgSend)(table,li);
  }
  JBSLog("switch -> page %d specs=%lu",page,(unsigned long)specs.count);
 }

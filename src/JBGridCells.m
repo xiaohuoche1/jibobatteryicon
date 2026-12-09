@@ -1224,14 +1224,28 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     CGSize size = JBContentSize(cell);
 
     if (JBEq(kind, "hub")) {
+        /* 命中框优先取 box 里实际卡片子视图的 frame（视觉即命中），避免 box 尺寸
+         * 与构建时不一致导致点不中；取不到再用 JBHubCardFrame 几何兜底。 */
+        id hbox = objc_getAssociatedObject(cell, &JBBoxKey);
+        id hsubs = hbox ? JBSend0(hbox, "subviews") : nil;
+        NSUInteger hn = hsubs ? ((NSUInteger (*)(id, SEL))objc_msgSend)(hsubs, sel_registerName("count")) : 0;
         for (int i = 0; i < 4; i++) {
             CGRect f = JBHubCardFrame(size, i);
-            if (!CGRectContainsPoint(CGRectInset(f, -8, -8), p)) continue;
+            if (i < (int)hn) {
+                id card = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(hsubs, sel_registerName("objectAtIndex:"), (NSUInteger)i);
+                if (card) {
+                    CGRect cf = ((CGRect (*)(id, SEL))objc_msgSend)(card, sel_registerName("frame"));
+                    if (cf.size.width >= 20.0 && cf.size.height >= 20.0) f = cf;
+                }
+            }
+            if (!CGRectContainsPoint(CGRectInset(f, -10, -10), p)) continue;
             if (i == 0) { JBBridgeLog("hub tap battery -> page1"); JBSSwitchPage(1); return; }
             if (i == 1) { JBBridgeLog("hub tap signal -> page2"); JBSSwitchPage(2); return; }
             JBBridgeLog("hub tap entry %d coming soon", i);
             return;
         }
+        JBBridgeLog("hub tap MISS p=(%.1f,%.1f) size=%.0fx%.0f subs=%lu",
+                    p.x, p.y, size.width, size.height, (unsigned long)hn);
         return;
     }
     if (JBEq(kind, "back")) {
@@ -1414,6 +1428,11 @@ static void JBRelayTap(id self, SEL _cmd, id gesture) {
     id target = objc_getAssociatedObject(view, &JBCellKey);
     if (!target) target = view;
     CGPoint p = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, sel_registerName("locationInView:"), view);
+    {
+        const char *tk = JBKind(target);
+        JBBridgeLog("tap relay kind=%s cls=%s p=(%.1f,%.1f)",
+                    tk ? tk : "(nil)", class_getName(object_getClass(target)), p.x, p.y);
+    }
     JBTapAtPoint(target, p);
     JBRebuild(target);
 }
@@ -1505,6 +1524,7 @@ static void JBAttachOrProbe(id cell) {
    靠这里补；滚动时新出现的行由 willDisplayCell 兜 */
 void JBSweepCells(id controller) {
     if (!controller) return;
+    JBSSetControllerRaw((void *)controller);
     id table = JBResponds(controller, "table") ? JBSend0(controller, "table") : nil;
     if (!table) {
         id view = JBSend0(controller, "view");
@@ -1526,6 +1546,8 @@ static IMP JBOrigCellForRow = NULL;
 
 static id JBSCellForRow(id self, SEL _cmd, id table, id indexPath) {
     if (!JBOrigCellForRow) return nil;
+    /* 渲染钩子一定在我们的页面触发，这里回传真实 controller，不依赖 viewWillAppear */
+    JBSSetControllerRaw((void *)self);
     id cell = ((id (*)(id, SEL, id, id))JBOrigCellForRow)(self, _cmd, table, indexPath);
     if (cell) JBAttachOrProbe(cell);
     return cell;
@@ -1533,6 +1555,7 @@ static id JBSCellForRow(id self, SEL _cmd, id table, id indexPath) {
 
 static void JBSWillDisplayCell(id self, SEL _cmd, id table, id cell, id indexPath) {
     (void)table; (void)indexPath; (void)self; (void)_cmd;
+    JBSSetControllerRaw((void *)self);
     JBAttachOrProbe(cell);
 }
 

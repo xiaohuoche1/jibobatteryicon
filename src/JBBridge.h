@@ -20,6 +20,10 @@ void JBBridgeLog(const char *fmt, ...);
  * page: 0=分组主页, 1=电池图标, 2=信号图标；3/4=WiFi/蜂窝（后期，当前不切换）。 */
 void JBSSwitchPage(int page);
 
+/* cellForRow / willDisplayCell / sweep 渲染钩子把当前 PSListController 回传，
+ * 不依赖 viewWillAppear（PSListItemsController 可能重写它，导致 JBSController 为 nil）。 */
+void JBSSetControllerRaw(void *controller);
+
 #ifdef __cplusplus
 }
 #endif
