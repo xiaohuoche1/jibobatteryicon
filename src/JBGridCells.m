@@ -726,13 +726,12 @@ static void JBBuildShapeCard(id cell) {
     }
 }
 
-/* ---------------- 信号图标卡：5 套 × 5 款 = 25 款，单卡/双卡一次只显示一排 ----------------
+/* ---------------- 信号图标卡：5 套 × 5 款 = 25 款，固定双卡组合预览 ----------------
  * 只有一个主题 cell（kind=signal），按 5 个套系分组（每组小标题 + 一排 5 张）。
- * 顶部 signalMode cell 是「单卡｜双卡」二选一切换器（SignalMode：0=单卡预览，1=双卡预览），
- * 同一时刻只画一排、全局只有一个蓝勾，不会再出现单卡/双卡两块同时勾选。
- * 主题仍共用同一个 SignalShape（值域 0..24）；切换器只改变设置页预览形态，
- * 状态栏始终按真机卡数自动套形态（单卡画递增条，双卡主卡画条、副卡画同款主题色点）。
- * SignalMode 未显式选择（-1/不存在）时，按 SpringBoard 上报的 DeviceDualSIM 自动选默认。
+ * 1.0.36 起下线「单卡｜双卡」手动切换器：设置页固定展示「上主卡条 / 下副卡点」双卡组合
+ * 预览（JBSignalCreateDualImage），主题共用同一个 SignalShape（值域 0..24）、全局一个蓝勾。
+ * 状态栏由 SpringBoard 按真机实际卡数自动套形态（单卡画递增条，双卡主卡画条、副卡画同款
+ * 主题色点），无需手动切换；SB 侧 SignalMode 恒为 -1 自动，忽略历史残留值。
  * 几何/命中全部走 JBSignalTileFrame，构建与点击共用同一套坐标，避免错位。 */
 
 #define JB_SIG_MARGIN      14.0
@@ -753,27 +752,8 @@ static const char *JB_SIG_GROUP_NAMES[JB_SIG_SETS] = {
     "第五套 · 机甲航天"
 };
 
-/* 「单卡｜双卡」切换器两段文案（与 JBPillRect 两段布局对应） */
-static const char *JB_SIG_MODE_NAMES[2] = {"单卡", "双卡"};
-
-/* 当前设置页预览形态：
- *  - SignalMode 为 0/1（用户手动选过）时直接用；
- *  - 否则（首次安装 / 重置为 -1）实时读 SpringBoard 上报的 DeviceDualSIM：
- *    明确双卡(1)→1，其余（单卡 0 / 尚未上报 -1）→0。不缓存自动值，
- *    这样 SB 一旦上报双卡，后续 cell 重建（开关切换/滚动/重进页面）立即纠正。 */
-static int JBSignalMode(void) {
-    int mode = JBBridgeReadInt("SignalMode", -1);
-    if (mode == 0 || mode == 1) return mode;
-    JBBridgeSync();
-    int dual = JBBridgeReadInt("DeviceDualSIM", -1);
-    if (dual == 1) {
-        /* 明确是双卡机：把自动默认落盘，之后直接读 SignalMode，避免反复跨进程刷新 */
-        JBBridgeWriteInt("SignalMode", 1);
-        return 1;
-    }
-    /* 单卡 / SB 尚未上报：本次按单卡预览但不写死，等 DeviceDualSIM=1 后自动纠正 */
-    return 0;
-}
+/* 1.0.36：「单卡｜双卡」手动切换器与 JBSignalMode() 已下线，网格固定双卡组合预览；
+ * 真机单卡/双卡形态由 SB 侧按实际宿主数自动判定（见 JBTweak.m 的 JBSigApply）。 */
 
 static CGFloat JBSignalSide(CGSize size) {
     CGFloat byWidth = (size.width - 2.0 * JB_SIG_MARGIN - (JB_SIG_COLS - 1) * JB_SIG_GAP)
@@ -839,9 +819,8 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     if (current < 0) current = 0;
     if (current >= JB_SIGNAL_STYLE_COUNT) current = JB_SIGNAL_STYLE_COUNT - 1;
 
-    /* 顶部总标题 */
-    id title = JBLabel(dual ? "双卡 · 25 款（上主卡条 / 下副卡点，与单卡联动）"
-                           : "单卡 · 25 款（点卡片即选，状态栏按卡数自动套用）",
+    /* 顶部总标题（1.0.36 起固定双卡组合预览，不再区分单/双卡模式名） */
+    id title = JBLabel("25 款主题（上主卡条 / 下副卡点，状态栏按实际卡数自动适配）",
                        12.5, JBColorWhite(0.42, 1.0), NO, 0);
     if (title) {
         JBSetFrame(title, CGRectMake(14, 5, size.width - 28, 18));
@@ -926,10 +905,9 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     }
 }
 
-/* 唯一主题 cell：单卡/双卡预览形态由顶部「单卡｜双卡」切换器（SignalMode）决定，
- * 主题共用同一个 SignalShape（全局一个蓝勾）；SignalMode 同时由 SB 侧读取并直接
- * 控制状态栏渲染（0 强制单卡 / 1 强制双卡 / -1 按真机卡数自动）。 */
-static void JBBuildSignalCard(id cell) { JBBuildSignalRow(cell, JBSignalMode() == 1); }
+/* 唯一主题 cell：1.0.36 起固定双卡组合预览（上主卡条 / 下副卡点），主题共用同一个
+ * SignalShape（全局一个蓝勾）；真机单/双卡形态由 SB 侧按实际卡数自动适配。 */
+static void JBBuildSignalCard(id cell) { JBBuildSignalRow(cell, YES); }
 
 /* ================= 蜂窝图标（网络制式徽章）25 款网格 =================
  * 与信号网格同构：5 套 × 5 款；徽章是横向胶囊（设计盒 120x64），故 tile 用横向矩形。
@@ -1124,7 +1102,7 @@ static CGRect JBHubCardFrame(CGSize size, int index) {
 }
 
 static const char *JB_HUB_NAME[4] = {"电池图标", "信号图标", "WiFi 图标", "蜂窝图标"};
-static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "25 款主题 · 单双卡", "即将推出", "25 款主题 · 5G/4G/LTE"};
+static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "25 款主题 · 自动适配", "即将推出", "25 款主题 · 5G/4G/LTE"};
 static const int JB_HUB_AVAIL[4]  = {1, 1, 0, 1};
 /* 图标底色（饱和）RGB；不可用项统一灰。蜂窝用青蓝 teal，区别于信号紫/WiFi 蓝/电池绿 */
 static const double JB_HUB_ICON_RGB[4][3] = {
@@ -1315,11 +1293,9 @@ static void JBBuildPills(id cell, const char *kind) {
     CGSize size = JBContentSize(cell);
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
-    BOOL mode = JBEq(kind, "signalMode");
     BOOL axis = JBEq(kind, "spinAxis");
-    int count = (mode || axis) ? 2 : 5;
-    int current = mode ? JBSignalMode()
-                      : (axis ? JBBridgeReadInt("SpinAxis", 0) : JBBridgeReadInt("SpinWhen", 1));
+    int count = axis ? 2 : 5;
+    int current = axis ? JBBridgeReadInt("SpinAxis", 0) : JBBridgeReadInt("SpinWhen", 1);
     if (current < 0) current = 0;
     if (current >= count) current = count - 1;
     UIColor *blue = JBAccentBlue();
@@ -1332,8 +1308,7 @@ static void JBBuildPills(id cell, const char *kind) {
         JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
         JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
         JBSendV1(content, "addSubview:", pill);
-        const char *text = mode ? JB_SIG_MODE_NAMES[i]
-                                : (axis ? JBSpinAxisName[i] : JBSpinWhenName[i]);
+        const char *text = axis ? JBSpinAxisName[i] : JBSpinWhenName[i];
         id label = JBLabel(text, count > 2 ? 12.5 : 13.5,
                            on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
         if (label) {
@@ -1496,20 +1471,6 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
-    if (JBEq(kind, "signalMode")) {
-        /* 单卡/双卡手动互斥单选：全局只有一个蓝勾，写 SignalMode 后重建主题 cell，
-         * 并经 JBBridgeCommit 发通知，让 SB 侧立即按所选模式渲染状态栏。 */
-        for (int i = 0; i < 2; i++) {
-            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 2), -4, -8), p)) continue;
-            JBBridgeWriteInt("SignalMode", i);
-            JBBridgeLog("grid tap signalMode -> %d", i);
-            JBBridgeCommit();
-            JBRebuildAllSignalCells();
-            return;
-        }
-        return;
-    }
-
     if (JBEq(kind, "signal")) {
         /* 唯一主题选择区：写同一个 SignalShape（0..24），全局只有一个蓝勾 */
         for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
@@ -1624,7 +1585,6 @@ static void JBRebuild(id cell) {
     if (JBEq(kind, "hub")) JBBuildHub(cell);
     else if (JBEq(kind, "back")) JBBuildBack(cell);
     else if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
-    else if (JBEq(kind, "signalMode")) JBBuildPills(cell, "signalMode");
     else if (JBEq(kind, "signal")) JBBuildSignalCard(cell);
     else if (JBEq(kind, "cellular")) JBBuildCellularCard(cell);
     else if (JBEq(kind, "color")) JBBuildChips(cell);

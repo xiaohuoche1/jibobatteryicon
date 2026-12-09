@@ -101,7 +101,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.35 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.36 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -2143,8 +2143,9 @@ static void JBReload(void) {
  if(!(JBSigScale>0.0)||!isfinite(JBSigScale)) JBSigScale=1.0;
  if(JBSigScale<0.8) JBSigScale=0.8;
  if(JBSigScale>1.3) JBSigScale=1.3;
- JBSigMode=JBIntPref("SignalMode",-1);
- if(JBSigMode< -1 || JBSigMode>1) JBSigMode=-1;
+ /* 1.0.36：设置页「单卡/双卡」手动切换器已下线，统一按真机实际卡数自动适配（-1）；
+  * 忽略历史残留 SignalMode（旧版可能落盘 0/1）：双卡机走容器 combo、单卡机走单卡条。 */
+ JBSigMode=-1;
  JBLog("reload signal enabled=%d shape=%d scale=%.2f mode=%d",
        (int)JBSigEnabled,JBSigShape,JBSigScale,JBSigMode);
  JBCellEnabled=JBBoolPref("CellularEnabled",NO);
