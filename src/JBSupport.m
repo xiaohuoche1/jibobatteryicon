@@ -195,12 +195,16 @@ static void JBSResetAction(id target,SEL command,id sender) {
  JBSWriteNumber("SignalOffsetY",0.0);
  JBSWriteNumber("CellularOffsetX",0.0);
  JBSWriteNumber("CellularOffsetY",0.0);
+ JBSWriteNumber("WifiScale",1.0);
+ JBSWriteNumber("WifiOffsetX",0.0);
+ JBSWriteNumber("WifiOffsetY",0.0);
  JBSWriteNumber("AnimSpeed",1.0);
  JBSWriteInt("IconShape",0);
  JBSWriteInt("Theme",0);
  JBSWriteInt("StrokeWeight",1);
  JBSWriteInt("SignalShape",0);
  JBSWriteInt("SignalMode",-1);
+ JBSWriteInt("WifiShape",0);
  notify_post(JBSChangedNote);
  JBSReloadRows(target);
 }
@@ -220,6 +224,7 @@ static BOOL JBSIsOurPage(id self) {
  /* 1.0.33 hub 重构：主名「季伯状态栏」，子页标题「电池图标」「信号图标」；
   * 保留旧名「季伯电池图标」与历史子页名兼容，避免白名单漏匹配。 */
  static const char *titles[]={"季伯状态栏","季伯电池图标","电池图标","信号图标",
+                              "WiFi 图标",
                               "图标形状","填充颜色","描边粗细","弹窗停留时长"};
  for(unsigned i=0;i<sizeof(titles)/sizeof(titles[0]);i++)
   if(strcmp(text,titles[i])==0) return YES;
@@ -270,7 +275,7 @@ static void JBSApplyPage(id controller,int page) {
  SEL setSpecs=sel_registerName("setSpecifiers:");
  if([controller respondsToSelector:setSpecs])
   ((void(*)(id,SEL,id))objc_msgSend)(controller,setSpecs,specs);
- const char *title=(page==1)?"电池图标":(page==2?"信号图标":(page==4?"蜂窝图标":"季伯状态栏"));
+ const char *title=(page==1)?"电池图标":(page==2?"信号图标":(page==3?"WiFi 图标":(page==4?"蜂窝图标":"季伯状态栏")));
  SEL setTitle=sel_registerName("setTitle:");
  if([controller respondsToSelector:setTitle])
   ((void(*)(id,SEL,id))objc_msgSend)(controller,setTitle,[NSString stringWithUTF8String:title]);

@@ -17,6 +17,7 @@
 #include "JBIconCore.h"
 #include "JBSignalDraw.h"
 #include "JBCellularDraw.h"
+#include "JBWifiDraw.h"
 
 static const char JBStateKey=0;
 static const char JBCallKey=0;
@@ -106,7 +107,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.34 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.40 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -1382,6 +1383,11 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
 
 static void JBSigApply(UIView *host) {
  if(![NSThread isMainThread]) return;
+ /* 双保险：信号只 hook 蜂窝专用类，正常不会进 WiFi；若某机型缺蜂窝类导致基类
+  * _UIStatusBarSignalView 被 hook，WiFi 实例会进入这里，必须立即恢复并跳过，
+  * 交给 WiFi 子系统 JBWifApply 处理，避免两子系统在同一视图叠加。 */
+ const char *sigCn=object_getClassName(host);
+ if(sigCn && strstr(sigCn,"Wifi")) { JBSigKeysInit(); JBSigRestore(host); return; }
  JBSigKeysInit();
  [JBSigHosts addObject:host];
  if([(NSNumber *)objc_getAssociatedObject(host,&JBSigCallKey) unsignedIntegerValue]) return;
@@ -2187,6 +2193,392 @@ static void JBCellInstall(void) {
  }
 }
 
+/* ============================================================================
+ * 1.0.40 WiFi 图标替换子系统（25 款主题，5 套 × 5 款，随真实信号强度点亮）
+ *
+ * 与信号图标同构：hook 状态栏 WiFi 信号视图（旧 _UIStatusBarWifiSignalView 与
+ * iOS17 STUIStatusBarWifiSignalView 两套平行类树）→ 读 numberOfActiveBars /
+ * numberOfBars（夹到 0..3）→ 递归隐藏原生子 layer → 加 CALayer container 放
+ * JBWifiDraw 位图。关键安全点：
+ *  1) 只 hook WiFi 具体类，绝不 hook 通用基类 _UIStatusBarSignalView /
+ *     STUIStatusBarSignalView（蜂窝信号也继承它们，hook 基类会误伤蜂窝）；
+ *  2) JBWifApply 强制类名含 "Wifi"，否则恢复原生返回；
+ *  3) 信号子系统 JBSigApply 入口另有 Wifi 类名排除，双保险；
+ *  4) 旧树 WiFi 继承关系未经真机证实，首包带类名 / bars / 子树诊断 dump。
+ * ==========================================================================*/
+static BOOL JBWifEnabled=NO;
+static int JBWifShape=0;
+static double JBWifScale=1.0;
+static double JBWifOffX=0.0, JBWifOffY=0.0;
+static NSHashTable<UIView *> *JBWifHosts;
+static char JBWifStateKey;
+static char JBWifCallKey;
+static char JBWifSigKey;
+static char JBWifDumpKey;
+static NSString *JBWifContainerKey;
+static NSString *JBWifSnapshotsKey;
+static NSString *JBWifSuppressedKey;
+static NSString *JBWifScaleKey;
+
+static void JBWifKeysInit(void) {
+ if(JBWifContainerKey) return;
+ JBWifContainerKey=JBStr("wifiContainer");
+ JBWifSnapshotsKey=JBStr("wifiSnapshots");
+ JBWifSuppressedKey=JBStr("wifiSuppressed");
+ JBWifScaleKey=JBStr("wifiScale");
+}
+
+/* 启动 dump 状态栏里所有 WiFi / 信号基类，确认真机类名、继承与 bars 方法。 */
+static void JBWifLogClasses(void) {
+ int count=objc_getClassList(NULL,0);
+ if(count<=0) return;
+ Class *classes=(Class *)malloc(sizeof(Class)*(size_t)count);
+ if(!classes) return;
+ count=objc_getClassList(classes,count);
+ for(int i=0;i<count;i++) {
+  Class cls=classes[i]; const char *name=class_getName(cls);
+  if(!name) continue;
+  if(!(strstr(name,"Wifi")||strstr(name,"WiFi")||strstr(name,"StatusBarSignal"))) continue;
+  Class sup=class_getSuperclass(cls);
+  BOOL view=sup && [cls isSubclassOfClass:UIView.class];
+  BOOL layout=class_getInstanceMethod(cls,@selector(layoutSubviews))!=NULL;
+  BOOL active=class_getInstanceMethod(cls,JBSel("numberOfActiveBars"))!=NULL;
+  BOOL bars=class_getInstanceMethod(cls,JBSel("numberOfBars"))!=NULL;
+  BOOL setActive=class_getInstanceMethod(cls,JBSel("setNumberOfActiveBars:"))!=NULL;
+  JBLog("wificlass %s view=%d layout=%d active=%d bars=%d setActive=%d super=%s",
+        name,view,layout,active,bars,setActive,sup?class_getName(sup):"-");
+ }
+ free(classes);
+}
+
+/* 递归隐藏 host 上除我们 container 外的所有原生子层，快照 opacity 供恢复。 */
+static void JBWifHideTree(CALayer *layer,CALayer *container,NSMapTable *snap) {
+ for(CALayer *sub in layer.sublayers) {
+  if(sub==container) continue;
+  [snap setObject:@(sub.opacity) forKey:sub];
+  sub.opacity=0.0f;
+  JBWifHideTree(sub,container,snap);
+ }
+}
+static void JBWifReveal(NSMutableDictionary *state) {
+ if(!state || ![state[JBWifSuppressedKey] boolValue]) return;
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ ((CALayer *)state[JBWifContainerKey]).hidden=YES;
+ NSMapTable *snap=state[JBWifSnapshotsKey];
+ for(CALayer *layer in snap.keyEnumerator) {
+  NSNumber *opacity=[snap objectForKey:layer];
+  if(layer && opacity) layer.opacity=opacity.floatValue;
+ }
+ state[JBWifSuppressedKey]=@NO;
+ [CATransaction commit];
+}
+static void JBWifRestore(UIView *host) {
+ JBWifKeysInit();
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBWifStateKey);
+ if(!state) return;
+ JBWifReveal(state);
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ [((CALayer *)state[JBWifContainerKey]) removeFromSuperlayer];
+ [CATransaction commit];
+ objc_setAssociatedObject(host,&JBWifStateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static BOOL JBWifBeginNative(UIView *host) {
+ if(!NSThread.isMainThread) return NO;
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBWifCallKey) unsignedIntegerValue];
+ [JBWifHosts addObject:host];
+ if(depth==0) JBWifReveal(objc_getAssociatedObject(host,&JBWifStateKey));
+ objc_setAssociatedObject(host,&JBWifCallKey,@(depth+1),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ return YES;
+}
+static void JBWifApply(UIView *host);
+static void JBWifApplyRetainedAdapter(void *context) {
+ UIView *host=(__bridge_transfer UIView *)context;
+ if(host) JBWifApply(host);
+}
+static void JBWifUpdate(UIView *host) {
+ if(NSThread.isMainThread) JBWifApply(host);
+ else dispatch_async_f(dispatch_get_main_queue(),(void *)CFBridgingRetain(host),JBWifApplyRetainedAdapter);
+}
+static void JBWifEndNative(UIView *host,BOOL tracked,BOOL completed) {
+ NSUInteger depth=[(NSNumber *)objc_getAssociatedObject(host,&JBWifCallKey) unsignedIntegerValue];
+ if(tracked && depth) {
+  depth--;
+  if(depth) {objc_setAssociatedObject(host,&JBWifCallKey,@(depth),OBJC_ASSOCIATION_RETAIN_NONATOMIC);return;}
+  objc_setAssociatedObject(host,&JBWifCallKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ if(completed) JBWifUpdate(host);
+ else if(NSThread.isMainThread) JBWifRestore(host);
+}
+
+/* 首次 / 子树结构变化时 dump 一次，供真机校准 WiFi 视图层级与 host 自身 contents。 */
+static void JBWifDumpNode(UIView *v,int depth) {
+ if(!v || depth>5) return;
+ CALayer *l=v.layer;
+ JBLog("wifidump d%d %s frame=(%.1f,%.1f %.1fx%.1f) hidden=%d alpha=%.2f sublayers=%lu contents=%d",
+       depth,class_getName(v.class),v.frame.origin.x,v.frame.origin.y,
+       v.frame.size.width,v.frame.size.height,v.hidden?1:0,v.alpha,
+       (unsigned long)l.sublayers.count,l.contents!=NULL);
+ for(UIView *sub in v.subviews) JBWifDumpNode(sub,depth+1);
+}
+static void JBWifDumpTree(UIView *host) {
+ char sigBuf[2048];
+ size_t off=0;
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:host];
+ while(stack.count) {
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  size_t remain=sizeof(sigBuf)-off;
+  int n=snprintf(sigBuf+off,remain,"%s|%.1f,%.1f,%.1f,%.1f|%d,%.2f|%lu|%d|",
+    class_getName(v.class),v.frame.origin.x,v.frame.origin.y,v.frame.size.width,v.frame.size.height,
+    v.hidden?1:0,v.alpha,(unsigned long)v.layer.sublayers.count,v.layer.contents!=NULL);
+  if(n<0) break;
+  size_t written=(size_t)n;
+  if(written>=remain) written=remain-1;
+  off+=written;
+  if(off>=sizeof(sigBuf)-1) break;
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ NSString *sig=JBStr(sigBuf);
+ NSString *last=objc_getAssociatedObject(host,&JBWifDumpKey);
+ if(last && [last isEqualToString:sig]) return;
+ objc_setAssociatedObject(host,&JBWifDumpKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
+ JBLog("wifidump begin cls=%s bounds=%.1fx%.1f",class_getName(host.class),
+       host.bounds.size.width,host.bounds.size.height);
+ JBWifDumpNode(host,0);
+}
+
+static void JBWifApply(UIView *host) {
+ if(![NSThread isMainThread]) return;
+ JBWifKeysInit();
+ const char *cn=object_getClassName(host);
+ /* 严格类名守卫：只处理 WiFi 视图；任何非 Wifi 类（含误 hook 的基类）一律恢复。 */
+ if(!cn || !strstr(cn,"Wifi")) {
+  JBWifRestore(host);
+  return;
+ }
+ [JBWifHosts addObject:host];
+ if([(NSNumber *)objc_getAssociatedObject(host,&JBWifCallKey) unsignedIntegerValue]) return;
+ NSString *logName=NSStringFromClass(host.class);
+ Class wifSup=class_getSuperclass(host.class);
+ NSString *wifSupName=wifSup?NSStringFromClass(wifSup):JBStr("-");
+ UIView *wifSV=host.superview;
+ NSString *wifSVName=wifSV?NSStringFromClass(wifSV.class):JBStr("-");
+ CGAffineTransform wifTF=host.layer.affineTransform;
+ if(JBShouldLog([JBStr("wifenter/") stringByAppendingString:logName],12))
+  JBLog("wif apply %s super=%s enabled=%d window=%d statusbar=%d sv=%s bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f",
+        cn,wifSupName.UTF8String,JBWifEnabled,host.window!=nil,JBIsStatusBar(host),
+        wifSVName.UTF8String,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds),
+        host.bounds.origin.x,host.bounds.origin.y,wifTF.a,wifTF.d);
+ if(!JBWifEnabled) {
+  if(JBShouldLog([JBStr("wifskip/") stringByAppendingString:logName],12))
+   JBLog("wif skip %s reason=disabled",cn);
+  JBWifRestore(host);
+  return;
+ }
+ if(!host.window || !JBIsStatusBar(host)) {
+  JBWifRestore(host);
+  return;
+ }
+ if(![host respondsToSelector:JBSel("numberOfActiveBars")] ||
+    ![host respondsToSelector:JBSel("numberOfBars")]) {
+  JBLog("wif skip %s reason=no-bars-selector",cn);
+  JBWifRestore(host);
+  return;
+ }
+ long long active=0,total=3;
+ if(!JBSigReadBars(host,&active,&total)) { JBWifRestore(host); return; }
+ if(total>3) total=3;
+ if(active<0) active=0;
+ if(active>total) active=total;
+ double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
+ if(host.hidden || host.alpha<0.05 || hostW<2.0 || hostH<2.0 || hostW>60.0 || hostH>40.0) {
+  if(JBShouldLog([JBStr("wifvis/") stringByAppendingString:logName],12))
+   JBLog("wif skip %s reason=visibility hidden=%d alpha=%.2f bounds=%.1fx%.1f",
+         cn,host.hidden?1:0,host.alpha,hostW,hostH);
+  JBWifRestore(host);
+  return;
+ }
+ JBWifDumpTree(host);
+
+ int wifStyle=JBWifShape;
+ double sc=JBPixelScale();
+ /* 克制几何：设计盒 72x54（比例 1.333）。以 host 有效高度为基准定目标高，
+  * 宽度按比例并保证覆盖 host 宽；clamp 到小尺寸区间，不伸向相邻信号 / 电池。 */
+ double effH=hostH*fabs(wifTF.d);
+ double targetH=effH*1.45;
+ if(targetH<12.0) targetH=12.0;
+ if(targetH>20.0) targetH=20.0;
+ double targetW=targetH*(72.0/54.0);
+ double coverW=hostW*1.18;
+ if(targetW<coverW) targetW=coverW;
+ if(targetW<16.0) targetW=16.0;
+ if(targetW>32.0) targetW=32.0;
+ double frameW=JBSnap(targetW,sc);
+ double frameH=JBSnap(frameW*(54.0/72.0),sc);
+ if(frameH<11.0) frameH=JBSnap(11.0,sc);
+
+ /* 样式 + 强度 + 几何 + 缩放 + 像素 + 偏移 签名：切主题 / 强度 / 设置才重建位图 */
+ char sigBuf[192];
+ snprintf(sigBuf,sizeof(sigBuf),"%d|%lld,%lld|%.2f,%.2f|%.2f|%.2f|%.2f,%.2f",
+          wifStyle,active,total,frameW,frameH,JBWifScale,sc,JBWifOffX,JBWifOffY);
+ NSString *sig=JBStr(sigBuf);
+ NSString *lastSig=objc_getAssociatedObject(host,&JBWifSigKey);
+ BOOL same=(lastSig && [lastSig isEqualToString:sig]);
+
+ NSMutableDictionary *state=objc_getAssociatedObject(host,&JBWifStateKey);
+ BOOL created=NO;
+ if(!state) {
+  created=YES;
+  state=[NSMutableDictionary dictionary];
+  state[JBWifSnapshotsKey]=[NSMapTable weakToStrongObjectsMapTable];
+  CALayer *container=[CALayer layer];
+  container.name=JBStr("JiboWifiIcon");
+  container.zPosition=10;
+  CALayer *scaleLayer=[CALayer layer];
+  scaleLayer.name=JBStr("JiboWifiScale");
+  [container addSublayer:scaleLayer];
+  [host.layer addSublayer:container];
+  state[JBWifContainerKey]=container;
+  state[JBWifScaleKey]=scaleLayer;
+  objc_setAssociatedObject(host,&JBWifStateKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ CALayer *container=state[JBWifContainerKey];
+ CALayer *scaleLayer=state[JBWifScaleKey];
+ /* 挂载自愈：App 切换 / 系统重建子 layer 后重新挂回 host.layer */
+ if(container && container.superlayer!=host.layer) [host.layer addSublayer:container];
+ if(scaleLayer && scaleLayer.superlayer!=container) [container addSublayer:scaleLayer];
+ if(container) {container.hidden=NO;container.opacity=1.0f;}
+ if(scaleLayer) scaleLayer.hidden=NO;
+
+ JBWifReveal(state);
+ NSMapTable *snap=state[JBWifSnapshotsKey];
+ [snap removeAllObjects];
+ [CATransaction begin]; [CATransaction setDisableActions:YES];
+ JBWifHideTree(host.layer,container,snap);
+ state[JBWifSuppressedKey]=@YES;
+ container.hidden=NO;
+
+ if(!same || created) {
+  container.anchorPoint=CGPointMake(0.5,0.5);
+  container.bounds=CGRectMake(0,0,frameW,frameH);
+  container.position=CGPointMake(CGRectGetMidX(host.bounds)+JBWifOffX,CGRectGetMidY(host.bounds)+JBWifOffY);
+  if(scaleLayer) {
+   scaleLayer.bounds=CGRectMake(0,0,frameW,frameH);
+   scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
+   CGFloat ss=(CGFloat)JBWifScale;
+   if(!(ss>0.0)||!isfinite((double)ss)) ss=1.0;
+   if(ss<0.5) ss=0.5;
+   if(ss>1.3) ss=1.3;
+   scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
+  }
+  CGImageRef img=JBWifiCreateImage(wifStyle,(int)active,frameW,frameH,sc);
+  if(img && scaleLayer) {
+   scaleLayer.contents=(__bridge id)img;
+   scaleLayer.contentsScale=sc;
+   CGImageRelease(img);
+   objc_setAssociatedObject(host,&JBWifSigKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
+   JBLog("wif draw cls=%s active=%lld/%lld bounds=%.1fx%.1f frame=%.1fx%.1f style=%d scale=%.2f created=%d -> draw",
+         cn,active,total,hostW,hostH,frameW,frameH,wifStyle,JBWifScale,created);
+  } else {
+   JBWifReveal(state); /* 出图失败：恢复原生，避免空白；不记录签名以便下次重试 */
+   JBLog("wif draw FAIL cls=%s frame=%.1fx%.1f",cn,frameW,frameH);
+  }
+ }
+ [CATransaction commit];
+}
+
+typedef struct {Class cls; _Atomic(IMP) layout,window,active,traits;} JBWifHook;
+#define JB_WIF_HOOK_MAX 4
+static JBWifHook JBWifHooks[JB_WIF_HOOK_MAX];
+
+static void JBWifRunVoid(UIView *s,SEL c,_Atomic(IMP)*slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBWifBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL))original)(s,c);completed=YES;}
+ @finally {JBWifEndNative(s,tracked,completed);}
+}
+static void JBWifRunBars(UIView *s,SEL c,long long v,_Atomic(IMP)*slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBWifBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL,long long))original)(s,c,v);completed=YES;}
+ @finally {JBWifEndNative(s,tracked,completed);}
+}
+static void JBWifRunTraits(UIView *s,SEL c,UITraitCollection *v,_Atomic(IMP)*slot) {
+ IMP original=atomic_load_explicit(slot,memory_order_acquire);
+ if(!original) return;
+ BOOL tracked=JBWifBeginNative(s),completed=NO;
+ @try {((void(*)(id,SEL,id))original)(s,c,v);completed=YES;}
+ @finally {JBWifEndNative(s,tracked,completed);}
+}
+static void JBWifLayout0(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[0].layout);}
+static void JBWifLayout1(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[1].layout);}
+static void JBWifLayout2(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[2].layout);}
+static void JBWifLayout3(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[3].layout);}
+static void JBWifWindow0(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[0].window);}
+static void JBWifWindow1(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[1].window);}
+static void JBWifWindow2(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[2].window);}
+static void JBWifWindow3(UIView *s,SEL c){JBWifRunVoid(s,c,&JBWifHooks[3].window);}
+static void JBWifActive0(UIView *s,SEL c,long long v){JBWifRunBars(s,c,v,&JBWifHooks[0].active);}
+static void JBWifActive1(UIView *s,SEL c,long long v){JBWifRunBars(s,c,v,&JBWifHooks[1].active);}
+static void JBWifActive2(UIView *s,SEL c,long long v){JBWifRunBars(s,c,v,&JBWifHooks[2].active);}
+static void JBWifActive3(UIView *s,SEL c,long long v){JBWifRunBars(s,c,v,&JBWifHooks[3].active);}
+static void JBWifTraits0(UIView *s,SEL c,UITraitCollection *v){JBWifRunTraits(s,c,v,&JBWifHooks[0].traits);}
+static void JBWifTraits1(UIView *s,SEL c,UITraitCollection *v){JBWifRunTraits(s,c,v,&JBWifHooks[1].traits);}
+static void JBWifTraits2(UIView *s,SEL c,UITraitCollection *v){JBWifRunTraits(s,c,v,&JBWifHooks[2].traits);}
+static void JBWifTraits3(UIView *s,SEL c,UITraitCollection *v){JBWifRunTraits(s,c,v,&JBWifHooks[3].traits);}
+/* 每槽独立 trampoline（固定取本槽 original），与信号 / 蜂窝同一已验证范式，
+ * 避免继承链上按 self 反查槽位形成递归。 */
+static IMP const JBWifLayoutImp[JB_WIF_HOOK_MAX]={(IMP)JBWifLayout0,(IMP)JBWifLayout1,(IMP)JBWifLayout2,(IMP)JBWifLayout3};
+static IMP const JBWifWindowImp[JB_WIF_HOOK_MAX]={(IMP)JBWifWindow0,(IMP)JBWifWindow1,(IMP)JBWifWindow2,(IMP)JBWifWindow3};
+static IMP const JBWifActiveImp[JB_WIF_HOOK_MAX]={(IMP)JBWifActive0,(IMP)JBWifActive1,(IMP)JBWifActive2,(IMP)JBWifActive3};
+static IMP const JBWifTraitsImp[JB_WIF_HOOK_MAX]={(IMP)JBWifTraits0,(IMP)JBWifTraits1,(IMP)JBWifTraits2,(IMP)JBWifTraits3};
+
+static void JBWifInstall(void) {
+ /* 旧 _UIStatusBar 与 iOS17 STUIStatusBar 两套平行类树，各自独立槽位。
+  * 只 hook WiFi 具体类，绝不 hook 通用 SignalView 基类（会误伤蜂窝信号）。 */
+ static const char *names[]={
+  "_UIStatusBarWifiSignalView",
+  "STUIStatusBarWifiSignalView"
+ };
+ for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
+  if(JBWifHooks[i].cls) continue;
+  Class cls=objc_getClass(names[i]);
+  if(!cls || ![cls isSubclassOfClass:UIView.class]) {JBLog("wif install: candidate %s missing",names[i]);continue;}
+  BOOL related=NO;
+  for(unsigned j=0;j<JB_WIF_HOOK_MAX;j++) if(JBWifHooks[j].cls &&
+      ([cls isSubclassOfClass:JBWifHooks[j].cls] || [JBWifHooks[j].cls isSubclassOfClass:cls])) related=YES;
+  if(related) {JBLog("wif install: %s related to hooked, skip",names[i]);continue;}
+  if(!JBSignature(cls,@selector(layoutSubviews),"v",NULL) ||
+     !JBSignature(cls,@selector(didMoveToWindow),"v",NULL)) {
+   JBLog("wif install: %s rejected layout=%d window=%d",names[i],
+     JBSignature(cls,@selector(layoutSubviews),"v",NULL),
+     JBSignature(cls,@selector(didMoveToWindow),"v",NULL));
+   continue;
+  }
+  /* bars getter 只查 method 存在性、不校验类型编码：旧类与 ST 类编码可能不同
+   * （信号 ST 安装同款处理），trampoline 统一按 64 位 long long 接收，ABI 兼容。 */
+  Method mActive=class_getInstanceMethod(cls,JBSel("numberOfActiveBars"));
+  Method mBars=class_getInstanceMethod(cls,JBSel("numberOfBars"));
+  if(!mActive || !mBars) {
+   JBLog("wif install: %s rejected active=%d bars=%d",names[i],mActive!=NULL,mBars!=NULL);
+   continue;
+  }
+  JBWifHooks[i].cls=cls;
+  JBLog("wif install: hooked %s activeType=%s barsType=%s",names[i],
+   mActive?method_getTypeEncoding(mActive):"-",
+   mBars?method_getTypeEncoding(mBars):"-");
+  JBSwap(cls,@selector(layoutSubviews),JBWifLayoutImp[i],&JBWifHooks[i].layout);
+  JBSwap(cls,@selector(didMoveToWindow),JBWifWindowImp[i],&JBWifHooks[i].window);
+  Method mSet=class_getInstanceMethod(cls,JBSel("setNumberOfActiveBars:"));
+  if(mSet) JBSwap(cls,JBSel("setNumberOfActiveBars:"),JBWifActiveImp[i],&JBWifHooks[i].active);
+  if(JBSignature(cls,@selector(traitCollectionDidChange:),"v","@"))
+   JBSwap(cls,@selector(traitCollectionDidChange:),JBWifTraitsImp[i],&JBWifHooks[i].traits);
+ }
+}
+
 static void JBInstall(void) {
  const char *names[]={"_UIBatteryView","STUIBatteryView"};
  for(unsigned i=0;i<2;i++) {
@@ -2217,6 +2609,7 @@ static void JBInstall(void) {
  }
  JBSigInstall();
  JBCellInstall();
+ JBWifInstall();
 }
 static BOOL JBBoolPref(const char *key,BOOL fallback) {
  CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
@@ -2356,6 +2749,22 @@ static void JBReload(void) {
  if(JBCellOffY>20.0) JBCellOffY=20.0;
  JBLog("reload cellular enabled=%d shape=%d scale=%.2f",
        (int)JBCellEnabled,JBCellShape,JBCellScale);
+ JBWifEnabled=JBBoolPref("WifiEnabled",NO);
+ JBWifShape=JBIntPref("WifiShape",0);
+ if(JBWifShape<0) JBWifShape=0;
+ if(JBWifShape>=JB_WIFI_STYLE_COUNT) JBWifShape=JB_WIFI_STYLE_COUNT-1;
+ JBWifScale=JBDoublePref("WifiScale",1.0);
+ if(!(JBWifScale>0.0)||!isfinite(JBWifScale)) JBWifScale=1.0;
+ if(JBWifScale<0.5) JBWifScale=0.5;
+ if(JBWifScale>1.3) JBWifScale=1.3;
+ JBWifOffX=JBDoublePref("WifiOffsetX",0.0);
+ JBWifOffY=JBDoublePref("WifiOffsetY",0.0);
+ if(JBWifOffX<-20.0) JBWifOffX=-20.0;
+ if(JBWifOffX>20.0) JBWifOffX=20.0;
+ if(JBWifOffY<-20.0) JBWifOffY=-20.0;
+ if(JBWifOffY>20.0) JBWifOffY=20.0;
+ JBLog("reload wifi enabled=%d shape=%d scale=%.2f",
+       (int)JBWifEnabled,JBWifShape,JBWifScale);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
  if(JBSigHosts) {
@@ -2365,6 +2774,10 @@ static void JBReload(void) {
  if(JBCellHosts) {
   JBLog("reload cellular hosts=%lu",(unsigned long)JBCellHosts.count);
   for(UIView *host in JBCellHosts.allObjects) {JBCellApply(host);[host setNeedsLayout];}
+ }
+ if(JBWifHosts) {
+  JBLog("reload wifi hosts=%lu",(unsigned long)JBWifHosts.count);
+  for(UIView *host in JBWifHosts.allObjects) {JBWifApply(host);[host setNeedsLayout];}
  }
 }
 
@@ -2479,9 +2892,11 @@ static void JBLoadMain(void) {
  JBLogClasses();
  JBSigLogClasses();
  JBCellLogClasses();
+ JBWifLogClasses();
  JBHosts=[NSHashTable weakObjectsHashTable];
  JBSigHosts=[NSHashTable weakObjectsHashTable];
  JBCellHosts=[NSHashTable weakObjectsHashTable];
+ JBWifHosts=[NSHashTable weakObjectsHashTable];
  JBReload(); JBInstall(); JBStartSettingsBridge();
  CFPropertyListRef diag=CFPreferencesCopyAppValue(JBCFStr("DiagBanner"),JBDomain);
  if(diag) {BOOL on=(CFGetTypeID(diag)==CFBooleanGetTypeID())&&CFBooleanGetValue(diag);CFRelease(diag);if(on) JBRunProbe();}
