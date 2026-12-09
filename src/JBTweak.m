@@ -986,6 +986,8 @@ static NSString *JBSigContainerKey;
 static NSString *JBSigSnapshotsKey;
 static NSString *JBSigSuppressedKey;
 static NSString *JBSigScaleKey;
+static char JBSigDualSigKey;    /* 双卡容器 combo 重绘签名（associated object key） */
+static char JBSigDualDumpKey;  /* 双卡容器子树 dump 签名（associated object key） */
 
 static void JBSigKeysInit(void) {
  if(JBSigContainerKey) return;
@@ -1104,6 +1106,221 @@ static void JBSigEndNative(UIView *host,BOOL tracked,BOOL completed) {
  if(completed) JBSigUpdate(host);
  else if(NSThread.isMainThread) JBSigRestore(host);
 }
+/* ==========================================================================
+ * 双卡容器级渲染（1.0.33 修复 iOS16.5 真机双卡「上下两排相同方块」）
+ *
+ * 真机日志：iOS16.5 双卡总容器 _UIStatusBarDualCellularSignalView 内，主/副卡
+ * 各有 _UIStatusBarCellularSmallSignalView(21.7x9) 与其内部
+ * _UIStatusBarCellularFlatSignalView(21.7x4)；hook 父类
+ * _UIStatusBarCellularSignalView 使两类子类都触发，旧「高度<13.5 判副卡」在
+ * 主副宿主同为 9pt 时全部误判 secondary，主卡递增条丢失，4 个 host 各画一排
+ * 点重叠成上下两排相同方块。
+ *
+ * 新方案：宿主位于 DualCellularSignal 容器内且非强制单卡时，由容器统一画一张
+ * 「上主卡递增条 + 下副卡等大点」combo（复用设置页同一套
+ * JBSignalCreateDualImage，逐列对齐），隐藏容器内全部原生信号子层；内部
+ * Small/Flat host 不再各自绘制。单卡机 / 强制单卡 / 找不到容器时回退旧路径。
+ * ==========================================================================*/
+
+/* 沿 superview 链找双卡总容器（类名含 DualCellularSignal）。 */
+static UIView *JBSigFindDualContainer(UIView *host) {
+ UIView *p=host.superview;
+ for(unsigned i=0;p && i<10;i++,p=p.superview) {
+  const char *cn=class_getName(p.class);
+  if(cn && strstr(cn,"DualCellularSignal")) return p;
+ }
+ return nil;
+}
+
+/* 安全读取信号视图 active/total（已夹取到 0..4）。 */
+static BOOL JBSigReadBars(UIView *v,long long *active,long long *total) {
+ if(!v || ![v respondsToSelector:JBSel("numberOfActiveBars")] ||
+    ![v respondsToSelector:JBSel("numberOfBars")]) return NO;
+ long long a=((long long(*)(id,SEL))objc_msgSend)(v,JBSel("numberOfActiveBars"));
+ long long t=((long long(*)(id,SEL))objc_msgSend)(v,JBSel("numberOfBars"));
+ if(t<=0) t=4;
+ if(t>8) t=4;
+ if(a<0) a=0;
+ if(a>t) a=t;
+ if(active) *active=a;
+ if(total) *total=t;
+ return YES;
+}
+
+/* 兼容旧 SDK：CGRectIsValid 在 iOS16.5 SDK 未声明，自行判定非 null 且有限正尺寸。 */
+static inline BOOL JBSigRectValid(CGRect r) {
+ return !CGRectIsNull(r)
+  && isfinite((double)r.origin.x) && isfinite((double)r.origin.y)
+  && isfinite((double)r.size.width) && isfinite((double)r.size.height)
+  && r.size.width>0.0 && r.size.height>0.0;
+}
+
+/* 递归收集容器内所有信号视图换算到 dual 坐标系后的 frame 并集，
+ * 并取最靠上（y 最小＝主卡/蜂窝数据卡）那一组的 active。 */
+static CGRect JBSigDualUnion(UIView *dual,long long *topActive,long long *topTotal) {
+ CGRect unionRect=CGRectNull;
+ double bestY=1e9; long long bestA=4,bestT=4;
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:dual];
+ while(stack.count) {
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  if(v!=dual) {
+   long long a=0,t=0;
+   if(JBSigReadBars(v,&a,&t)) {
+    CGRect rf=[dual convertRect:v.bounds fromView:v];
+    if(JBSigRectValid(rf) && rf.size.width>0.5 && rf.size.height>0.5) {
+     unionRect=CGRectIsNull(unionRect)?rf:CGRectUnion(unionRect,rf);
+     if(rf.origin.y<bestY) {bestY=rf.origin.y;bestA=a;bestT=t;}
+    }
+   }
+  }
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ if(topActive) *topActive=bestA;
+ if(topTotal) *topTotal=bestT;
+ return unionRect;
+}
+
+/* 递归 dump 双卡容器子树（仅在签名变化时由 JBSigDumpDualTree 调用）。 */
+static void JBSigDumpNode(UIView *v,UIView *dual,int depth) {
+ if(!v || depth>6) return;
+ CGRect rf=[dual convertRect:v.bounds fromView:v];
+ long long a=0,t=0;
+ BOOL has=JBSigReadBars(v,&a,&t);
+ JBLog("dual tree d%d %s frame=(%.1f,%.1f %.1fx%.1f) hidden=%d alpha=%.2f bars=%s%lld/%lld",
+       depth,class_getName(v.class),rf.origin.x,rf.origin.y,rf.size.width,rf.size.height,
+       v.hidden?1:0,v.alpha,has?"":"-",has?a:0,has?t:0);
+ for(UIView *sub in v.subviews) JBSigDumpNode(sub,dual,depth+1);
+}
+
+/* 子树签名变化时 dump 一次，避免 layout 高频刷日志。
+ * 用 C 缓冲拼签名（SB 侧禁 NSString 字面量），再 JBStr 转 NSString 比较。 */
+static void JBSigDumpDualTree(UIView *dual) {
+ char sigBuf[4096];
+ size_t off=0;
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:dual];
+ while(stack.count) {
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  CGRect rf=[dual convertRect:v.bounds fromView:v];
+  long long a=0,t=0; BOOL has=JBSigReadBars(v,&a,&t);
+  size_t remain=sizeof(sigBuf)-off;
+  int n=snprintf(sigBuf+off,remain,
+      "%s|%.1f,%.1f,%.1f,%.1f|%d|%lld/%lld|",
+      class_getName(v.class),rf.origin.x,rf.origin.y,rf.size.width,rf.size.height,
+      v.hidden?1:0,has?a:-1,has?t:-1);
+  if(n<0) break;
+  size_t written=(size_t)n;
+  if(written>=remain) written=remain-1; /* 截断保护，off 不越界 */
+  off+=written;
+  if(off>=sizeof(sigBuf)-1) break;
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ NSString *sig=JBStr(sigBuf);
+ NSString *last=objc_getAssociatedObject(dual,&JBSigDualDumpKey);
+ if(last && [last isEqualToString:sig]) return;
+ objc_setAssociatedObject(dual,&JBSigDualDumpKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
+ JBLog("dual tree begin cls=%s dualB=%.1fx%.1f dualFrame=(%.1f,%.1f)",
+       class_getName(dual.class),dual.bounds.size.width,dual.bounds.size.height,
+       dual.frame.origin.x,dual.frame.origin.y);
+ JBSigDumpNode(dual,dual,0);
+}
+
+/* 容器级 combo 绘制。active/total 来自触发本次 layout 的内部 host（仅作兜底，
+ * 实际主卡格数由 JBSigDualUnion 取最靠上的信号视图）。 */
+static void JBSigApplyDualContainer(UIView *dual,long long active,long long total) {
+ if(!dual || !dual.window) return;
+ JBSigKeysInit();
+ CGFloat W=dual.bounds.size.width,H=dual.bounds.size.height;
+ if(W<2.0 || H<2.0) return;
+
+ long long topA=active,topT=total;
+ CGRect unionRect=JBSigDualUnion(dual,&topA,&topT);
+ CGRect fitRect=(JBSigRectValid(unionRect)&&unionRect.size.width>2.0&&unionRect.size.height>2.0)
+                ?unionRect:dual.bounds;
+
+ int style=JBSigShape;
+ double sc=JBPixelScale();
+
+ /* 重绘签名：几何/格数/样式/缩放/模式变化才重建位图，避免 layout 高频重绘。 */
+ char sigBuf[192];
+ snprintf(sigBuf,sizeof(sigBuf),"%.2f,%.2f,%.2f,%.2f,%lld,%lld,%d,%.2f,%d",
+          fitRect.origin.x,fitRect.origin.y,fitRect.size.width,fitRect.size.height,
+          topA,topT,style,sc,JBSigMode);
+ NSString *sig=JBStr(sigBuf);
+ NSString *lastSig=objc_getAssociatedObject(dual,&JBSigDualSigKey);
+ BOOL same=(lastSig && [lastSig isEqualToString:sig]);
+
+ NSMutableDictionary *state=objc_getAssociatedObject(dual,&JBSigStateKey);
+ if(!state) {
+  state=[NSMutableDictionary dictionary];
+  state[JBSigSnapshotsKey]=[NSMapTable weakToStrongObjectsMapTable];
+  CALayer *container=[CALayer layer];
+  container.name=JBStr("JiboDualSignalIcon");
+  container.zPosition=10;
+  CALayer *scaleLayer=[CALayer layer];
+  scaleLayer.name=JBStr("JiboDualSignalScale");
+  [container addSublayer:scaleLayer];
+  [dual.layer addSublayer:container];
+  state[JBSigContainerKey]=container;
+  state[JBSigScaleKey]=scaleLayer;
+  objc_setAssociatedObject(dual,&JBSigStateKey,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ CALayer *container=state[JBSigContainerKey];
+ CALayer *scaleLayer=state[JBSigScaleKey];
+
+ /* 每次都先恢复再重新隐藏，保证系统重建的原生子层也被盖住（幂等）。 */
+ JBSigReveal(state);
+ NSMapTable *snap=state[JBSigSnapshotsKey];
+ [snap removeAllObjects];
+ [CATransaction begin];
+ [CATransaction setDisableActions:YES];
+ JBSigHideTree(dual.layer,container,snap);
+ state[JBSigSuppressedKey]=@YES;
+ container.hidden=NO;
+
+ if(!same) {
+  /* 宽度优先：combo 设计盒 120x112（宽高比 1.071），按信号区宽度定画布、
+   * 高度按同比例，内部 fmin fit 时恰好填满；垂直居中于实际子视图并集。
+   * 宽松上限防止异常几何压到相邻 WiFi/电池。 */
+  double frameW=JBSnap(fitRect.size.width*1.08,sc);
+  double frameH=JBSnap(frameW*(112.0/120.0),sc);
+  double capH=fmax(fitRect.size.height*2.4,dual.bounds.size.height*2.6);
+  if(frameH>capH) frameH=JBSnap(capH,sc);
+  double capW=fitRect.size.width*1.30;
+  if(frameW>capW) frameW=JBSnap(capW,sc);
+
+  container.anchorPoint=CGPointMake(0.5,0.5);
+  container.bounds=CGRectMake(0,0,frameW,frameH);
+  container.position=CGPointMake(CGRectGetMidX(fitRect),CGRectGetMidY(fitRect));
+  if(scaleLayer) {
+   scaleLayer.bounds=CGRectMake(0,0,frameW,frameH);
+   scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
+   CGFloat ss=(CGFloat)JBSigScale;
+   if(!(ss>0.0)||!isfinite((double)ss)) ss=1.0;
+   if(ss<0.8) ss=0.8;
+   if(ss>1.3) ss=1.3;
+   scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
+  }
+  CGImageRef img=JBSignalCreateDualImage(style,(int)topA,(int)topT,frameW,frameH,sc);
+  if(img && scaleLayer) {
+   scaleLayer.contents=(__bridge id)img;
+   scaleLayer.contentsScale=sc;
+   CGImageRelease(img);
+   objc_setAssociatedObject(dual,&JBSigDualSigKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
+   JBLog("dual combo cls=%s dualB=%.1fx%.1f fit=(%.1f,%.1f %.1fx%.1f) frame=%.1fx%.1f active=%lld/%lld style=%d scale=%.2f -> draw",
+         class_getName(dual.class),W,H,
+         fitRect.origin.x,fitRect.origin.y,fitRect.size.width,fitRect.size.height,
+         frameW,frameH,topA,topT,style,JBSigScale);
+  } else {
+   JBSigReveal(state); /* 出图失败：恢复原生，避免空白；不记录签名以便下次重试 */
+  }
+ }
+ /* 子树 dump 内部按结构签名去重；首次 / 子树重建 / 出图失败都能拿到真实几何。 */
+ JBSigDumpDualTree(dual);
+ [CATransaction commit];
+}
+
 static void JBSigApply(UIView *host) {
  if(![NSThread isMainThread]) return;
  JBSigKeysInit();
@@ -1115,6 +1332,7 @@ static void JBSigApply(UIView *host) {
  UIView *sigSV=host.superview;
  NSString *sigSVName=sigSV?NSStringFromClass(sigSV.class):JBStr("-");
  CGAffineTransform sigTF=host.layer.affineTransform;
+ UIView *sigDualBox=JBSigFindDualContainer(host);
  if(JBShouldLog([JBStr("sigenter/") stringByAppendingString:logName],12))
   JBLog("sig apply %s super=%s enabled=%d window=%d statusbar=%d sv=%s bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f",
         object_getClassName(host),sigSupName.UTF8String,JBSigEnabled,host.window!=nil,JBIsStatusBar(host),
@@ -1124,12 +1342,16 @@ static void JBSigApply(UIView *host) {
   if(JBShouldLog([JBStr("sigskip/") stringByAppendingString:logName],12))
    JBLog("sig skip %s reason=enabled/window/statusbar enabled=%d window=%d statusbar=%d",
          object_getClassName(host),JBSigEnabled,host.window!=nil,JBIsStatusBar(host));
-  JBSigRestore(host);return;
+  JBSigRestore(host);
+  if(sigDualBox) JBSigRestore(sigDualBox);
+  return;
  }
  if(![host respondsToSelector:JBSel("numberOfActiveBars")] ||
     ![host respondsToSelector:JBSel("numberOfBars")]) {
   JBLog("sig skip %s reason=no-bars-selector",object_getClassName(host));
-  JBSigRestore(host);return;
+  JBSigRestore(host);
+  if(sigDualBox) JBSigRestore(sigDualBox);
+  return;
  }
  long long active=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfActiveBars"));
  long long total=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfBars"));
@@ -1141,7 +1363,9 @@ static void JBSigApply(UIView *host) {
  if(hostW<2.0 || hostH<2.0) {
   if(JBShouldLog([JBStr("sigtiny/") stringByAppendingString:logName],12))
    JBLog("sig skip %s reason=tiny-bounds %.1fx%.1f",object_getClassName(host),hostW,hostH);
-  JBSigRestore(host);return;
+  JBSigRestore(host);
+  if(sigDualBox) JBSigRestore(sigDualBox);
+  return;
  }
  /* 有效高度：兼容 host.layer 被 affineTransform 缩放的情况（d 为 y 向缩放）。
   * 双卡状态栏主卡信号视图更高（约 16-22pt），副卡更矮（约 9-13pt）。
@@ -1157,6 +1381,13 @@ static void JBSigApply(UIView *host) {
  BOOL dual=autoDual;
  if(sigMode==0) dual=NO;
  else if(sigMode==1) dual=YES;
+ /* 真机双卡容器：非强制单卡时由容器统一画 combo（上主卡条/下副卡点），
+  * 内部 Small/Flat host 不再各自绘制，避免全 secondary + 父子重复；
+  * 强制单卡先清掉容器 combo，交回下面的逐 host/原生逻辑。 */
+ if(sigDualBox) {
+  if(sigMode==0) JBSigRestore(sigDualBox);
+  else { JBSigApplyDualContainer(sigDualBox,active,total); return; }
+ }
  BOOL secondary=NO;
  if(autoDual) {
   if(effH<13.5) secondary=YES;
