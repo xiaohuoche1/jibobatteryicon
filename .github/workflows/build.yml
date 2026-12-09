@@ -50,7 +50,10 @@ jobs:
 
   # 独立并行 job：在 macOS 上用原生 CoreGraphics/CoreText 把 25 款蜂窝徽章渲染成 PNG，
   # 出包前肉眼核对文字重影/描边/渐变。与 build job 互不影响，失败也不影响 deb 产物。
+  # 1.0.40 临时禁用：macOS 托管 runner 并发紧张时 render 先占槽，build 长时间排队/被取消；
+  # 本次 WiFi 出包让 build 独占 runner，出包后用 [skip ci] 提交恢复本 job。
   render:
+    if: ${{ false }}
     runs-on: macos-latest
     steps:
       - name: Checkout 源码
