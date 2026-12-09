@@ -100,7 +100,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯电池图标 0.3.0 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.33 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -977,6 +977,7 @@ static void JBSwap(Class cls,SEL sel,IMP replacement,_Atomic(IMP) *slot) {
 static BOOL JBSigEnabled=NO;
 static int JBSigShape=0;
 static double JBSigScale=1.0;  /* 1.0.33 同版本：信号整体缩放 0.80-1.30 */
+static int JBSigMode=-1;        /* 1.0.33 hub：-1 自动(按真机卡数)，0 强制单卡，1 强制双卡 */
 static CGFloat JBSigMaxEffH=0.0; /* 已见 host 的最大有效高度，用于主/副卡相对判定 */
 static NSHashTable<UIView *> *JBSigHosts;
 static char JBSigStateKey;
@@ -1149,18 +1150,33 @@ static void JBSigApply(UIView *host) {
  double effH=hostH*fabs(sigTF.d);
  if(effH>JBSigMaxEffH) JBSigMaxEffH=effH;
  NSUInteger hostCount=JBSigHosts?JBSigHosts.count:1;
- BOOL dual=(hostCount>=2);
+ /* SignalMode 手动选择直接决定状态栏渲染：-1 自动(按真机卡数/高度)，0 强制单卡，1 强制双卡。
+  * autoDual 始终反映真机宿主数，用于强制单卡时仍能识别并恢复副卡矮宿主。 */
+ int sigMode=JBSigMode;
+ BOOL autoDual=(hostCount>=2);
+ BOOL dual=autoDual;
+ if(sigMode==0) dual=NO;
+ else if(sigMode==1) dual=YES;
  BOOL secondary=NO;
- if(dual) {
+ if(autoDual) {
   if(effH<13.5) secondary=YES;
   else if(JBSigMaxEffH>0.0 && effH<JBSigMaxEffH*0.72) secondary=YES;
  }
+ /* 强制单卡：副卡宿主（矮 host）不画自定义层，恢复系统原生，避免出现两组皮肤 */
+ if(sigMode==0 && secondary) {
+  JBLog("sig force-single: restore secondary host effH=%.1f hosts=%lu",effH,(unsigned long)hostCount);
+  JBSigRestore(host);
+  return;
+ }
+ /* 强制双卡但本机只有一个信号宿主（单卡机）：在唯一 host 内画「上条下点」组合图模拟双卡 */
+ BOOL combo=(sigMode==1 && hostCount<2);
  int sigStyle=JBSigShape;
  if(JBShouldLog([JBStr("sigok/") stringByAppendingString:logName],12))
-  JBLog("sig apply %s super=%s active=%lld total=%lld bounds=%.1fx%.1f@(%.1f,%.1f) effH=%.1f tf=%.3f,%.3f hosts=%lu dual=%d role=%s style=%d scale=%.2f -> draw",
+  JBLog("sig apply %s super=%s active=%lld total=%lld bounds=%.1fx%.1f@(%.1f,%.1f) effH=%.1f tf=%.3f,%.3f hosts=%lu mode=%d autoDual=%d dual=%d role=%s combo=%d style=%d scale=%.2f -> draw",
         object_getClassName(host),sigSupName.UTF8String,active,total,hostW,hostH,
         host.bounds.origin.x,host.bounds.origin.y,effH,sigTF.a,sigTF.d,
-        (unsigned long)hostCount,(int)dual,secondary?"secondary":"primary",sigStyle,JBSigScale);
+        (unsigned long)hostCount,sigMode,(int)autoDual,(int)dual,
+        secondary?"secondary":"primary",(int)combo,sigStyle,JBSigScale);
 
  NSMutableDictionary *state=objc_getAssociatedObject(host,&JBSigStateKey);
  if(!state) {
@@ -1197,6 +1213,14 @@ static void JBSigApply(UIView *host) {
  double padY=secondary?hostH*0.05:hostH*0.16;
  double frameW=JBSnap(hostW+padX*2.0,sc);
  double frameH=JBSnap(hostH+padY*2.0,sc);
+ if(combo) {
+  /* 单卡机强制双卡：组合图设计盒 120x112，按宽度适配、高度按比例外扩，
+   * 最多到 hostH*2.6，避免过度溢出状态栏；真机若错位再按日志微调。 */
+  double comboH=frameW*(112.0/120.0);
+  double maxH=hostH*2.6;
+  if(comboH>maxH) comboH=maxH;
+  frameH=JBSnap(comboH,sc);
+ }
  container.anchorPoint=CGPointMake(0.5,0.5);
  container.bounds=CGRectMake(0,0,frameW,frameH);
  container.position=CGPointMake(CGRectGetMidX(host.bounds),CGRectGetMidY(host.bounds));
@@ -1209,10 +1233,12 @@ static void JBSigApply(UIView *host) {
   if(ss>1.3) ss=1.3;
   scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
  }
- /* 主卡画 4 格递增条；副卡画 4 个等大主题色点（双卡主题同款配色）。 */
- CGImageRef img=secondary
-   ? JBSignalCreateDotsImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
-   : JBSignalCreateImage(sigStyle,(int)active,(int)total,frameW,frameH,sc);
+ /* 单卡机强制双卡画「上条下点」组合图；真机双卡主卡画递增条、副卡画主题色点。 */
+ CGImageRef img=combo
+   ? JBSignalCreateDualImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
+   : (secondary
+      ? JBSignalCreateDotsImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
+      : JBSignalCreateImage(sigStyle,(int)active,(int)total,frameW,frameH,sc));
  if(img && scaleLayer) {
   scaleLayer.contents=(__bridge id)img;
   scaleLayer.contentsScale=sc;
@@ -1423,8 +1449,10 @@ static void JBReload(void) {
  if(!(JBSigScale>0.0)||!isfinite(JBSigScale)) JBSigScale=1.0;
  if(JBSigScale<0.8) JBSigScale=0.8;
  if(JBSigScale>1.3) JBSigScale=1.3;
- JBLog("reload signal enabled=%d shape=%d scale=%.2f",
-       (int)JBSigEnabled,JBSigShape,JBSigScale);
+ JBSigMode=JBIntPref("SignalMode",-1);
+ if(JBSigMode< -1 || JBSigMode>1) JBSigMode=-1;
+ JBLog("reload signal enabled=%d shape=%d scale=%.2f mode=%d",
+       (int)JBSigEnabled,JBSigShape,JBSigScale,JBSigMode);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
  if(JBSigHosts) {

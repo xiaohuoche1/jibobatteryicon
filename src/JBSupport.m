@@ -122,9 +122,27 @@ static void JBSWriteNumber(const char *key,double number) {
 - (id)title;
 - (const char *)UTF8String;
 @end
+/* 当前所在页：0=hub 分组主页，1=电池子页，2=信号子页。
+ * 子页内写偏好后只能 reloadData，不能 reloadSpecifiers（那会从主 plist 重载回 hub）。 */
+static int JBSCurrentPage=0;
 static void JBSReloadRows(id target) {
+ if(!target) return;
+ if(JBSCurrentPage!=0) {
+  id table=nil;
+  SEL tv=sel_registerName("tableView");
+  if([target respondsToSelector:tv]) table=((id(*)(id,SEL))objc_msgSend)(target,tv);
+  if(!table) {
+   SEL tb=sel_registerName("table");
+   if([target respondsToSelector:tb]) table=((id(*)(id,SEL))objc_msgSend)(target,tb);
+  }
+  if(table) {
+   SEL rd=sel_registerName("reloadData");
+   if([table respondsToSelector:rd]) ((void(*)(id,SEL))objc_msgSend)(table,rd);
+  }
+  return;
+ }
  SEL reload=sel_registerName("reloadSpecifiers");
- if(!target || !reload) return;
+ if(!reload) return;
  if([target respondsToSelector:reload]) [target reloadSpecifiers];
 }
 static void JBSWriteInt(const char *key,int value) {
@@ -195,7 +213,10 @@ static BOOL JBSIsOurPage(id self) {
  if(!stringClass || ![title isKindOfClass:stringClass]) return NO;
  const char *text=[title UTF8String];
  if(!text) return NO;
- static const char *titles[]={"季伯电池图标","图标形状","填充颜色","描边粗细","弹窗停留时长"};
+ /* 1.0.33 hub 重构：主名「季伯状态栏」，子页标题「电池图标」「信号图标」；
+  * 保留旧名「季伯电池图标」与历史子页名兼容，避免白名单漏匹配。 */
+ static const char *titles[]={"季伯状态栏","季伯电池图标","电池图标","信号图标",
+                              "图标形状","填充颜色","描边粗细","弹窗停留时长"};
  for(unsigned i=0;i<sizeof(titles)/sizeof(titles[0]);i++)
   if(strcmp(text,titles[i])==0) return YES;
  return NO;
@@ -207,10 +228,21 @@ static void JBSWillAppear(id self,SEL command,BOOL animated) {
  if(JBSIsOurPage(self)) {
   JBSController=self;
   notify_post(JBSChangedNote);
-  /* 从选项页返回时刷新一次，让链接行右边的当前值跟着更新 */
-  JBSReloadRows(self);
+  /* 同一 controller 内 setSpecifiers 切子页不触发 viewWillAppear；这里只在页面真正
+   * 重新出现（首次进入 / 后台返回 / 系统重建）时触发。若静态页号停在子页而 controller
+   * 已被系统重建为 hub，统一回 hub，避免页号与实际 specifiers 不一致。 */
+  if(JBSCurrentPage!=0) {
+   JBSCurrentPage=0;
+   SEL reload=sel_registerName("reloadSpecifiers");
+   if([self respondsToSelector:reload]) [self reloadSpecifiers];
+   [self setTitle:[NSString stringWithUTF8String:"季伯状态栏"]];
+   JBSLog("page appear -> reset to hub");
+  } else {
+   /* 从选项页返回时刷新一次，让链接行右边的当前值跟着更新 */
+   JBSReloadRows(self);
+  }
   JBSQueueSweep(self);
-  JBSLog("page appear -> notify+reload");
+  JBSLog("page appear -> notify+reload page=%d",JBSCurrentPage);
  }
 }
 static void JBSInstallSwizzle(Class cls) {
@@ -337,6 +369,102 @@ void JBBridgeLog(const char *fmt, ...) {
 }
 
 void *JBBridgeControllerRaw(void) { return (__bridge void *)JBSController; }
+
+/* ---- 1.0.33 hub 分组主页 / 电池·信号子页切换 -----------------------------
+ * 同一个 PSListController 内用 setSpecifiers: 换页，不 push 新控制器
+ * （PSListItemsController 在 iOS16.5 真机整页空白的历史死路）。
+ * 主方案：从 Resources.bundle 加载标准 PreferenceSpecifiers 子 plist；
+ * 兜底：读主 plist 额外的 batteryItems/signalItems，用 PSSpecifier
+ * specifierWithDictionary: 转换并把 target 设回 controller。 */
+static const char *JBSPrefsDirs[2] = {
+ "/var/jb/Library/PreferenceLoader/Preferences",
+ "/Library/PreferenceLoader/Preferences"
+};
+static const char *JBSBundles[2] = {
+ "/var/jb/Library/MobileSubstrate/DynamicLibraries/JiboBatteryIconResources.bundle",
+ "/Library/MobileSubstrate/DynamicLibraries/JiboBatteryIconResources.bundle"
+};
+static NSString *JBSFirstPath(const char *const *cands,int n) {
+ for(int i=0;i<n;i++) if(access(cands[i],F_OK)==0)
+  return [NSString stringWithUTF8String:cands[i]];
+ return nil;
+}
+void JBSSwitchPage(int page) {
+ __unsafe_unretained id controller=JBSController;
+ if(!controller) { JBSLog("switch page %d: no controller",page); return; }
+ if(page==0) {
+  JBSCurrentPage=0;
+  SEL reload=sel_registerName("reloadSpecifiers");
+  if([controller respondsToSelector:reload])
+   ((void(*)(id,SEL))objc_msgSend)(controller,reload);
+  SEL setTitle=sel_registerName("setTitle:");
+  if([controller respondsToSelector:setTitle])
+   ((void(*)(id,SEL,id))objc_msgSend)(controller,setTitle,[NSString stringWithUTF8String:"季伯状态栏"]);
+  JBSLog("switch -> hub");
+  return;
+ }
+ const char *subName=(page==1)?"JiboBatteryIconBattery":"JiboBatteryIconSignal";
+ const char *title=(page==1)?"电池图标":"信号图标";
+ NSArray *specs=nil;
+ /* 主方案：Resources.bundle 里的标准 PreferenceSpecifiers 子 plist */
+ NSString *bundlePath=JBSFirstPath(JBSBundles,2);
+ if(bundlePath) {
+  NSBundle *bundle=[NSBundle bundleWithPath:bundlePath];
+  if(bundle) {
+   SEL load=sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
+   if([controller respondsToSelector:load]) {
+    NSString *name=[NSString stringWithUTF8String:subName];
+    specs=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,bundle);
+   }
+  }
+ }
+ /* 兜底：主 plist 额外 key + PSSpecifier specifierWithDictionary: */
+ if(!specs || specs.count==0) {
+  NSString *prefsDir=JBSFirstPath(JBSPrefsDirs,2);
+  if(prefsDir) {
+   NSString *mainPath=[prefsDir stringByAppendingPathComponent:@"JiboBatteryIcon.plist"];
+   NSDictionary *root=[NSDictionary dictionaryWithContentsOfFile:mainPath];
+   NSString *key=[NSString stringWithUTF8String:(page==1?"batteryItems":"signalItems")];
+   id rawDicts=root?[root objectForKey:key]:nil;
+   NSArray *dicts=([rawDicts isKindOfClass:[NSArray class]])?rawDicts:nil;
+   Class ps=objc_getClass("PSSpecifier");
+   SEL conv=sel_registerName("specifierWithDictionary:");
+   if(dicts && ps && [ps respondsToSelector:conv]) {
+    NSMutableArray *out=[NSMutableArray arrayWithCapacity:dicts.count];
+    SEL setTarget=sel_registerName("setTarget:");
+    for(NSDictionary *dict in dicts) {
+     id spec=((id(*)(id,SEL,id))objc_msgSend)(ps,conv,dict);
+     if(spec) {
+      if([spec respondsToSelector:setTarget])
+       ((void(*)(id,SEL,id))objc_msgSend)(spec,setTarget,controller);
+      [out addObject:spec];
+     }
+    }
+    if(out.count>0) specs=out;
+   }
+  }
+ }
+ if(!specs || specs.count==0) { JBSLog("switch page %d FAILED: no specs",page); return; }
+ JBSCurrentPage=page;
+ SEL setSpecs=sel_registerName("setSpecifiers:");
+ if([controller respondsToSelector:setSpecs])
+  ((void(*)(id,SEL,id))objc_msgSend)(controller,setSpecs,specs);
+ SEL setTitle=sel_registerName("setTitle:");
+ if([controller respondsToSelector:setTitle])
+  ((void(*)(id,SEL,id))objc_msgSend)(controller,setTitle,[NSString stringWithUTF8String:title]);
+ id table=nil;
+ SEL tv=sel_registerName("tableView");
+ if([controller respondsToSelector:tv]) table=((id(*)(id,SEL))objc_msgSend)(controller,tv);
+ if(!table) {
+  SEL tb=sel_registerName("table");
+  if([controller respondsToSelector:tb]) table=((id(*)(id,SEL))objc_msgSend)(controller,tb);
+ }
+ if(table) {
+  SEL rd=sel_registerName("reloadData");
+  if([table respondsToSelector:rd]) ((void(*)(id,SEL))objc_msgSend)(table,rd);
+ }
+ JBSLog("switch -> page %d specs=%lu",page,(unsigned long)specs.count);
+}
 
 int JBBridgeReadInt(const char *key, int fallback) {
  if(!key || !*key) return fallback;

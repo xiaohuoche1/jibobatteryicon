@@ -16,6 +16,10 @@ void JBBridgeSync(void);
 void *JBBridgeControllerRaw(void);
 void JBBridgeLog(const char *fmt, ...);
 
+/* hub 分组主页 / 电池·信号子页切换（同一 PSListController 内换 specifiers）。
+ * page: 0=分组主页, 1=电池图标, 2=信号图标；3/4=WiFi/蜂窝（后期，当前不切换）。 */
+void JBSSwitchPage(int page);
+
 #ifdef __cplusplus
 }
 #endif

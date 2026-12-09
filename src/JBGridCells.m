@@ -922,9 +922,205 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     }
 }
 
-/* 唯一主题 cell：单卡/双卡形态由顶部「单卡｜双卡」切换器（SignalMode）决定，
- * 主题仍共用 SignalShape；状态栏按真机卡数自动渲染，与该预览切换无关。 */
+/* 唯一主题 cell：单卡/双卡预览形态由顶部「单卡｜双卡」切换器（SignalMode）决定，
+ * 主题共用同一个 SignalShape（全局一个蓝勾）；SignalMode 同时由 SB 侧读取并直接
+ * 控制状态栏渲染（0 强制单卡 / 1 强制双卡 / -1 按真机卡数自动）。 */
 static void JBBuildSignalCard(id cell) { JBBuildSignalRow(cell, JBSignalMode() == 1); }
+
+/* ---------------- hub 分组主页：2×2 入口卡片 + 子页返回行 ---------------- */
+
+#define JB_HUB_GAP 12.0
+#define JB_HUB_PAD 14.0
+
+static CGRect JBHubCardFrame(CGSize size, int index) {
+    int col = index % 2;
+    int row = index / 2;
+    CGFloat w = (size.width - JB_HUB_PAD * 2.0 - JB_HUB_GAP) / 2.0;
+    CGFloat h = (size.height - JB_HUB_PAD * 2.0 - JB_HUB_GAP) / 2.0;
+    CGFloat x = JB_HUB_PAD + (CGFloat)col * (w + JB_HUB_GAP);
+    CGFloat y = JB_HUB_PAD + (CGFloat)row * (h + JB_HUB_GAP);
+    return CGRectMake(x, y, w, h);
+}
+
+static const char *JB_HUB_NAME[4] = {"电池图标", "信号图标", "WiFi 图标", "蜂窝图标"};
+static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "25 款主题 · 单双卡", "即将推出", "即将推出"};
+static const int JB_HUB_AVAIL[4]  = {1, 1, 0, 0};
+/* 图标底色（饱和）RGB；不可用项统一灰 */
+static const double JB_HUB_ICON_RGB[4][3] = {
+    {0.180, 0.810, 0.340},
+    {0.420, 0.360, 0.980},
+    {0.000, 0.478, 1.000},
+    {0.560, 0.580, 0.620}
+};
+
+/* 在 side×side 位图上画白色 glyph（电池/信号条/WiFi/SIM），返回 UIImage。
+ * 所有圆角半径都 clamp 到短边一半以内，避免 CGPathAddRoundedRect 断言。 */
+static UIImage *JBHubGlyphImage(int index, CGFloat side, double scale) {
+    if (side <= 1.0) return nil;
+    if (scale <= 0.0) scale = 2.0;
+    size_t px = (size_t)ceil(side * scale);
+    if (px < 4) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, px, px, 8, 0, cs, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextScaleCTM(ctx, scale, scale);
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextSetLineWidth(ctx, side * 0.075);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    const CGFloat PI = 3.14159265358979323846;
+    CGFloat s = side;
+
+    if (index == 0) {
+        /* 电池：描边外壳 + 右侧凸耳 + 内部电量 */
+        CGRect body = CGRectMake(s*0.10, s*0.30, s*0.66, s*0.40);
+        CGFloat br = MIN(s*0.09, MIN(body.size.width, body.size.height)*0.5);
+        CGPathRef p = CGPathCreateWithRoundedRect(body, br, br, NULL);
+        CGContextAddPath(ctx, p); CGContextStrokePath(ctx); CGPathRelease(p);
+        CGRect tip = CGRectMake(s*0.79, s*0.42, s*0.07, s*0.16);
+        CGFloat tr = MIN(s*0.025, MIN(tip.size.width, tip.size.height)*0.5);
+        CGPathRef t = CGPathCreateWithRoundedRect(tip, tr, tr, NULL);
+        CGContextAddPath(ctx, t); CGContextFillPath(ctx); CGPathRelease(t);
+        CGRect fill = CGRectMake(s*0.165, s*0.365, s*0.44, s*0.27);
+        CGFloat fr = MIN(s*0.045, MIN(fill.size.width, fill.size.height)*0.5);
+        CGPathRef f = CGPathCreateWithRoundedRect(fill, fr, fr, NULL);
+        CGContextAddPath(ctx, f); CGContextFillPath(ctx); CGPathRelease(f);
+    } else if (index == 1) {
+        /* 信号：4 根递增圆角竖条，底部对齐 */
+        int n = 4;
+        CGFloat bw = s*0.105, gap = s*0.055;
+        CGFloat totalW = n*bw + (n-1)*gap;
+        CGFloat x0 = (s-totalW)*0.5;
+        CGFloat baseY = s*0.74;
+        CGFloat hs[4] = {s*0.20, s*0.32, s*0.44, s*0.56};
+        for (int i = 0; i < n; i++) {
+            CGRect b = CGRectMake(x0 + i*(bw+gap), baseY-hs[i], bw, hs[i]);
+            CGFloat rr = MIN(bw*0.5, MIN(b.size.width, b.size.height)*0.5);
+            CGPathRef q = CGPathCreateWithRoundedRect(b, rr, rr, NULL);
+            CGContextAddPath(ctx, q); CGContextFillPath(ctx); CGPathRelease(q);
+        }
+    } else if (index == 2) {
+        /* WiFi：3 道上凸圆弧 + 底部圆点（CG 坐标原点在左下） */
+        CGFloat cx = s*0.5, cy = s*0.20;
+        CGFloat rs[3] = {s*0.16, s*0.30, s*0.44};
+        for (int i = 0; i < 3; i++) {
+            CGContextAddArc(ctx, cx, cy, rs[i], PI*0.25, PI*0.75, 0);
+            CGContextStrokePath(ctx);
+        }
+        CGFloat dr = s*0.055;
+        CGContextFillEllipseInRect(ctx, CGRectMake(cx-dr, cy-dr, dr*2, dr*2));
+    } else {
+        /* 蜂窝/SIM：描边卡 + 芯片 + 横线 */
+        CGRect card = CGRectMake(s*0.20, s*0.16, s*0.60, s*0.68);
+        CGFloat cr = MIN(s*0.10, MIN(card.size.width, card.size.height)*0.5);
+        CGPathRef p = CGPathCreateWithRoundedRect(card, cr, cr, NULL);
+        CGContextAddPath(ctx, p); CGContextStrokePath(ctx); CGPathRelease(p);
+        CGRect chip = CGRectMake(s*0.36, s*0.40, s*0.28, s*0.22);
+        CGFloat chr = MIN(s*0.035, MIN(chip.size.width, chip.size.height)*0.5);
+        CGPathRef c = CGPathCreateWithRoundedRect(chip, chr, chr, NULL);
+        CGContextAddPath(ctx, c); CGContextFillPath(ctx); CGPathRelease(c);
+        CGContextMoveToPoint(ctx, s*0.42, s*0.51);
+        CGContextAddLineToPoint(ctx, s*0.58, s*0.51);
+        CGContextStrokePath(ctx);
+    }
+
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    UIImage *ui = nil;
+    if (img) {
+        ui = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+            (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), img);
+        CGImageRelease(img);
+    }
+    return ui;
+}
+
+static void JBBuildHub(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    double scale = 2.0;
+    id screen = JBSend0(JBC("UIScreen"), "mainScreen");
+    if (screen) {
+        double sc = ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale"));
+        if (sc > 0.0) scale = sc;
+    }
+    for (int i = 0; i < 4; i++) {
+        CGRect f = JBHubCardFrame(size, i);
+        BOOL avail = JB_HUB_AVAIL[i] != 0;
+        id card = JBViewNew("UIView", f);
+        if (!card) continue;
+        if (avail) {
+            JBSendV1(card, "setBackgroundColor:",
+                     JBColorRGBA(JB_HUB_ICON_RGB[i][0], JB_HUB_ICON_RGB[i][1], JB_HUB_ICON_RGB[i][2], 0.10));
+        } else {
+            JBSendV1(card, "setBackgroundColor:", JBColorWhite(0.955, 1.0));
+        }
+        JBSendD(JBSend0(card, "layer"), "setCornerRadius:", 16.0);
+        JBSendV1(content, "addSubview:", card);
+
+        /* 彩色图标底 + 白色 glyph */
+        CGFloat iconSide = 50.0;
+        id iconBg = JBViewNew("UIView", CGRectMake(14, 14, iconSide, iconSide));
+        if (iconBg) {
+            if (avail)
+                JBSendV1(iconBg, "setBackgroundColor:",
+                         JBColorRGBA(JB_HUB_ICON_RGB[i][0], JB_HUB_ICON_RGB[i][1], JB_HUB_ICON_RGB[i][2], 1.0));
+            else
+                JBSendV1(iconBg, "setBackgroundColor:", JBColorWhite(0.78, 1.0));
+            JBSendD(JBSend0(iconBg, "layer"), "setCornerRadius:", 13.0);
+            JBSendV1(card, "addSubview:", iconBg);
+            UIImage *glyph = JBHubGlyphImage(i, iconSide, scale);
+            if (glyph) {
+                id iv = JBViewNew("UIImageView",
+                                  CGRectMake(iconSide*0.18, iconSide*0.18, iconSide*0.64, iconSide*0.64));
+                if (iv) {
+                    JBSendV1(iv, "setImage:", glyph);
+                    JBSendV1(iconBg, "addSubview:", iv);
+                }
+            }
+        }
+
+        id name = JBLabel(JB_HUB_NAME[i], 16.5,
+                          avail ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.45, 1.0), YES, 0);
+        if (name) {
+            JBSetFrame(name, CGRectMake(14, 74, f.size.width - 28, 22));
+            JBSendV1(card, "addSubview:", name);
+        }
+        id sub = JBLabel(JB_HUB_SUB[i], 11.5,
+                         avail ? JBColorWhite(0.42, 1.0) : JBColorWhite(0.55, 1.0), NO, 0);
+        if (sub) {
+            JBSetFrame(sub, CGRectMake(14, 98, f.size.width - 28, 16));
+            JBSendV1(card, "addSubview:", sub);
+        }
+        if (avail) {
+            id chev = JBLabel("\xE2\x80\xBA", 22.0, JBColorWhite(0.60, 1.0), NO, 1); /* › */
+            if (chev) {
+                JBSetFrame(chev, CGRectMake(f.size.width - 36, 8, 26, 26));
+                JBSendV1(card, "addSubview:", chev);
+            }
+        } else {
+            id tag = JBLabel("即将推出", 10.0, JBColorWhite(0.55, 1.0), NO, 1);
+            if (tag) {
+                JBSetFrame(tag, CGRectMake(f.size.width - 80, 18, 66, 18));
+                JBSendV1(card, "addSubview:", tag);
+            }
+        }
+    }
+}
+
+static void JBBuildBack(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    id label = JBLabel("\xE2\x80\xB9  返回分组", 17.0, JBAccentBlue(), NO, 0); /* ‹ 返回分组 */
+    if (label) {
+        JBSetFrame(label, CGRectMake(16, 0, size.width - 32, size.height));
+        JBSendV1(content, "addSubview:", label);
+    }
+}
 
 /* ---------------- 胶囊单选题（转圈时机 / 转动方式） ---------------- */
 
@@ -1027,6 +1223,23 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     if (!kind) return;
     CGSize size = JBContentSize(cell);
 
+    if (JBEq(kind, "hub")) {
+        for (int i = 0; i < 4; i++) {
+            CGRect f = JBHubCardFrame(size, i);
+            if (!CGRectContainsPoint(CGRectInset(f, -8, -8), p)) continue;
+            if (i == 0) { JBBridgeLog("hub tap battery -> page1"); JBSSwitchPage(1); return; }
+            if (i == 1) { JBBridgeLog("hub tap signal -> page2"); JBSSwitchPage(2); return; }
+            JBBridgeLog("hub tap entry %d coming soon", i);
+            return;
+        }
+        return;
+    }
+    if (JBEq(kind, "back")) {
+        JBBridgeLog("back to hub");
+        JBSSwitchPage(0);
+        return;
+    }
+
     if (JBEq(kind, "shape")) {
         for (int i = 0; i < JB_SHAPE_GROUPS; i++) {
             if (!CGRectContainsPoint(CGRectInset(JBTabRect(size, i), -3, -3), p)) continue;
@@ -1053,8 +1266,8 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "signalMode")) {
-        /* 单卡/双卡二选一切换：一次只显示一排，写 SignalMode 后重建主题 cell。
-         * 切换只影响设置页预览；状态栏仍按真机卡数自动出条/副点。 */
+        /* 单卡/双卡手动互斥单选：全局只有一个蓝勾，写 SignalMode 后重建主题 cell，
+         * 并经 JBBridgeCommit 发通知，让 SB 侧立即按所选模式渲染状态栏。 */
         for (int i = 0; i < 2; i++) {
             if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 2), -4, -8), p)) continue;
             JBBridgeWriteInt("SignalMode", i);
@@ -1159,7 +1372,9 @@ static void JBRebuild(id cell) {
     }
     if (!kind) return;
 
-    if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
+    if (JBEq(kind, "hub")) JBBuildHub(cell);
+    else if (JBEq(kind, "back")) JBBuildBack(cell);
+    else if (JBEq(kind, "shape")) JBBuildShapeCard(cell);
     else if (JBEq(kind, "signalMode")) JBBuildPills(cell, "signalMode");
     else if (JBEq(kind, "signal")) JBBuildSignalCard(cell);
     else if (JBEq(kind, "color")) JBBuildChips(cell);
@@ -1229,6 +1444,10 @@ void JBAttachGrid(id cell) {
     if (!cell) return;
     const char *kind = JBKind(cell);
     if (!kind) return;
+
+    /* hub/back 是纯手势自定义行，关掉系统选中灰底，避免点卡片时整行闪灰 */
+    if (JBEq(kind, "hub") || JBEq(kind, "back"))
+        JBSendI(cell, "setSelectionStyle:", 0 /* UITableViewCellSelectionStyleNone */);
 
     if (JBEq(kind, "signal")) JBSigCellRegister(cell);
 
