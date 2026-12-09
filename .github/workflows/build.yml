@@ -12,7 +12,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # 临时：macos-latest 高峰排队约 15 分钟仍分不到 runner 被取消，改用固定 macos-14 镜像池调度；出包后恢复 macos-latest
+    runs-on: macos-14
     steps:
       - name: Checkout 源码
         uses: actions/checkout@v4
