@@ -106,7 +106,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.39 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.33 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -1844,7 +1844,7 @@ static NSString *JBCellNormalize(NSString *raw) {
  return nil;
 }
 
-/* 1.0.39 角色判断：网络类型专用容器（徽章整体）/ 通用状态文字 label（兜底）。
+/* 1.0.33 角色判断：网络类型专用容器（徽章整体）/ 通用状态文字 label（兜底）。
  * 旧 _UIStatusBar 与 iOS17 STUIStatusBar 两套平行类树都覆盖。 */
 static BOOL JBCellIsNetworkContainer(UIView *v) {
  if(!v) return NO;
@@ -2154,7 +2154,7 @@ static IMP const JBCellLayoutImp[JB_CELL_HOOK_MAX]={(IMP)JBCellLayout0,(IMP)JBCe
 static IMP const JBCellWindowImp[JB_CELL_HOOK_MAX]={(IMP)JBCellWindow0,(IMP)JBCellWindow1,(IMP)JBCellWindow2,(IMP)JBCellWindow3};
 
 static void JBCellInstall(void) {
- /* 1.0.39：补 iOS17 ST 平行类树。真机 15pm/17.1 日志证实状态栏实际使用
+ /* 1.0.33：补 iOS17 ST 平行类树。真机 15pm/17.1 日志证实状态栏实际使用
   * STUIStatusBarCellularNetworkTypeView（网络类型容器，UIView 子类，无 text 方法，
   * 内部递归读 STUIStatusBarStringView 的 5G/4G/LTE）与 STUIStatusBarStringView
   * （UILabel 子类）；旧 _UIStatusBar 两类虽 hook 成功但在 iOS17 不触发 layout，
