@@ -106,7 +106,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.33 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.39 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -1844,6 +1844,33 @@ static NSString *JBCellNormalize(NSString *raw) {
  return nil;
 }
 
+/* 1.0.39 角色判断：网络类型专用容器（徽章整体）/ 通用状态文字 label（兜底）。
+ * 旧 _UIStatusBar 与 iOS17 STUIStatusBar 两套平行类树都覆盖。 */
+static BOOL JBCellIsNetworkContainer(UIView *v) {
+ if(!v) return NO;
+ const char *n=object_getClassName(v);
+ return n && strstr(n,"CellularNetworkTypeView")!=NULL;
+}
+static BOOL JBCellIsStatusStringView(UIView *v) {
+ if(!v) return NO;
+ const char *n=object_getClassName(v);
+ return n && strstr(n,"StatusBarStringView")!=NULL;
+}
+/* 通用文字 label 的祖先链上若已有网络类型专用容器，说明容器会统一绘制徽章，
+ * 文字 host 必须跳过，避免容器 + 内部文字各画一个造成重影。父子 / 兄弟两种层级
+ * 都兼容：若文字与容器是兄弟（文字挂在 ForegroundView 下），则无容器祖先，
+ * 文字 label 走兜底自绘；若文字在容器子树内，容器递归读文本并统一绘制。 */
+static BOOL JBCellHasNetworkContainerAncestor(UIView *v) {
+ UIView *p=v.superview;
+ int guard=0;
+ while(p && guard<12) {
+  if(JBCellIsNetworkContainer(p)) return YES;
+  p=p.superview;
+  guard++;
+ }
+ return NO;
+}
+
 /* 递归隐藏 host 上除我们 container 外的所有原生子层，快照 opacity 供恢复。 */
 static void JBCellHideTree(CALayer *layer,CALayer *container,NSMapTable *snap) {
  for(CALayer *sub in layer.sublayers) {
@@ -1982,6 +2009,14 @@ static void JBCellApply(UIView *host) {
   JBCellRestore(host);
   return;
  }
+ /* 父子去重：通用文字 label 位于专用网络类型容器内时由容器统一绘制，跳过文字 host，
+  * 防止容器与内部文字叠加出双徽章；无容器祖先的通用文字（旧系统 / 兄弟层级）仍自绘。 */
+ if(JBCellIsStatusStringView(host) && JBCellHasNetworkContainerAncestor(host)) {
+  if(JBShouldLog([JBStr("cellparent/") stringByAppendingString:logName],12))
+   JBLog("cell skip %s reason=inside-network-container",object_getClassName(host));
+  JBCellRestore(host);
+  return;
+ }
  /* 可见性 / 尺寸守卫：隐藏、透明、异常尺寸不画，避免过渡态 / 离屏残留 */
  double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
  if(host.hidden || host.alpha<0.05 || hostW<2.0 || hostH<2.0 || hostW>90.0 || hostH>40.0) {
@@ -2095,7 +2130,8 @@ static void JBCellApply(UIView *host) {
 }
 
 typedef struct {Class cls; _Atomic(IMP) layout,window;} JBCellHook;
-static JBCellHook JBCellHooks[2];
+#define JB_CELL_HOOK_MAX 4
+static JBCellHook JBCellHooks[JB_CELL_HOOK_MAX];
 
 static void JBCellRunVoid(UIView *s,SEL c,_Atomic(IMP)*slot) {
  IMP original=atomic_load_explicit(slot,memory_order_acquire);
@@ -2106,17 +2142,35 @@ static void JBCellRunVoid(UIView *s,SEL c,_Atomic(IMP)*slot) {
 }
 static void JBCellLayout0(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[0].layout);}
 static void JBCellLayout1(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[1].layout);}
+static void JBCellLayout2(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[2].layout);}
+static void JBCellLayout3(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[3].layout);}
 static void JBCellWindow0(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[0].window);}
 static void JBCellWindow1(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[1].window);}
+static void JBCellWindow2(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[2].window);}
+static void JBCellWindow3(UIView *s,SEL c){JBCellRunVoid(s,c,&JBCellHooks[3].window);}
+/* 每槽独立 trampoline（固定取本槽 original），与信号 ST hook 同一已验证范式，
+ * 避免继承链上按 self 反查槽位形成递归。 */
+static IMP const JBCellLayoutImp[JB_CELL_HOOK_MAX]={(IMP)JBCellLayout0,(IMP)JBCellLayout1,(IMP)JBCellLayout2,(IMP)JBCellLayout3};
+static IMP const JBCellWindowImp[JB_CELL_HOOK_MAX]={(IMP)JBCellWindow0,(IMP)JBCellWindow1,(IMP)JBCellWindow2,(IMP)JBCellWindow3};
 
 static void JBCellInstall(void) {
- const char *names[]={"_UIStatusBarCellularNetworkTypeView","_UIStatusBarStringView"};
- for(unsigned i=0;i<2;i++) {
+ /* 1.0.39：补 iOS17 ST 平行类树。真机 15pm/17.1 日志证实状态栏实际使用
+  * STUIStatusBarCellularNetworkTypeView（网络类型容器，UIView 子类，无 text 方法，
+  * 内部递归读 STUIStatusBarStringView 的 5G/4G/LTE）与 STUIStatusBarStringView
+  * （UILabel 子类）；旧 _UIStatusBar 两类虽 hook 成功但在 iOS17 不触发 layout，
+  * 导致 JBCellHosts 恒 0、蜂窝不显示。4 类两两无继承，各自独立槽位。 */
+ static const char *names[]={
+  "_UIStatusBarCellularNetworkTypeView",
+  "_UIStatusBarStringView",
+  "STUIStatusBarCellularNetworkTypeView",
+  "STUIStatusBarStringView"
+ };
+ for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
   if(JBCellHooks[i].cls) continue;
   Class cls=objc_getClass(names[i]);
   if(!cls || ![cls isSubclassOfClass:UIView.class]) {JBLog("cell install: candidate %s missing",names[i]);continue;}
   BOOL related=NO;
-  for(unsigned j=0;j<2;j++) if(JBCellHooks[j].cls &&
+  for(unsigned j=0;j<JB_CELL_HOOK_MAX;j++) if(JBCellHooks[j].cls &&
       ([cls isSubclassOfClass:JBCellHooks[j].cls] || [JBCellHooks[j].cls isSubclassOfClass:cls])) related=YES;
   if(related) {JBLog("cell install: %s related to hooked, skip",names[i]);continue;}
   if(!JBSignature(cls,@selector(layoutSubviews),"v",NULL) ||
@@ -2128,8 +2182,8 @@ static void JBCellInstall(void) {
   }
   JBCellHooks[i].cls=cls;
   JBLog("cell install: hooked %s",names[i]);
-  JBSwap(cls,@selector(layoutSubviews),i?(IMP)JBCellLayout1:(IMP)JBCellLayout0,&JBCellHooks[i].layout);
-  JBSwap(cls,@selector(didMoveToWindow),i?(IMP)JBCellWindow1:(IMP)JBCellWindow0,&JBCellHooks[i].window);
+  JBSwap(cls,@selector(layoutSubviews),JBCellLayoutImp[i],&JBCellHooks[i].layout);
+  JBSwap(cls,@selector(didMoveToWindow),JBCellWindowImp[i],&JBCellHooks[i].window);
  }
 }
 
