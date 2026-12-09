@@ -25,6 +25,8 @@ static void JBSQueueSweep(id controller);
 #include <time.h>
 #include <unistd.h>
 #include <string.h>
+#include <dlfcn.h>
+#include <stdint.h>
 
 static const char JBSLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
 static const char JBSQQNote[]="local.jibo.batteryicon/qq";
@@ -380,6 +382,19 @@ void JBSSetControllerRaw(void *controller) {
  if(JBSIsOurPage(c)) JBSController=c;
 }
 
+/* 1.0.33 第二轮点击修复（真机日志定位）：roothide 的 Preferences 进程里写死的
+ * /var/jb、/Library 候选路径 access 全部失败（roothide 重定向 + 进程沙盒视图），
+ * 但本 dylib 已被 dyld 加载运行。用 dladdr 取本镜像真实加载路径；Resources.bundle
+ * 与本 dylib 在 deb 内同目录（DynamicLibraries/），据此推导，rootless/roothide/任意
+ * jbroot 都适配。仅在点击换页时调用（此时 ObjC runtime 已就绪，constructor 内不用）。 */
+static NSString *JBSDylibPath(void) {
+ Dl_info info;
+ memset(&info,0,sizeof(info));
+ if(dladdr((void *)(uintptr_t)JBSSwitchPage,&info) && info.dli_fname)
+  return [NSString stringWithUTF8String:info.dli_fname];
+ return nil;
+}
+
 /* ---- 1.0.33 hub 分组主页 / 电池·信号子页切换 -----------------------------
  * 同一个 PSListController 内用 setSpecifiers: 换页，不 push 新控制器
  * （PSListItemsController 在 iOS16.5 真机整页空白的历史死路）。
@@ -394,10 +409,34 @@ static const char *JBSBundles[2] = {
  "/var/jb/Library/MobileSubstrate/DynamicLibraries/JiboBatteryIconResources.bundle",
  "/Library/MobileSubstrate/DynamicLibraries/JiboBatteryIconResources.bundle"
 };
-static NSString *JBSFirstPath(const char *const *cands,int n) {
- for(int i=0;i<n;i++) if(access(cands[i],F_OK)==0)
-  return [NSString stringWithUTF8String:cands[i]];
- return nil;
+/* 候选去重保序：dladdr 推导的同目录路径优先，写死路径兜底。 */
+static NSArray *JBSUniqPaths(NSMutableArray *raw) {
+ NSMutableArray *out=[NSMutableArray arrayWithCapacity:raw.count];
+ for(NSString *p in raw) if(p && ![out containsObject:p]) [out addObject:p];
+ return out;
+}
+static NSArray *JBSBundleCandidates(void) {
+ NSMutableArray *raw=[NSMutableArray array];
+ NSString *dylib=JBSDylibPath();
+ if(dylib) {
+  NSString *dir=[dylib stringByDeletingLastPathComponent];
+  [raw addObject:[dir stringByAppendingPathComponent:@"JiboBatteryIconResources.bundle"]];
+ }
+ for(int i=0;i<2;i++) [raw addObject:[NSString stringWithUTF8String:JBSBundles[i]]];
+ return JBSUniqPaths(raw);
+}
+static NSArray *JBSPrefsDirCandidates(void) {
+ NSMutableArray *raw=[NSMutableArray array];
+ NSString *dylib=JBSDylibPath();
+ if(dylib) {
+  NSString *dir=[dylib stringByDeletingLastPathComponent];
+  /* dylib: <root>/Library/MobileSubstrate/DynamicLibraries/x.dylib；
+   * 主 plist: <root>/Library/PreferenceLoader/Preferences/，上两级再进 Preferences。 */
+  NSString *p=[[dir stringByAppendingPathComponent:@"../../PreferenceLoader/Preferences"] stringByStandardizingPath];
+  [raw addObject:p];
+ }
+ for(int i=0;i<2;i++) [raw addObject:[NSString stringWithUTF8String:JBSPrefsDirs[i]]];
+ return JBSUniqPaths(raw);
 }
 void JBSSwitchPage(int page) {
  __unsafe_unretained id controller=JBSController;
@@ -416,52 +455,56 @@ void JBSSwitchPage(int page) {
  const char *subName=(page==1)?"JiboBatteryIconBattery":"JiboBatteryIconSignal";
  const char *title=(page==1)?"电池图标":"信号图标";
  NSArray *specs=nil;
- /* 主方案：Resources.bundle 里的标准 PreferenceSpecifiers 子 plist */
- NSString *bundlePath=JBSFirstPath(JBSBundles,2);
- JBSLog("switch page %d: bundlePath=%s",page,bundlePath?[bundlePath UTF8String]:"(nil)");
- if(bundlePath) {
+ /* 主方案：Resources.bundle 里的标准 PreferenceSpecifiers 子 plist。遍历 dladdr
+  * 推导 + 写死候选，不预先用 access 否决（沙盒下 access 可能误报，直接让 NSBundle/
+  * loadSpecifiers 尝试），第一个加载出非空 specs 的候选即采用。 */
+ NSString *dylibNow=JBSDylibPath();
+ JBSLog("switch page %d: dylib=%s",page,dylibNow?[dylibNow UTF8String]:"(nil)");
+ SEL load=sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
+ BOOL loadOK=[controller respondsToSelector:load];
+ if(!loadOK) JBSLog("switch page %d: loadSpecifiers selector missing",page);
+ for(NSString *bundlePath in JBSBundleCandidates()) {
+  const char *bp=[bundlePath UTF8String];
+  JBSLog("switch page %d: bundle cand=%s access=%d",page,bp,access(bp,F_OK)==0);
+  if(!loadOK) break;
   NSBundle *bundle=[NSBundle bundleWithPath:bundlePath];
-  JBSLog("switch page %d: bundle=%p",page,(__bridge void *)bundle);
-  if(bundle) {
-   SEL load=sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
-   if([controller respondsToSelector:load]) {
-    NSString *name=[NSString stringWithUTF8String:subName];
-    specs=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,bundle);
-    JBSLog("switch page %d: loadSpecifiers -> %lu",page,(unsigned long)specs.count);
-   } else {
-    JBSLog("switch page %d: loadSpecifiers selector missing",page);
-   }
-  }
+  JBSLog("switch page %d:   bundle=%p",page,(__bridge void *)bundle);
+  if(!bundle) continue;
+  NSString *name=[NSString stringWithUTF8String:subName];
+  NSArray *loaded=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,bundle);
+  JBSLog("switch page %d:   loadSpecifiers -> %lu",page,(unsigned long)loaded.count);
+  if(loaded.count>0) { specs=loaded; break; }
  }
- /* 兜底：主 plist 额外 key + PSSpecifier specifierWithDictionary:（运行时探测，
-  * 该类方法未在公开头声明，存在才用；主方案成功时不会走到这里）。 */
  if(!specs || specs.count==0) {
-  NSString *prefsDir=JBSFirstPath(JBSPrefsDirs,2);
-  JBSLog("switch page %d: fallback prefsDir=%s",page,prefsDir?[prefsDir UTF8String]:"(nil)");
-  if(prefsDir) {
+  /* 兜底：遍历 dladdr 推导 + 写死的 PreferenceLoader/Preferences 目录读主 plist
+   * 额外 batteryItems/signalItems，用 PSSpecifier specifierWithDictionary: 转换
+   * （该类方法未在公开头声明，运行时 respondsToSelector 探测，存在才用）。 */
+  Class ps=objc_getClass("PSSpecifier");
+  SEL conv=sel_registerName("specifierWithDictionary:");
+  SEL setTarget=sel_registerName("setTarget:");
+  NSString *key=[NSString stringWithUTF8String:(page==1?"batteryItems":"signalItems")];
+  for(NSString *prefsDir in JBSPrefsDirCandidates()) {
+   const char *pd=[prefsDir UTF8String];
    NSString *mainPath=[prefsDir stringByAppendingPathComponent:@"JiboBatteryIcon.plist"];
    NSDictionary *root=[NSDictionary dictionaryWithContentsOfFile:mainPath];
-   NSString *key=[NSString stringWithUTF8String:(page==1?"batteryItems":"signalItems")];
-   id rawDicts=root?[root objectForKey:key]:nil;
+   JBSLog("switch page %d: fallback dir=%s access=%d root=%p",page,pd,access(pd,F_OK)==0,(__bridge void *)root);
+   if(!root) continue;
+   id rawDicts=[root objectForKey:key];
    NSArray *dicts=([rawDicts isKindOfClass:[NSArray class]])?rawDicts:nil;
    JBSLog("switch page %d: fallback dicts=%lu",page,(unsigned long)dicts.count);
-   Class ps=objc_getClass("PSSpecifier");
-   SEL conv=sel_registerName("specifierWithDictionary:");
+   if(!dicts || dicts.count==0) continue;
    JBSLog("switch page %d: PSSpecifier=%p conv=%d",page,(__bridge void *)ps,(ps&&[ps respondsToSelector:conv]));
-   if(dicts && ps && [ps respondsToSelector:conv]) {
-    NSMutableArray *out=[NSMutableArray arrayWithCapacity:dicts.count];
-    SEL setTarget=sel_registerName("setTarget:");
-    for(NSDictionary *dict in dicts) {
-     id spec=((id(*)(id,SEL,id))objc_msgSend)(ps,conv,dict);
-     if(spec) {
-      if([spec respondsToSelector:setTarget])
-       ((void(*)(id,SEL,id))objc_msgSend)(spec,setTarget,controller);
-      [out addObject:spec];
-     }
+   if(!ps || ![ps respondsToSelector:conv]) continue;
+   NSMutableArray *out=[NSMutableArray arrayWithCapacity:dicts.count];
+   for(NSDictionary *dict in dicts) {
+    id spec=((id(*)(id,SEL,id))objc_msgSend)(ps,conv,dict);
+    if(spec) {
+     if([spec respondsToSelector:setTarget])
+      ((void(*)(id,SEL,id))objc_msgSend)(spec,setTarget,controller);
+     [out addObject:spec];
     }
-    if(out.count>0) specs=out;
-    JBSLog("switch page %d: fallback out=%lu",page,(unsigned long)out.count);
    }
+   if(out.count>0) { specs=out; JBSLog("switch page %d: fallback out=%lu",page,(unsigned long)out.count); break; }
   }
  }
  if(!specs || specs.count==0) { JBSLog("switch page %d FAILED: no specs",page); return; }
