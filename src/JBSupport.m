@@ -1,4 +1,5 @@
 #import "JBBridge.h"
+#import "JBEmbeddedPlists.h"
 #include <stdlib.h>
 
 /* 运行时建自定义格子类（类数据不能落进 arm64e 旧 ABI 镜像，否则 readClass SIGBUS） */
@@ -438,6 +439,92 @@ static NSArray *JBSPrefsDirCandidates(void) {
  for(int i=0;i<2;i++) [raw addObject:[NSString stringWithUTF8String:JBSPrefsDirs[i]]];
  return JBSUniqPaths(raw);
 }
+
+/* 1.0.33 第三轮点击修复（第二份真机日志定位）：roothide 隐藏 jbroot 下 dladdr
+ * 推导出的 TweakInject/JiboBatteryIconResources.bundle 目录 access=1、NSBundle 非 nil，
+ * 但 loadSpecifiersFromPlistName:bundle: 仍返回 0（映射 bundle 的资源查找/读取在
+ * Preferences 沙盒视图下失效）。终极兜底：子 plist 字节已编译进 dylib
+ * （JBEmbeddedPlists.h，由 tools 脚本从 layout 子 plist 生成），运行时写到
+ * Preferences 沙盒 tmp 下的临时 .bundle，再走系统 loadSpecifiers；若系统方法仍空，
+ * 则直接用私有 PSSpecifier specifierWithDictionary: 转换。彻底不依赖 roothide 文件映射。 */
+static NSArray *JBSLoadEmbeddedSpecs(int page, id controller) {
+ const unsigned char *bytes=NULL;
+ unsigned long len=0;
+ const char *base=NULL;
+ if(page==1) { bytes=JBEmbeddedBatteryPlist; len=JBEmbeddedBatteryPlistLen; base="JiboBatteryIconBattery"; }
+ else        { bytes=JBEmbeddedSignalPlist; len=JBEmbeddedSignalPlistLen; base="JiboBatteryIconSignal"; }
+ if(!bytes || len==0) { JBSLog("switch page %d: embed empty bytes",page); return nil; }
+
+ NSString *tmp=NSTemporaryDirectory();
+ if(!tmp || tmp.length==0) tmp=@"/tmp/";
+ NSString *bundlePath=[[tmp stringByAppendingPathComponent:
+   [NSString stringWithFormat:@"JiboEmbedded-%d.bundle",(int)getpid()]] stringByStandardizingPath];
+ NSFileManager *fm=[NSFileManager defaultManager];
+ NSError *err=nil;
+ if(![fm createDirectoryAtPath:bundlePath withIntermediateDirectories:YES attributes:nil error:&err])
+  JBSLog("switch page %d: embed mkdir fail %s",page,err?[[err localizedDescription] UTF8String]:"?");
+
+ NSString *plistName=[NSString stringWithFormat:@"%s.plist",base];
+ NSString *plistPath=[bundlePath stringByAppendingPathComponent:plistName];
+ NSData *data=[NSData dataWithBytes:bytes length:len];
+ BOOL wrote=[data writeToFile:plistPath atomically:YES];
+ JBSLog("switch page %d: embed write=%d bytes=%lu path=%s",page,wrote,(unsigned long)len,[plistPath UTF8String]);
+ if(!wrote) return nil;
+
+ /* 最小 Info.plist，使临时目录成为标准 BNDL bundle（资源查找更稳） */
+ NSDictionary *info=@{@"CFBundleIdentifier":@"local.jibo.batteryicon.embedded",
+                      @"CFBundleName":@"JiboEmbedded",
+                      @"CFBundlePackageType":@"BNDL"};
+ [info writeToFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
+
+ NSBundle *tb=[NSBundle bundleWithPath:bundlePath];
+ JBSLog("switch page %d: embed bundle=%p",page,(__bridge void *)tb);
+ if(!tb) return nil;
+
+ NSString *name=[NSString stringWithUTF8String:base];
+ NSString *found=[tb pathForResource:name ofType:@"plist"];
+ JBSLog("switch page %d: embed pathForResource=%s",page,found?[found UTF8String]:"(nil)");
+
+ NSDictionary *root=[NSDictionary dictionaryWithContentsOfFile:plistPath];
+ NSArray *raw=nil;
+ if([root isKindOfClass:[NSDictionary class]]) {
+  id pr=[root objectForKey:@"PreferenceSpecifiers"];
+  if([pr isKindOfClass:[NSArray class]]) raw=pr;
+ }
+ JBSLog("switch page %d: embed root=%p raw=%lu",page,(__bridge void *)root,(unsigned long)raw.count);
+
+ /* 路径 A：系统标准加载器（内部完成 plist dict -> PSSpecifier） */
+ SEL load=sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
+ if([controller respondsToSelector:load]) {
+  NSArray *loaded=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,tb);
+  JBSLog("switch page %d: embed loadSpecifiers -> %lu",page,(unsigned long)loaded.count);
+  if(loaded.count>0) return loaded;
+ } else {
+  JBSLog("switch page %d: embed load selector missing",page);
+ }
+
+ /* 路径 B：系统加载器仍空，直接用私有 specifierWithDictionary: 逐个转换 */
+ Class ps=objc_getClass("PSSpecifier");
+ SEL conv=sel_registerName("specifierWithDictionary:");
+ SEL setTarget=sel_registerName("setTarget:");
+ JBSLog("switch page %d: embed direct conv PSSpecifier=%p responds=%d",page,(__bridge void *)ps,(ps&&[ps respondsToSelector:conv]));
+ if(ps && [ps respondsToSelector:conv] && raw.count>0) {
+  NSMutableArray *out=[NSMutableArray arrayWithCapacity:raw.count];
+  for(NSDictionary *dict in raw) {
+   if(![dict isKindOfClass:[NSDictionary class]]) continue;
+   id spec=((id(*)(id,SEL,id))objc_msgSend)(ps,conv,dict);
+   if(spec) {
+    if([spec respondsToSelector:setTarget])
+     ((void(*)(id,SEL,id))objc_msgSend)(spec,setTarget,controller);
+    [out addObject:spec];
+   }
+  }
+  JBSLog("switch page %d: embed direct out=%lu",page,(unsigned long)out.count);
+  if(out.count>0) return out;
+ }
+ return nil;
+}
+
 void JBSSwitchPage(int page) {
  __unsafe_unretained id controller=JBSController;
  if(!controller) { JBSLog("switch page %d ABORT: JBSController nil (viewWillAppear hook missed?)",page); return; }
@@ -474,6 +561,11 @@ void JBSSwitchPage(int page) {
   NSArray *loaded=((NSArray*(*)(id,SEL,id,id,id))objc_msgSend)(controller,load,name,controller,bundle);
   JBSLog("switch page %d:   loadSpecifiers -> %lu",page,(unsigned long)loaded.count);
   if(loaded.count>0) { specs=loaded; break; }
+ }
+ if(!specs || specs.count==0) {
+  /* 第三轮真机日志：roothide 映射 bundle 里 loadSpecifiers 返回 0，改用编译进
+   * dylib 的子 plist 字节写沙盒临时 bundle 加载（JBSLoadEmbeddedSpecs）。 */
+  specs=JBSLoadEmbeddedSpecs(page,controller);
  }
  if(!specs || specs.count==0) {
   /* 兜底：遍历 dladdr 推导 + 写死的 PreferenceLoader/Preferences 目录读主 plist
