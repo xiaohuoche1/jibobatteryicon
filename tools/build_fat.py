@@ -51,6 +51,17 @@ TWEAKS = {
     },
 }
 
+# PreferenceBundle 主控制器（src/JBRootListController.m）编译为 bundle 可执行文件：
+# 最终落在 PreferenceBundles/JiboBatteryIcon.bundle/JiboBatteryIcon（无 .dylib 后缀），
+# 与 bundle Info.plist 的 CFBundleExecutable 一致；PSListController 符号在 Preferences
+# 宿主进程里，链接期动态查（-undefined dynamic_lookup），运行时由系统解析。
+BUNDLE_SPEC = {
+    'sources': ['src/JBRootListController.m'],
+    'frameworks': ['UIKit', 'Foundation'],
+    'dynamic_lookup': True,
+}
+BUNDLE_EXE_NAME = 'JiboBatteryIcon'
+
 
 def run(args):
     print('+', ' '.join(str(a) for a in args), flush=True)
@@ -110,9 +121,10 @@ def build_slice(name, spec, arch, install_name):
     return dylib
 
 
-def build_fat(name, spec, scheme):
-    prefix = '@rpath/' if scheme == 'rootless' else '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/'
-    install_name = prefix + f'{name}.dylib'
+def build_fat(name, spec, scheme, install_name=None):
+    if install_name is None:
+        prefix = '@rpath/' if scheme == 'rootless' else '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/'
+        install_name = prefix + f'{name}.dylib'
     slices = [build_slice(name, spec, arch, install_name) for arch in ('arm64', 'arm64e')]
     fat = B / scheme / f'{name}.dylib'
     fat.parent.mkdir(parents=True, exist_ok=True)
@@ -144,6 +156,11 @@ def main():
         for name, spec in TWEAKS.items():
             fat = build_fat(name, spec, scheme)
             check(fat)
+        # PreferenceBundle principal 可执行文件（fat arm64+arm64e）；
+        # 它是 bundle 主可执行文件，不被其它库链接，install_name 用 @rpath 即可。
+        bundle_fat = build_fat('JBRootListController', BUNDLE_SPEC, scheme,
+                               install_name='@rpath/' + BUNDLE_EXE_NAME)
+        check(bundle_fat)
         stage = B / f'pkg-{scheme}'
         lib = stage / ('var/jb/Library' if scheme == 'rootless' else 'Library')
         dl = lib / 'MobileSubstrate' / 'DynamicLibraries'
@@ -158,6 +175,15 @@ def main():
         prefs_src = P / 'layout/Library/PreferenceLoader/Preferences'
         prefs_dst = lib / 'PreferenceLoader' / 'Preferences'
         shutil.copytree(prefs_src, prefs_dst)
+        # 标准 PreferenceBundle：复制 bundle 资源（Info.plist / Root.plist / 图标），
+        # 再把编译好的 principal fat 可执行文件放进 bundle 根（文件名无 .dylib 后缀）。
+        pb_src = P / 'layout/Library/PreferenceBundles'
+        if pb_src.exists():
+            pb_dst = lib / 'PreferenceBundles'
+            shutil.copytree(pb_src, pb_dst, dirs_exist_ok=True)
+            bundle_exe = pb_dst / f'{BUNDLE_EXE_NAME}.bundle' / BUNDLE_EXE_NAME
+            shutil.copy2(bundle_fat, bundle_exe)
+            os.chmod(bundle_exe, 0o755)
         deb_root = stage
         (deb_root / 'DEBIAN').mkdir(parents=True, exist_ok=True)
         control = (P / 'control').read_text(encoding='utf-8').splitlines()
