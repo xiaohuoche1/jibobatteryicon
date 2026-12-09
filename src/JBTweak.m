@@ -1462,8 +1462,29 @@ static void JBSigApply(UIView *host) {
  }
  BOOL secondary=NO;
  if(autoDual) {
-  if(effH<13.5) secondary=YES;
-  else if(JBSigMaxEffH>0.0 && effH<JBSigMaxEffH*0.72) secondary=YES;
+  /* 类名确定性主/副判定（iOS15–17 旧树与 iOS17 ST 树一致）：
+   * 主信号基类名含连续 "CellularSignalView"；Small/Flat 子类名在 Cellular 与
+   * SignalView 之间插入 Small/Flat，不含该连续子串。能走到这里的 host 其
+   * sigDualBox 必为 nil（非空已在上方 DualContainer 分支走 combo 并 return），
+   * 即不在双卡容器内。
+   * 真机 15 Pro / iOS17.3.1 反馈「信号显示一条线 / 一排小方块」：ST 主状态栏
+   * ForegroundView 下唯一可见的蜂窝信号就是该基类实例，bounds 仅 19.3x12.3
+   * （effH≈12.3），低于旧 13.5 绝对阈值；叠加 JBSigHosts 累积多场景/隐藏 host
+   * 致 hostCount>=2 误判 autoDual，主卡被误判 secondary 而改画
+   * JBSignalCreateDotsImage 的 4 个小方块点（副卡样式）。基类主信号在此强制
+   * primary 画递增柱；高度阈值仅对 Small/Flat 子类与通用基类兜底，保持旧树回退。 */
+  const char *sigRoleCls=object_getClassName(host);
+  BOOL sigIsMainBase=(sigRoleCls!=NULL
+                      && strstr(sigRoleCls,"CellularSignalView")!=NULL
+                      && strstr(sigRoleCls,"Small")==NULL
+                      && strstr(sigRoleCls,"Flat")==NULL);
+  if(sigIsMainBase) {
+   secondary=NO;
+  } else if(effH<13.5) {
+   secondary=YES;
+  } else if(JBSigMaxEffH>0.0 && effH<JBSigMaxEffH*0.72) {
+   secondary=YES;
+  }
  }
  /* 强制单卡：副卡宿主（矮 host）不画自定义层，恢复系统原生，避免出现两组皮肤 */
  if(sigMode==0 && secondary) {
@@ -1558,6 +1579,7 @@ static void JBSigApply(UIView *host) {
  }
  /* 奇葩位图整图（单卡兜底 sim2=0 暗槽）；否则单卡强制双卡画组合图，
   * 真机双卡主卡画递增条、副卡画主题色点。 */
+ const char *sigKind=weird?"weird":(combo?"dual":(secondary?"dots":"bars"));
  CGImageRef img=weird
    ? JBWeirdSignalCreateImage(sigStyle,(int)active,0,frameW,frameH,sc)
    : (combo
@@ -1569,6 +1591,11 @@ static void JBSigApply(UIView *host) {
   scaleLayer.contents=(__bridge id)img;
   scaleLayer.contentsScale=sc;
   CGImageRelease(img);
+  /* 1.0.41 同号修复：打印实际走的绘制分支与几何，便于真机确认主卡已走 bars 而非 dots。 */
+  if(JBShouldLog([JBStr("sigdraw/") stringByAppendingString:logName],12))
+   JBLog("sig draw %s kind=%s role=%s frame=%.1fx%.1f active=%lld/%lld style=%d -> ok",
+         object_getClassName(host),sigKind,secondary?"secondary":"primary",
+         frameW,frameH,active,total,sigStyle);
  } else if(img) {
   CGImageRelease(img);
  }
