@@ -362,7 +362,9 @@ static void cellWord(CGContextRef c, double cx, double cy, double size, const ch
     cellText(c, txt, cx, cy, fs, top, bot, stroke, sw2, glow, gb);
 }
 
-/* 纯色文字（cyber 故障风三层错位用），无渐变无描边 */
+/* 纯色文字（cyber 故障风三层错位用），无渐变无描边。
+ * 必须显式给 attributed string 设 kCTForegroundColorAttributeName：
+ * 仅靠 context fill color 经 CTLineDraw 着色在实测中不可靠（赛博三层回落默认黑）。 */
 static void cellTextPlain(CGContextRef c, const char *utf8, double cx, double cy,
                           double size, const double col[3], double alpha) {
     if (!utf8 || !*utf8 || size <= 0 || !col) return;
@@ -373,11 +375,13 @@ static void cellTextPlain(CGContextRef c, const char *utf8, double cx, double cy
     CTFontRef font = fontName ? CTFontCreateWithName(fontName, size, NULL) : NULL;
     if (fontName) CFRelease(fontName);
     if (!font) { CFRelease(str); return; }
-    CFTypeRef keys[1] = { kCTFontAttributeName };
-    CFTypeRef vals[1] = { font };
-    CFDictionaryRef attr = CFDictionaryCreate(NULL, keys, vals, 1,
+    CGColorRef fg = CGColorCreateGenericRGB(col[0], col[1], col[2], alpha);
+    CFTypeRef keys[2] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
+    CFTypeRef vals[2] = { font, fg };
+    CFDictionaryRef attr = CFDictionaryCreate(NULL, keys, vals, 2,
                             &kCFTypeDictionaryKeyCallBacks,
                             &kCFTypeDictionaryValueCallBacks);
+    if (fg) CFRelease(fg);
     CFAttributedStringRef as = CFAttributedStringCreate(NULL, str, attr);
     CTLineRef line = as ? CTLineCreateWithAttributedString(as) : NULL;
     if (line) {
@@ -390,7 +394,6 @@ static void cellTextPlain(CGContextRef c, const char *utf8, double cx, double cy
         CGFloat py = (CGFloat)((descent - ascent) * 0.5);
         CGContextSetTextPosition(c, px, py);
         CGContextSetTextDrawingMode(c, kCGTextFill);
-        cellFillRGB(c, col[0], col[1], col[2], alpha);
         CTLineDraw(line, c);
         CGContextRestoreGState(c);
     }
