@@ -277,6 +277,12 @@ static const char *JBStepperKey(const char *kind) {
     if (JBEq(kind, "batterySize")) return "BatteryScale";
     if (JBEq(kind, "signalSize")) return "SignalScale";
     if (JBEq(kind, "cellularSize")) return "CellularScale";
+    if (JBEq(kind, "batteryOffsetX")) return "BatteryOffsetX";
+    if (JBEq(kind, "batteryOffsetY")) return "BatteryOffsetY";
+    if (JBEq(kind, "signalOffsetX")) return "SignalOffsetX";
+    if (JBEq(kind, "signalOffsetY")) return "SignalOffsetY";
+    if (JBEq(kind, "cellularOffsetX")) return "CellularOffsetX";
+    if (JBEq(kind, "cellularOffsetY")) return "CellularOffsetY";
     return "";
 }
 
@@ -288,6 +294,12 @@ static double JBStepperValue(const char *kind) {
     if (JBEq(kind, "batterySize")) return JBBridgeReadNumber("BatteryScale", 1.0);
     if (JBEq(kind, "signalSize")) return JBBridgeReadNumber("SignalScale", 1.0);
     if (JBEq(kind, "cellularSize")) return JBBridgeReadNumber("CellularScale", 1.0);
+    if (JBEq(kind, "batteryOffsetX")) return JBBridgeReadNumber("BatteryOffsetX", 0.0);
+    if (JBEq(kind, "batteryOffsetY")) return JBBridgeReadNumber("BatteryOffsetY", 0.0);
+    if (JBEq(kind, "signalOffsetX")) return JBBridgeReadNumber("SignalOffsetX", 0.0);
+    if (JBEq(kind, "signalOffsetY")) return JBBridgeReadNumber("SignalOffsetY", 0.0);
+    if (JBEq(kind, "cellularOffsetX")) return JBBridgeReadNumber("CellularOffsetX", 0.0);
+    if (JBEq(kind, "cellularOffsetY")) return JBBridgeReadNumber("CellularOffsetY", 0.0);
     return 0;
 }
 
@@ -302,6 +314,11 @@ static void JBStepperApply(const char *kind, double value) {
                JBEq(kind, "cellularSize")) {
         if (value < 0.80) value = 0.80;
         if (value > 1.30) value = 1.30;
+    } else if (JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
+               JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
+               JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY")) {
+        if (value < -20.0) value = -20.0;
+        if (value > 20.0) value = 20.0;
     } else {
         if (value < -40) value = -40;
         if (value > 40) value = 40;
@@ -726,13 +743,14 @@ static void JBBuildShapeCard(id cell) {
     }
 }
 
-/* ---------------- 信号图标卡：8 套 × 5 款 = 40 款，固定双卡组合预览 ----------------
- * 只有一个主题 cell（kind=signal），按 8 个套系分组（每组小标题 + 一排 5 张）：
- * 前 5 套（index 0..24）为纯 C 矢量主题；第 6/7/8 套（index 25..39）为奇葩双卡位图
- * （5 款 × 彩色/白/黑 3 配色，一张整图内含上排 SIM1 / 下排 SIM2，资源在 bundle/weird）。
+/* ---------------- 信号图标卡：7 套 × 5 款 = 35 款，固定双卡组合预览 ----------------
+ * 只有一个主题 cell（kind=signal），按 7 个套系分组（每组小标题 + 一排 5 张）：
+ * 前 5 套（index 0..24）为纯 C 矢量主题；第 6/7 套（index 25..34）为奇葩双卡位图
+ * （5 款 × 彩色/黑 2 配色，一张整图内含上排 SIM1 / 下排 SIM2，资源在 bundle/weird；
+ * 白色组 1.0.33 因纯白在浅色设置页预览不可见而下线，黑色由 35..39 前移到 30..34）。
  * 1.0.36 起下线「单卡｜双卡」手动切换器：设置页固定展示「上主卡条 / 下副卡点」双卡组合
  * 预览（矢量 JBSignalCreateDualImage / 位图 JBWeirdSignalCreateImage），主题共用同一个
- * SignalShape（值域 0..39）、全局一个蓝勾。
+ * SignalShape（值域 0..34）、全局一个蓝勾。
  * 状态栏由 SpringBoard 按真机实际卡数自动套形态（单卡画递增条，双卡主卡画条、副卡画同款
  * 主题色点；位图系列直接贴整图），无需手动切换；SB 侧 SignalMode 恒为 -1 自动，忽略历史残留值。
  * 几何/命中全部走 JBSignalTileFrame，构建与点击共用同一套坐标，避免错位。 */
@@ -740,7 +758,7 @@ static void JBBuildShapeCard(id cell) {
 #define JB_SIG_MARGIN      14.0
 #define JB_SIG_GAP         7.0
 #define JB_SIG_COLS        5
-#define JB_SIG_SETS        8
+#define JB_SIG_SETS        7
 #define JB_SIG_TOP_H       24.0   /* 顶部总标题区高度 */
 #define JB_SIG_GTITLE_H    18.0   /* 套系小标题区高度（含上间距） */
 #define JB_SIG_NAME_GAP    2.0
@@ -754,8 +772,7 @@ static const char *JB_SIG_GROUP_NAMES[JB_SIG_SETS] = {
     "第四套 · 自然森系",
     "第五套 · 机甲航天",
     "第六套 · 奇葩双卡·彩色",
-    "第七套 · 奇葩双卡·白色",
-    "第八套 · 奇葩双卡·黑色"
+    "第七套 · 奇葩双卡·黑色"
 };
 
 /* 1.0.36：「单卡｜双卡」手动切换器与 JBSignalMode() 已下线，网格固定双卡组合预览；
@@ -820,13 +837,12 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
 
-    /* 单卡/双卡统一联动：共用 SignalShape，值域 0..JB_SIGNAL_STYLE_COUNT-1 */
-    int current = JBBridgeReadInt("SignalShape", 0);
-    if (current < 0) current = 0;
-    if (current >= JB_SIGNAL_STYLE_COUNT) current = JB_SIGNAL_STYLE_COUNT - 1;
+    /* 单卡/双卡统一联动：共用 SignalShape，值域 0..JB_SIGNAL_STYLE_COUNT-1；
+     * 读入即归一化（1.0.33 下线白色组、黑色前移），旧偏好不越界 */
+    int current = JBSignalNormalizeStyle(JBBridgeReadInt("SignalShape", 0));
 
     /* 顶部总标题（1.0.36 起固定双卡组合预览，不再区分单/双卡模式名） */
-    id title = JBLabel("40 款主题（25 矢量 + 15 奇葩双卡位图，上下排自动适配）",
+    id title = JBLabel("35 款主题（25 矢量 + 10 奇葩双卡位图，上下排自动适配）",
                        12.5, JBColorWhite(0.42, 1.0), NO, 0);
     if (title) {
         JBSetFrame(title, CGRectMake(14, 5, size.width - 28, 18));
@@ -1118,7 +1134,7 @@ static CGRect JBHubCardFrame(CGSize size, int index) {
 }
 
 static const char *JB_HUB_NAME[4] = {"电池图标", "信号图标", "WiFi 图标", "蜂窝图标"};
-static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "40 款主题 · 自动适配", "即将推出", "25 款主题 · 5G/4G/LTE"};
+static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "35 款主题 · 自动适配", "即将推出", "25 款主题 · 5G/4G/LTE"};
 static const int JB_HUB_AVAIL[4]  = {1, 1, 0, 1};
 /* 图标底色（饱和）RGB；不可用项统一灰。蜂窝用青蓝 teal，区别于信号紫/WiFi 蓝/电池绿 */
 static const double JB_HUB_ICON_RGB[4][3] = {
@@ -1488,7 +1504,7 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "signal")) {
-        /* 唯一主题选择区：写同一个 SignalShape（0..24），全局只有一个蓝勾 */
+        /* 唯一主题选择区：写同一个 SignalShape（0..34），全局只有一个蓝勾 */
         for (int i = 0; i < JB_SIGNAL_STYLE_COUNT; i++) {
             CGRect tile = JBSignalTileFrame(size, i);
             if (!CGRectContainsPoint(CGRectInset(tile, -5, -5), p)) continue;
@@ -1564,12 +1580,18 @@ static void JBTapAtPoint(id cell, CGPoint p) {
 
     if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
         JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
-        JBEq(kind, "cellularSize")) {
+        JBEq(kind, "cellularSize") ||
+        JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
+        JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
+        JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY")) {
         CGRect box = JBStepperBox(size);
         if (!CGRectContainsPoint(CGRectInset(box, -8, -14), p)) return;
         double step = JBEq(kind, "font") ? 0.2
                      : ((JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
-                         JBEq(kind, "cellularSize")) ? 0.05 : 0.1);
+                         JBEq(kind, "cellularSize")) ? 0.05
+                     : ((JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
+                         JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
+                         JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY")) ? 0.5 : 0.1));
         if (p.x < box.origin.x + 38) {
             JBStepperApply(kind, JBStepperValue(kind) - step);
         } else if (p.x > CGRectGetMaxX(box) - 38) {
@@ -1608,7 +1630,10 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
              JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
-             JBEq(kind, "cellularSize"))
+             JBEq(kind, "cellularSize") ||
+             JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
+             JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
+             JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY"))
         JBBuildStepper(cell, kind);
 }
 

@@ -30,6 +30,11 @@ static double JBFontCap=8.9;
 static double JBPercentDX=0.0;
 static double JBPercentDY=4.3;
 static double JBBatteryScale=1.0;   /* 1.0.33: 电池整体缩放 0.80-1.30，挂独立 scaleLayer，避开 container 抖动 transform */
+/* 1.0.33 正式版：信号/蜂窝/电池「图标整体」位置微调（pt，相对宿主中心或电池容器原点）。
+ * 注意 JBPercentDX/DY 只移动电池内百分比数字，与下面电池整体偏移互不影响。 */
+static double JBBatOffX=0.0, JBBatOffY=0.0;
+static double JBSigOffX=0.0, JBSigOffY=0.0;
+static double JBCellOffX=0.0, JBCellOffY=0.0;
 
 /* ---- 0.1.5 diagnostics: append-only log for on-device verification ---- */
 static const char JBLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
@@ -101,7 +106,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.38 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.33 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -684,7 +689,7 @@ static void JBApply(UIView *host) {
  }
  state[JBSuppressedKey]=@YES; container.hidden=NO;
  double sc=JBPixelScale();
- container.frame=CGRectMake(JBSnap(-padX,sc),JBSnap(-padY,sc),JBSnap(hostW+padX*2.0,sc),JBSnap(hostH+padY*2.0,sc));
+ container.frame=CGRectMake(JBSnap(-padX+JBBatOffX,sc),JBSnap(-padY+JBBatOffY,sc),JBSnap(hostW+padX*2.0,sc),JBSnap(hostH+padY*2.0,sc));
  container.zPosition=10;
  CALayer *scaleLayer=objc_getAssociatedObject(container,&JBScaleKey);
  if(scaleLayer) {
@@ -1287,9 +1292,9 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
 
  /* 重绘签名：几何/格数/样式/缩放/模式变化才重建位图，避免 layout 高频重绘。 */
  char sigBuf[224];
- snprintf(sigBuf,sizeof(sigBuf),"%.2f,%.2f,%.2f,%.2f,%lld,%lld,%lld,%d,%.2f,%d,%d",
+ snprintf(sigBuf,sizeof(sigBuf),"%.2f,%.2f,%.2f,%.2f,%lld,%lld,%lld,%d,%.2f,%d,%d,%.2f,%.2f",
           fitRect.origin.x,fitRect.origin.y,fitRect.size.width,fitRect.size.height,
-          topA,topT,botA,style,sc,JBSigMode,weird?1:0);
+          topA,topT,botA,style,sc,JBSigMode,weird?1:0,JBSigOffX,JBSigOffY);
  NSString *sig=JBStr(sigBuf);
  NSString *lastSig=objc_getAssociatedObject(dual,&JBSigDualSigKey);
  BOOL same=(lastSig && [lastSig isEqualToString:sig]);
@@ -1344,7 +1349,7 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
    * 宽松上限防止异常几何压到相邻 WiFi/电池。reattached 时即使签名相同也重设。 */
   container.anchorPoint=CGPointMake(0.5,0.5);
   container.bounds=CGRectMake(0,0,frameW,frameH);
-  container.position=CGPointMake(CGRectGetMidX(fitRect),CGRectGetMidY(fitRect));
+  container.position=CGPointMake(CGRectGetMidX(fitRect)+JBSigOffX,CGRectGetMidY(fitRect)+JBSigOffY);
   if(scaleLayer) {
    scaleLayer.bounds=CGRectMake(0,0,frameW,frameH);
    scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
@@ -1535,7 +1540,7 @@ static void JBSigApply(UIView *host) {
  }
  container.anchorPoint=CGPointMake(0.5,0.5);
  container.bounds=CGRectMake(0,0,frameW,frameH);
- container.position=CGPointMake(CGRectGetMidX(host.bounds),CGRectGetMidY(host.bounds));
+ container.position=CGPointMake(CGRectGetMidX(host.bounds)+JBSigOffX,CGRectGetMidY(host.bounds)+JBSigOffY);
  if(scaleLayer) {
   scaleLayer.bounds=CGRectMake(0,0,frameW,frameH);
   scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
@@ -2008,8 +2013,8 @@ static void JBCellApply(UIView *host) {
 
  /* 文字 + 几何 + 样式 + 缩放 + 像素 签名：切网络 / 改设置才重建位图 */
  char sigBuf[192];
- snprintf(sigBuf,sizeof(sigBuf),"%s|%d|%.2f,%.2f|%.2f|%.2f",
-          net.UTF8String?net.UTF8String:"5G",cellStyle,frameW,frameH,JBCellScale,sc);
+ snprintf(sigBuf,sizeof(sigBuf),"%s|%d|%.2f,%.2f|%.2f|%.2f|%.2f,%.2f",
+          net.UTF8String?net.UTF8String:"5G",cellStyle,frameW,frameH,JBCellScale,sc,JBCellOffX,JBCellOffY);
  NSString *sig=JBStr(sigBuf);
  NSString *lastSig=objc_getAssociatedObject(host,&JBCellTextSigKey);
  BOOL same=(lastSig && [lastSig isEqualToString:sig]);
@@ -2061,7 +2066,7 @@ static void JBCellApply(UIView *host) {
  if(!same || created) {
   container.anchorPoint=CGPointMake(0.5,0.5);
   container.bounds=CGRectMake(0,0,frameW,frameH);
-  container.position=CGPointMake(CGRectGetMidX(host.bounds),CGRectGetMidY(host.bounds));
+  container.position=CGPointMake(CGRectGetMidX(host.bounds)+JBCellOffX,CGRectGetMidY(host.bounds)+JBCellOffY);
   if(scaleLayer) {
    scaleLayer.bounds=CGRectMake(0,0,frameW,frameH);
    scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
@@ -2255,15 +2260,27 @@ static void JBReload(void) {
  if(!(JBBatteryScale>0.0)||!isfinite(JBBatteryScale)) JBBatteryScale=1.0;
  if(JBBatteryScale<0.8) JBBatteryScale=0.8;
  if(JBBatteryScale>1.3) JBBatteryScale=1.3;
- JBLog("reload battery scale=%.2f",JBBatteryScale);
+ JBBatOffX=JBDoublePref("BatteryOffsetX",0.0);
+ JBBatOffY=JBDoublePref("BatteryOffsetY",0.0);
+ if(JBBatOffX<-20.0) JBBatOffX=-20.0;
+ if(JBBatOffX>20.0) JBBatOffX=20.0;
+ if(JBBatOffY<-20.0) JBBatOffY=-20.0;
+ if(JBBatOffY>20.0) JBBatOffY=20.0;
+ JBLog("reload battery scale=%.2f off=%.1f,%.1f",JBBatteryScale,JBBatOffX,JBBatOffY);
  JBSigEnabled=JBBoolPref("SignalEnabled",NO);
- JBSigShape=JBIntPref("SignalShape",0);
+ JBSigShape=JBSignalNormalizeStyle(JBIntPref("SignalShape",0));
  if(JBSigShape<0) JBSigShape=0;
  if(JBSigShape>=JB_SIGNAL_STYLE_COUNT) JBSigShape=JB_SIGNAL_STYLE_COUNT-1;
  JBSigScale=JBDoublePref("SignalScale",1.0);
  if(!(JBSigScale>0.0)||!isfinite(JBSigScale)) JBSigScale=1.0;
  if(JBSigScale<0.8) JBSigScale=0.8;
  if(JBSigScale>1.3) JBSigScale=1.3;
+ JBSigOffX=JBDoublePref("SignalOffsetX",0.0);
+ JBSigOffY=JBDoublePref("SignalOffsetY",0.0);
+ if(JBSigOffX<-20.0) JBSigOffX=-20.0;
+ if(JBSigOffX>20.0) JBSigOffX=20.0;
+ if(JBSigOffY<-20.0) JBSigOffY=-20.0;
+ if(JBSigOffY>20.0) JBSigOffY=20.0;
  /* 1.0.36：设置页「单卡/双卡」手动切换器已下线，统一按真机实际卡数自动适配（-1）；
   * 忽略历史残留 SignalMode（旧版可能落盘 0/1）：双卡机走容器 combo、单卡机走单卡条。 */
  JBSigMode=-1;
@@ -2277,6 +2294,12 @@ static void JBReload(void) {
  if(!(JBCellScale>0.0)||!isfinite(JBCellScale)) JBCellScale=1.0;
  if(JBCellScale<0.8) JBCellScale=0.8;
  if(JBCellScale>1.3) JBCellScale=1.3;
+ JBCellOffX=JBDoublePref("CellularOffsetX",0.0);
+ JBCellOffY=JBDoublePref("CellularOffsetY",0.0);
+ if(JBCellOffX<-20.0) JBCellOffX=-20.0;
+ if(JBCellOffX>20.0) JBCellOffX=20.0;
+ if(JBCellOffY<-20.0) JBCellOffY=-20.0;
+ if(JBCellOffY>20.0) JBCellOffY=20.0;
  JBLog("reload cellular enabled=%d shape=%d scale=%.2f",
        (int)JBCellEnabled,JBCellShape,JBCellScale);
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);

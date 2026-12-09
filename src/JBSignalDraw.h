@@ -7,19 +7,22 @@
 extern "C" {
 #endif
 
-/* 信号主题数量 = 前 25 款纯矢量主题 + 15 款奇葩双卡位图主题（5 款 × 3 配色）。
+/* 信号主题数量 = 前 25 款纯矢量主题 + 10 款奇葩双卡位图主题（5 款 × 2 配色：彩色/黑色）。
  * 后期加款：矢量在 JBSignalDraw.c 的名字/描述/绘制 switch 里追加，位图在 weird/ 入库；
  * 设置页网格与 SpringBoard hook 都按这个数量自动扩展。 */
-#define JB_SIGNAL_STYLE_COUNT 40
+#define JB_SIGNAL_STYLE_COUNT 35
 
-/* ---- 奇葩双卡位图系列（Weird Signal Icons Dual SIM，index 25..39）----
- * 与前 25 款矢量主题不同：这 15 款是整图位图（一张图内含上排 SIM1 / 下排 SIM2），
+/* ---- 奇葩双卡位图系列（Weird Signal Icons Dual SIM，index 25..34）----
+ * 与前 25 款矢量主题不同：这 10 款是整图位图（一张图内含上排 SIM1 / 下排 SIM2），
  * 资源在 JiboBatteryIconResources.bundle/weird/，由 JBWeirdSignalCreateImage 解码。
- * 布局：index = 25 + mode*5 + design；mode 0=color 1=white 2=black，design 0..4。 */
+ * 布局：25..29 = 彩色 color（design 0..4），30..34 = 黑色 black（design 0..4）。
+ * 素材另含 white 配色（mode=1）：纯白线条在浅色设置页预览不可见，1.0.33 正式版下线该组，
+ * 仅保留 JBWeirdModeName 的名字映射以便日后恢复；mode 编号与素材目录名一致（0 color/1 white/2 black）。 */
 #define JB_WEIRD_START     25
 #define JB_WEIRD_DESIGNS   5
-#define JB_WEIRD_MODES     3
-#define JB_WEIRD_COUNT     (JB_WEIRD_DESIGNS * JB_WEIRD_MODES) /* 15 */
+#define JB_WEIRD_MODES     3   /* 素材目录配色总数（含已下线 white），仅用于 ModeName 表边界 */
+#define JB_WEIRD_ACTIVE    2   /* 实际启用的配色主题数：color + black */
+#define JB_WEIRD_COUNT     (JB_WEIRD_DESIGNS * JB_WEIRD_ACTIVE) /* 10 */
 #define JB_WEIRD_W_PT      36.0   /* 素材逻辑尺寸 36x22 pt（@3x 108x66） */
 #define JB_WEIRD_H_PT      22.0
 
@@ -58,12 +61,18 @@ CGImageRef JBSignalCreateDualImage(int style, int activeBars, int totalBars,
                                    double wPt, double hPt, double scale);
 
 /* ---- 奇葩双卡位图系列 ---- */
-/* style 是否属于奇葩位图系列（25..39）。 */
+/* style 是否属于奇葩位图系列（25..34）。 */
 int JBWeirdIsStyle(int style);
-/* 全局 style 解码为 design(0..4) 与 mode(0=color,1=white,2=black)；非奇葩返回 0。 */
+/* 全局 style 解码为 design(0..4) 与 mode(0=color,2=black；white=1 已下线)；非奇葩返回 0。 */
 void JBWeirdDecode(int style, int *design, int *mode);
 /* 配色短名（"color"/"white"/"black"），越界返回 "color"。 */
 const char *JBWeirdModeName(int mode);
+
+/* 旧版 SignalShape 索引归一化 / 钳制到当前主题范围（1.0.33 下线白色组、黑色由 35..39 前移到 30..34）。
+ * 0..29 原样；30..34 为新黑色组（旧白色位也按黑色解释）；35..39 旧黑色前移到 30..34；
+ * 其余越界值钳到末项。SB 与 Prefs 读偏好后都应调用，保证旧偏好不越界、不错位。 */
+int JBSignalNormalizeStyle(int style);
+
 /* 加载奇葩双卡整图并渲染到 wPt×hPt（点，scale 倍像素）。
  * sim1/sim2 为 0..4 格（上排 SIM1 / 下排 SIM2）；返回 CGImageRef 由调用方
  * CGImageRelease，失败返回 NULL（调用方应回退原生，避免空白）。

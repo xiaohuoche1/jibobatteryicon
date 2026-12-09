@@ -1862,9 +1862,7 @@ static const char *const SIG_NAMES[JB_SIGNAL_STYLE_COUNT] = {
     "机甲装甲", "火箭升空", "能量核心", "雷达扫描", "宇航舷窗",
     /* 25..29 奇葩双卡 · 彩色（整图位图，上排 SIM1 / 下排 SIM2） */
     "独眼蹭网", "骷髅满格", "赛博漏电", "触手偷网", "咸鱼接收",
-    /* 30..34 奇葩双卡 · 白色（深色状态栏底） */
-    "独眼蹭网", "骷髅满格", "赛博漏电", "触手偷网", "咸鱼接收",
-    /* 35..39 奇葩双卡 · 黑色（浅色状态栏底） */
+    /* 30..34 奇葩双卡 · 黑色（浅色状态栏底；原白色组 1.0.33 下线，黑色由 35..39 前移） */
     "独眼蹭网", "骷髅满格", "赛博漏电", "触手偷网", "咸鱼接收"
 };
 static const char *const SIG_DESCS[JB_SIGNAL_STYLE_COUNT] = {
@@ -1899,13 +1897,7 @@ static const char *const SIG_DESCS[JB_SIGNAL_STYLE_COUNT] = {
     "奇葩双卡整图·彩色：赛博闪电，上卡/下卡独立格数",
     "奇葩双卡整图·彩色：粉色触手，上卡/下卡独立格数",
     "奇葩双卡整图·彩色：咸鱼三角，上卡/下卡独立格数",
-    /* 30..34 奇葩双卡 · 白色（深底） */
-    "奇葩双卡整图·白色：深底状态栏，独眼怪兽",
-    "奇葩双卡整图·白色：深底状态栏，骷髅骨头",
-    "奇葩双卡整图·白色：深底状态栏，赛博闪电",
-    "奇葩双卡整图·白色：深底状态栏，粉色触手",
-    "奇葩双卡整图·白色：深底状态栏，咸鱼三角",
-    /* 35..39 奇葩双卡 · 黑色（浅底） */
+    /* 30..34 奇葩双卡 · 黑色（浅底；原白色组 1.0.33 下线，黑色由 35..39 前移） */
     "奇葩双卡整图·黑色：浅底状态栏，独眼怪兽",
     "奇葩双卡整图·黑色：浅底状态栏，骷髅骨头",
     "奇葩双卡整图·黑色：浅底状态栏，赛博闪电",
@@ -1923,10 +1915,12 @@ const char *JBSignalStyleDesc(int style) {
 }
 
 /* ==========================================================================
- * 奇葩双卡位图系列（Weird Signal Icons Dual SIM，index 25..39）
+ * 奇葩双卡位图系列（Weird Signal Icons Dual SIM，index 25..34）
  *
- * 与前 25 款矢量主题不同，这 15 款是现成 PNG 整图（一张图内上排 SIM1、下排
+ * 与前 25 款矢量主题不同，这 10 款是现成 PNG 整图（一张图内上排 SIM1、下排
  * SIM2，各 0..4 格），资源在 JiboBatteryIconResources.bundle/weird/。
+ * 1.0.33 起只保留 color(25..29) 与 black(30..34) 两组；white 组因纯白线条在浅色
+ * 设置页预览不可见而下线（素材与 ModeName 映射保留，便于恢复）。
  * 本文件同时编入 SB 与 Prefs 两个 dylib：用 dladdr 取本函数所在 dylib 目录，
  * 两个 dylib 都与 Resources.bundle 同处 TweakInject 目录，故拼出的路径一致。
  * 纯 C + CoreGraphics（CGDataProvider / CGImageCreateWithPNGDataProvider），
@@ -1940,8 +1934,26 @@ int JBWeirdIsStyle(int style) {
 void JBWeirdDecode(int style, int *design, int *mode) {
     int k = style - JB_WEIRD_START;
     if (k < 0 || k >= JB_WEIRD_COUNT) k = 0;
-    if (mode) *mode = k / JB_WEIRD_DESIGNS;   /* 0=color 1=white 2=black */
-    if (design) *design = k % JB_WEIRD_DESIGNS;
+    if (k < JB_WEIRD_DESIGNS) {
+        /* 25..29 彩色 color（素材目录 mode=0） */
+        if (mode) *mode = 0;
+        if (design) *design = k;
+    } else {
+        /* 30..34 黑色 black（素材目录 mode=2；跳过已下线的 white mode=1） */
+        if (mode) *mode = 2;
+        if (design) *design = k - JB_WEIRD_DESIGNS;
+    }
+}
+
+/* 旧版 SignalShape 索引归一化（1.0.33 下线白色组、黑色由 35..39 前移到 30..34）。
+ * 0..29 原样；30..34 为新黑色组（旧白色 30..34 也按黑色解释）；35..39 旧黑色减 5；
+ * 其余越界值钳到末项。SB 与 Prefs 读偏好后都调用，避免旧偏好越界/错位。 */
+int JBSignalNormalizeStyle(int style) {
+    if (style < 0) return 0;
+    if (style <= 29) return style;
+    if (style <= 34) return style;
+    if (style <= 39) return style - 5;
+    return JB_SIGNAL_STYLE_COUNT - 1;
 }
 
 const char *JBWeirdModeName(int mode) {

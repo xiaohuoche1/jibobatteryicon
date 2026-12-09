@@ -5,7 +5,8 @@ JiboBatteryIconResources.bundle/weird/。
 素材结构（每款）：
   <design>/states/<mode>/sim1_<a>_sim2_<b>@<scale>x.png
   design = 01_cyclops / 02_skeleton / 03_cyber / 04_tentacle / 05_fish
-  mode   = color / white / black
+  mode   = color / white / black（1.0.33 起只导入 color + black；white 为纯白线条，
+           在浅色设置页预览不可见，已下线；源素材仍保留在 zip 内，需要时把 white 加回 MODES）
   a,b    = 0..4（上排 SIM1 / 下排 SIM2 格数）
   scale  = 1/2/3（36x22 / 72x44 / 108x66 pt 逻辑尺寸）
 
@@ -24,9 +25,9 @@ P = Path(__file__).resolve().parent.parent
 DST = P / "layout/Library/MobileSubstrate/DynamicLibraries/JiboBatteryIconResources.bundle/weird"
 
 DESIGNS = ["01_cyclops", "02_skeleton", "03_cyber", "04_tentacle", "05_fish"]
-MODES = ["color", "white", "black"]
+MODES = ["color", "black"]   # 1.0.33 下线 white（见模块 docstring）；恢复时加回 "white"
 SCALES = [2, 3]
-EXPECT = len(DESIGNS) * len(MODES) * 25 * len(SCALES)  # 750
+EXPECT = len(DESIGNS) * len(MODES) * 25 * len(SCALES)  # 500（5 款 × 2 配色 × 25 状态 × 2 倍率）
 
 
 def main():
