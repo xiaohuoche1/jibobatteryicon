@@ -29,7 +29,7 @@ static double JBSpeed=1.0;      /* 1.0.14: 动画速度倍数，越大越快 */ 
 static double JBFontCap=8.9;
 static double JBPercentDX=0.0;
 static double JBPercentDY=4.3;
-static double JBBatteryScale=1.0;   /* 1.0.33: 电池整体缩放 0.80-1.30，挂独立 scaleLayer，避开 container 抖动 transform */
+static double JBBatteryScale=1.0;   /* 1.0.33: 电池整体缩放 0.50-1.30，挂独立 scaleLayer，避开 container 抖动 transform */
 /* 1.0.33 正式版：信号/蜂窝/电池「图标整体」位置微调（pt，相对宿主中心或电池容器原点）。
  * 注意 JBPercentDX/DY 只移动电池内百分比数字，与下面电池整体偏移互不影响。 */
 static double JBBatOffX=0.0, JBBatOffY=0.0;
@@ -697,7 +697,7 @@ static void JBApply(UIView *host) {
   scaleLayer.position=CGPointMake(CGRectGetMidX(container.bounds),CGRectGetMidY(container.bounds));
   CGFloat bs=(CGFloat)JBBatteryScale;
   if(!(bs>0.0)||!isfinite((double)bs)) bs=1.0;
-  if(bs<0.8) bs=0.8;
+  if(bs<0.5) bs=0.5;
   if(bs>1.3) bs=1.3;
   scaleLayer.transform=CATransform3DMakeScale(bs,bs,1.0);
  }
@@ -984,7 +984,7 @@ static void JBSwap(Class cls,SEL sel,IMP replacement,_Atomic(IMP) *slot) {
  * ==========================================================================*/
 static BOOL JBSigEnabled=NO;
 static int JBSigShape=0;
-static double JBSigScale=1.0;  /* 1.0.33 同版本：信号整体缩放 0.80-1.30 */
+static double JBSigScale=1.0;  /* 1.0.33 同版本：信号整体缩放 0.50-1.30 */
 static int JBSigMode=-1;        /* 1.0.33 hub：-1 自动(按真机卡数)，0 强制单卡，1 强制双卡 */
 static CGFloat JBSigMaxEffH=0.0; /* 已见 host 的最大有效高度，用于主/副卡相对判定 */
 static NSHashTable<UIView *> *JBSigHosts;
@@ -1355,7 +1355,7 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
    scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
    CGFloat ss=(CGFloat)JBSigScale;
    if(!(ss>0.0)||!isfinite((double)ss)) ss=1.0;
-   if(ss<0.8) ss=0.8;
+   if(ss<0.5) ss=0.5;
    if(ss>1.3) ss=1.3;
    scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
   }
@@ -1546,7 +1546,7 @@ static void JBSigApply(UIView *host) {
   scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
   CGFloat ss=(CGFloat)JBSigScale;
   if(!(ss>0.0)||!isfinite((double)ss)) ss=1.0;
-  if(ss<0.8) ss=0.8;
+  if(ss<0.5) ss=0.5;
   if(ss>1.3) ss=1.3;
   scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
  }
@@ -2107,7 +2107,7 @@ static void JBCellApply(UIView *host) {
    scaleLayer.position=CGPointMake(frameW*0.5,frameH*0.5);
    CGFloat ss=(CGFloat)JBCellScale;
    if(!(ss>0.0)||!isfinite((double)ss)) ss=1.0;
-   if(ss<0.8) ss=0.8;
+   if(ss<0.5) ss=0.5;
    if(ss>1.3) ss=1.3;
    scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
   }
@@ -2312,7 +2312,7 @@ static void JBReload(void) {
  if(JBPercentDY>40.0) JBPercentDY=40.0;
  JBBatteryScale=JBDoublePref("BatteryScale",1.0);
  if(!(JBBatteryScale>0.0)||!isfinite(JBBatteryScale)) JBBatteryScale=1.0;
- if(JBBatteryScale<0.8) JBBatteryScale=0.8;
+ if(JBBatteryScale<0.5) JBBatteryScale=0.5;
  if(JBBatteryScale>1.3) JBBatteryScale=1.3;
  JBBatOffX=JBDoublePref("BatteryOffsetX",0.0);
  JBBatOffY=JBDoublePref("BatteryOffsetY",0.0);
@@ -2327,7 +2327,7 @@ static void JBReload(void) {
  if(JBSigShape>=JB_SIGNAL_STYLE_COUNT) JBSigShape=JB_SIGNAL_STYLE_COUNT-1;
  JBSigScale=JBDoublePref("SignalScale",1.0);
  if(!(JBSigScale>0.0)||!isfinite(JBSigScale)) JBSigScale=1.0;
- if(JBSigScale<0.8) JBSigScale=0.8;
+ if(JBSigScale<0.5) JBSigScale=0.5;
  if(JBSigScale>1.3) JBSigScale=1.3;
  JBSigOffX=JBDoublePref("SignalOffsetX",0.0);
  JBSigOffY=JBDoublePref("SignalOffsetY",0.0);
@@ -2346,7 +2346,7 @@ static void JBReload(void) {
  if(JBCellShape>=JB_CELLULAR_STYLE_COUNT) JBCellShape=JB_CELLULAR_STYLE_COUNT-1;
  JBCellScale=JBDoublePref("CellularScale",1.0);
  if(!(JBCellScale>0.0)||!isfinite(JBCellScale)) JBCellScale=1.0;
- if(JBCellScale<0.8) JBCellScale=0.8;
+ if(JBCellScale<0.5) JBCellScale=0.5;
  if(JBCellScale>1.3) JBCellScale=1.3;
  JBCellOffX=JBDoublePref("CellularOffsetX",0.0);
  JBCellOffY=JBDoublePref("CellularOffsetY",0.0);

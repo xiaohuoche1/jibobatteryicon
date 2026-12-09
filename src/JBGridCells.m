@@ -312,7 +312,7 @@ static void JBStepperApply(const char *kind, double value) {
         if (value > 8.0) value = 8.0;
     } else if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
                JBEq(kind, "cellularSize")) {
-        if (value < 0.80) value = 0.80;
+        if (value < 0.50) value = 0.50;
         if (value > 1.30) value = 1.30;
     } else if (JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
                JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
