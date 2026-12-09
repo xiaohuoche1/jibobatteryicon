@@ -726,18 +726,21 @@ static void JBBuildShapeCard(id cell) {
     }
 }
 
-/* ---------------- 信号图标卡：5 套 × 5 款 = 25 款，固定双卡组合预览 ----------------
- * 只有一个主题 cell（kind=signal），按 5 个套系分组（每组小标题 + 一排 5 张）。
+/* ---------------- 信号图标卡：8 套 × 5 款 = 40 款，固定双卡组合预览 ----------------
+ * 只有一个主题 cell（kind=signal），按 8 个套系分组（每组小标题 + 一排 5 张）：
+ * 前 5 套（index 0..24）为纯 C 矢量主题；第 6/7/8 套（index 25..39）为奇葩双卡位图
+ * （5 款 × 彩色/白/黑 3 配色，一张整图内含上排 SIM1 / 下排 SIM2，资源在 bundle/weird）。
  * 1.0.36 起下线「单卡｜双卡」手动切换器：设置页固定展示「上主卡条 / 下副卡点」双卡组合
- * 预览（JBSignalCreateDualImage），主题共用同一个 SignalShape（值域 0..24）、全局一个蓝勾。
+ * 预览（矢量 JBSignalCreateDualImage / 位图 JBWeirdSignalCreateImage），主题共用同一个
+ * SignalShape（值域 0..39）、全局一个蓝勾。
  * 状态栏由 SpringBoard 按真机实际卡数自动套形态（单卡画递增条，双卡主卡画条、副卡画同款
- * 主题色点），无需手动切换；SB 侧 SignalMode 恒为 -1 自动，忽略历史残留值。
+ * 主题色点；位图系列直接贴整图），无需手动切换；SB 侧 SignalMode 恒为 -1 自动，忽略历史残留值。
  * 几何/命中全部走 JBSignalTileFrame，构建与点击共用同一套坐标，避免错位。 */
 
 #define JB_SIG_MARGIN      14.0
 #define JB_SIG_GAP         7.0
 #define JB_SIG_COLS        5
-#define JB_SIG_SETS        5
+#define JB_SIG_SETS        8
 #define JB_SIG_TOP_H       24.0   /* 顶部总标题区高度 */
 #define JB_SIG_GTITLE_H    18.0   /* 套系小标题区高度（含上间距） */
 #define JB_SIG_NAME_GAP    2.0
@@ -749,7 +752,10 @@ static const char *JB_SIG_GROUP_NAMES[JB_SIG_SETS] = {
     "第二套 · 潮酷材质",
     "第三套 · 国潮东方",
     "第四套 · 自然森系",
-    "第五套 · 机甲航天"
+    "第五套 · 机甲航天",
+    "第六套 · 奇葩双卡·彩色",
+    "第七套 · 奇葩双卡·白色",
+    "第八套 · 奇葩双卡·黑色"
 };
 
 /* 1.0.36：「单卡｜双卡」手动切换器与 JBSignalMode() 已下线，网格固定双卡组合预览；
@@ -820,7 +826,7 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
     if (current >= JB_SIGNAL_STYLE_COUNT) current = JB_SIGNAL_STYLE_COUNT - 1;
 
     /* 顶部总标题（1.0.36 起固定双卡组合预览，不再区分单/双卡模式名） */
-    id title = JBLabel("25 款主题（上主卡条 / 下副卡点，状态栏按实际卡数自动适配）",
+    id title = JBLabel("40 款主题（25 矢量 + 15 奇葩双卡位图，上下排自动适配）",
                        12.5, JBColorWhite(0.42, 1.0), NO, 0);
     if (title) {
         JBSetFrame(title, CGRectMake(14, 5, size.width - 28, 18));
@@ -859,16 +865,26 @@ static void JBBuildSignalRow(id cell, BOOL dual) {
             }
             JBSendV1(content, "addSubview:", tile);
 
-            /* 满格 4/4 缩略图：单卡设计盒 120x96，双卡组合盒 120x112；内部等比 fit 不变形 */
-            CGFloat imgW = side * 0.96;
-            CGFloat ratio = dual ? (120.0 / 112.0) : (120.0 / 96.0);
-            CGFloat imgH = imgW / ratio;
+            /* 缩略图：矢量满格 4/4（单卡盒 120x96 / 双卡组合盒 120x112）；
+             * 奇葩位图 36:22 横向，固定预览上 4 / 下 2，展示双卡独立格数；均等比 fit 不变形 */
+            BOOL weirdTile = JBWeirdIsStyle(i);
+            CGFloat imgW, imgH;
+            CGImageRef sig = NULL;
+            if (weirdTile) {
+                imgW = side * 0.98;
+                imgH = imgW * (JB_WEIRD_H_PT / JB_WEIRD_W_PT);
+                sig = JBWeirdSignalCreateImage(i, 4, 2, imgW, imgH, scale);
+            } else {
+                imgW = side * 0.96;
+                CGFloat ratio = dual ? (120.0 / 112.0) : (120.0 / 96.0);
+                imgH = imgW / ratio;
+                sig = dual
+                    ? JBSignalCreateDualImage(i, 4, 4, imgW, imgH, scale)
+                    : JBSignalCreateImage(i, 4, 4, imgW, imgH, scale);
+            }
             CGRect imgFrame = CGRectMake((side - imgW) * 0.5, (side - imgH) * 0.5, imgW, imgH);
             id iv = JBViewNew("UIImageView", imgFrame);
             if (iv) {
-                CGImageRef sig = dual
-                    ? JBSignalCreateDualImage(i, 4, 4, imgW, imgH, scale)
-                    : JBSignalCreateImage(i, 4, 4, imgW, imgH, scale);
                 if (sig) {
                     id uiImage = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
                         (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), sig);
@@ -1102,7 +1118,7 @@ static CGRect JBHubCardFrame(CGSize size, int index) {
 }
 
 static const char *JB_HUB_NAME[4] = {"电池图标", "信号图标", "WiFi 图标", "蜂窝图标"};
-static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "25 款主题 · 自动适配", "即将推出", "25 款主题 · 5G/4G/LTE"};
+static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "40 款主题 · 自动适配", "即将推出", "25 款主题 · 5G/4G/LTE"};
 static const int JB_HUB_AVAIL[4]  = {1, 1, 0, 1};
 /* 图标底色（饱和）RGB；不可用项统一灰。蜂窝用青蓝 teal，区别于信号紫/WiFi 蓝/电池绿 */
 static const double JB_HUB_ICON_RGB[4][3] = {

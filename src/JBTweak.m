@@ -101,7 +101,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.37 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.38 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -1159,10 +1159,13 @@ static inline BOOL JBSigRectValid(CGRect r) {
 }
 
 /* 递归收集容器内所有信号视图换算到 dual 坐标系后的 frame 并集，
- * 并取最靠上（y 最小＝主卡/蜂窝数据卡）那一组的 active。 */
-static CGRect JBSigDualUnion(UIView *dual,long long *topActive,long long *topTotal) {
+ * 并取最靠上（y 最小＝主卡/蜂窝数据卡）与最靠下（y 最大＝副卡）两组的 active。
+ * bottomActive/bottomTotal 可传 NULL（旧矢量 combo 只用主卡）。 */
+static CGRect JBSigDualBars(UIView *dual,long long *topActive,long long *topTotal,
+                            long long *bottomActive,long long *bottomTotal) {
  CGRect unionRect=CGRectNull;
- double bestY=1e9; long long bestA=4,bestT=4;
+ double bestY=1e9,worstY=-1e9;
+ long long bestA=4,bestT=4,worstA=0,worstT=4;
  NSMutableArray *stack=[NSMutableArray arrayWithObject:dual];
  while(stack.count) {
   UIView *v=stack.lastObject;
@@ -1174,6 +1177,7 @@ static CGRect JBSigDualUnion(UIView *dual,long long *topActive,long long *topTot
     if(JBSigRectValid(rf) && rf.size.width>0.5 && rf.size.height>0.5) {
      unionRect=CGRectIsNull(unionRect)?rf:CGRectUnion(unionRect,rf);
      if(rf.origin.y<bestY) {bestY=rf.origin.y;bestA=a;bestT=t;}
+     if(rf.origin.y>worstY) {worstY=rf.origin.y;worstA=a;worstT=t;}
     }
    }
   }
@@ -1181,6 +1185,8 @@ static CGRect JBSigDualUnion(UIView *dual,long long *topActive,long long *topTot
  }
  if(topActive) *topActive=bestA;
  if(topTotal) *topTotal=bestT;
+ if(bottomActive) *bottomActive=worstA;
+ if(bottomTotal) *bottomTotal=worstT;
  return unionRect;
 }
 
@@ -1237,8 +1243,8 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
  CGFloat W=dual.bounds.size.width,H=dual.bounds.size.height;
  if(W<2.0 || H<2.0) return;
 
- long long topA=active,topT=total;
- CGRect unionRect=JBSigDualUnion(dual,&topA,&topT);
+ long long topA=active,topT=total,botA=0,botT=4;
+ CGRect unionRect=JBSigDualBars(dual,&topA,&topT,&botA,&botT);
  /* 几何无效（子视图尚未布局 / 被系统隐藏 / App 切换过渡态）时绝不隐藏原生，
   * 避免「原生已藏、combo 没画」的空白；等下一次有效 layout 再处理。 */
  if(!JBSigRectValid(unionRect) || unionRect.size.width<2.0 || unionRect.size.height<2.0) {
@@ -1248,26 +1254,42 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
  CGRect fitRect=unionRect;
 
  int style=JBSigShape;
+ BOOL weird=JBWeirdIsStyle(style);
  double sc=JBPixelScale();
 
- /* 先按宽度预算几何，异常小则放弃，不进入 hide。 */
- double frameW=JBSnap(fitRect.size.width*1.08,sc);
- double frameH=JBSnap(frameW*(112.0/120.0),sc);
- double capH=fmax(fitRect.size.height*2.4,dual.bounds.size.height*2.6);
- if(frameH>capH) frameH=JBSnap(capH,sc);
- double capW=fitRect.size.width*1.30;
- if(frameW>capW) frameW=JBSnap(capW,sc);
+ /* 先预算几何，异常小则放弃，不进入 hide。 */
+ double frameW,frameH;
+ if(weird) {
+  /* 奇葩整图 36:22 横向：以 union 宽为基准外扩、高度按比例；高度/宽度双上限，
+   * 防止压到相邻 WiFi/电池；位图内部还会 aspect-fit，绝不拉伸。 */
+  double ar=JB_WEIRD_W_PT/JB_WEIRD_H_PT;
+  double availW=fitRect.size.width*1.18;
+  double availH=fmax(fitRect.size.height*1.12,dual.bounds.size.height*1.25);
+  frameW=availW; frameH=frameW/ar;
+  if(frameH>availH){ frameH=availH; frameW=frameH*ar; }
+  double capW=fitRect.size.width*1.40;
+  if(frameW>capW){ frameW=capW; frameH=frameW/ar; }
+  frameW=JBSnap(frameW,sc); frameH=JBSnap(frameH,sc);
+ } else {
+  frameW=JBSnap(fitRect.size.width*1.08,sc);
+  frameH=JBSnap(frameW*(112.0/120.0),sc);
+  double capH=fmax(fitRect.size.height*2.4,dual.bounds.size.height*2.6);
+  if(frameH>capH) frameH=JBSnap(capH,sc);
+  double capW=fitRect.size.width*1.30;
+  if(frameW>capW) frameW=JBSnap(capW,sc);
+  frameW=JBSnap(frameW,sc); frameH=JBSnap(frameH,sc);
+ }
  if(!(frameW>=4.0) || !(frameH>=4.0)) {
-  JBLog("dual combo skip cls=%s reason=frame-tiny frame=%.1fx%.1f fit=%.1fx%.1f",
-        class_getName(dual.class),frameW,frameH,fitRect.size.width,fitRect.size.height);
+  JBLog("dual combo skip cls=%s reason=frame-tiny weird=%d frame=%.1fx%.1f fit=%.1fx%.1f",
+        class_getName(dual.class),weird?1:0,frameW,frameH,fitRect.size.width,fitRect.size.height);
   return;
  }
 
  /* 重绘签名：几何/格数/样式/缩放/模式变化才重建位图，避免 layout 高频重绘。 */
- char sigBuf[192];
- snprintf(sigBuf,sizeof(sigBuf),"%.2f,%.2f,%.2f,%.2f,%lld,%lld,%d,%.2f,%d",
+ char sigBuf[224];
+ snprintf(sigBuf,sizeof(sigBuf),"%.2f,%.2f,%.2f,%.2f,%lld,%lld,%lld,%d,%.2f,%d,%d",
           fitRect.origin.x,fitRect.origin.y,fitRect.size.width,fitRect.size.height,
-          topA,topT,style,sc,JBSigMode);
+          topA,topT,botA,style,sc,JBSigMode,weird?1:0);
  NSString *sig=JBStr(sigBuf);
  NSString *lastSig=objc_getAssociatedObject(dual,&JBSigDualSigKey);
  BOOL same=(lastSig && [lastSig isEqualToString:sig]);
@@ -1332,16 +1354,18 @@ static void JBSigApplyDualContainer(UIView *dual,long long active,long long tota
    if(ss>1.3) ss=1.3;
    scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
   }
-  CGImageRef img=JBSignalCreateDualImage(style,(int)topA,(int)topT,frameW,frameH,sc);
+  CGImageRef img=weird
+    ? JBWeirdSignalCreateImage(style,(int)topA,(int)botA,frameW,frameH,sc)
+    : JBSignalCreateDualImage(style,(int)topA,(int)topT,frameW,frameH,sc);
   if(img && scaleLayer) {
    scaleLayer.contents=(__bridge id)img;
    scaleLayer.contentsScale=sc;
    CGImageRelease(img);
    objc_setAssociatedObject(dual,&JBSigDualSigKey,sig,OBJC_ASSOCIATION_COPY_NONATOMIC);
-   JBLog("dual combo cls=%s dualB=%.1fx%.1f fit=(%.1f,%.1f %.1fx%.1f) frame=%.1fx%.1f active=%lld/%lld style=%d scale=%.2f reattach=%d created=%d -> draw",
+   JBLog("dual combo cls=%s dualB=%.1fx%.1f fit=(%.1f,%.1f %.1fx%.1f) frame=%.1fx%.1f active=%lld/%lld sim2=%lld style=%d weird=%d scale=%.2f reattach=%d created=%d -> draw",
          class_getName(dual.class),W,H,
          fitRect.origin.x,fitRect.origin.y,fitRect.size.width,fitRect.size.height,
-         frameW,frameH,topA,topT,style,JBSigScale,reattached,created);
+         frameW,frameH,topA,topT,botA,style,weird?1:0,JBSigScale,reattached,created);
   } else {
    JBSigReveal(state); /* 出图失败：恢复原生，避免空白；不记录签名以便下次重试 */
   }
@@ -1439,6 +1463,13 @@ static void JBSigApply(UIView *host) {
  /* 强制双卡但本机只有一个信号宿主（单卡机）：在唯一 host 内画「上条下点」组合图模拟双卡 */
  BOOL combo=(sigMode==1 && hostCount<2);
  int sigStyle=JBSigShape;
+ BOOL weird=JBWeirdIsStyle(sigStyle);
+ /* 奇葩整图已含上/下两排：副卡矮 host 不再单独画点，直接恢复原生，避免两组皮肤 */
+ if(weird && secondary) {
+  JBLog("sig weird: restore secondary host effH=%.1f hosts=%lu",effH,(unsigned long)hostCount);
+  JBSigRestore(host);
+  return;
+ }
  if(JBShouldLog([JBStr("sigok/") stringByAppendingString:logName],12))
   JBLog("sig apply %s super=%s active=%lld total=%lld bounds=%.1fx%.1f@(%.1f,%.1f) effH=%.1f tf=%.3f,%.3f hosts=%lu mode=%d autoDual=%d dual=%d role=%s combo=%d style=%d scale=%.2f -> draw",
         object_getClassName(host),sigSupName.UTF8String,active,total,hostW,hostH,
@@ -1484,7 +1515,17 @@ static void JBSigApply(UIView *host) {
  double padY=secondary?hostH*0.05:hostH*0.16;
  double frameW=JBSnap(hostW+padX*2.0,sc);
  double frameH=JBSnap(hostH+padY*2.0,sc);
- if(combo) {
+ if(weird) {
+  /* 奇葩整图 36:22 横向：单卡/无容器兜底时以状态栏高度为基准外扩，
+   * 宽度按比例反推并设上限，避免压到相邻图标；位图内部 aspect-fit 不变形。 */
+  double ar=JB_WEIRD_W_PT/JB_WEIRD_H_PT;
+  double maxH=hostH*2.4;
+  double fw=maxH*ar;
+  double maxW=hostW*2.3;
+  if(fw>maxW){ fw=maxW; maxH=fw/ar; }
+  frameW=JBSnap(fw,sc);
+  frameH=JBSnap(maxH,sc);
+ } else if(combo) {
   /* 单卡机强制双卡：组合图设计盒 120x112，按宽度适配、高度按比例外扩，
    * 最多到 hostH*2.6，避免过度溢出状态栏；真机若错位再按日志微调。 */
   double comboH=frameW*(112.0/120.0);
@@ -1504,12 +1545,15 @@ static void JBSigApply(UIView *host) {
   if(ss>1.3) ss=1.3;
   scaleLayer.transform=CATransform3DMakeScale(ss,ss,1.0);
  }
- /* 单卡机强制双卡画「上条下点」组合图；真机双卡主卡画递增条、副卡画主题色点。 */
- CGImageRef img=combo
-   ? JBSignalCreateDualImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
-   : (secondary
-      ? JBSignalCreateDotsImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
-      : JBSignalCreateImage(sigStyle,(int)active,(int)total,frameW,frameH,sc));
+ /* 奇葩位图整图（单卡兜底 sim2=0 暗槽）；否则单卡强制双卡画组合图，
+  * 真机双卡主卡画递增条、副卡画主题色点。 */
+ CGImageRef img=weird
+   ? JBWeirdSignalCreateImage(sigStyle,(int)active,0,frameW,frameH,sc)
+   : (combo
+      ? JBSignalCreateDualImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
+      : (secondary
+         ? JBSignalCreateDotsImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)
+         : JBSignalCreateImage(sigStyle,(int)active,(int)total,frameW,frameH,sc)));
  if(img && scaleLayer) {
   scaleLayer.contents=(__bridge id)img;
   scaleLayer.contentsScale=sc;

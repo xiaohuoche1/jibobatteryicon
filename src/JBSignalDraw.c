@@ -14,6 +14,9 @@
 #include "JBSignalDraw.h"
 #include <math.h>
 #include <string.h>
+#include <stdio.h>
+#include <limits.h>
+#include <dlfcn.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -1856,7 +1859,13 @@ static const char *const SIG_NAMES[JB_SIGNAL_STYLE_COUNT] = {
     "赛博脉冲", "赤焰流光", "冰晶棱镜", "曜银金属", "星空极光",
     "朱砂祥云", "青花缠枝", "鎏金回纹", "水墨远山", "敦煌飞天",
     "森林叶脉", "海浪波纹", "落日余晖", "樱花纷飞", "薄荷气泡",
-    "机甲装甲", "火箭升空", "能量核心", "雷达扫描", "宇航舷窗"
+    "机甲装甲", "火箭升空", "能量核心", "雷达扫描", "宇航舷窗",
+    /* 25..29 奇葩双卡 · 彩色（整图位图，上排 SIM1 / 下排 SIM2） */
+    "独眼蹭网", "骷髅满格", "赛博漏电", "触手偷网", "咸鱼接收",
+    /* 30..34 奇葩双卡 · 白色（深色状态栏底） */
+    "独眼蹭网", "骷髅满格", "赛博漏电", "触手偷网", "咸鱼接收",
+    /* 35..39 奇葩双卡 · 黑色（浅色状态栏底） */
+    "独眼蹭网", "骷髅满格", "赛博漏电", "触手偷网", "咸鱼接收"
 };
 static const char *const SIG_DESCS[JB_SIGNAL_STYLE_COUNT] = {
     "青蓝紫粉渐变 · 外发光",
@@ -1883,7 +1892,25 @@ static const char *const SIG_DESCS[JB_SIGNAL_STYLE_COUNT] = {
     "白箭体红锥 · 橙黄尾焰",
     "深色槽 · 青蓝能量柱核心",
     "荧光绿雷达屏 · 扫描波",
-    "深空蓝 · 金属舷窗星空"
+    "深空蓝 · 金属舷窗星空",
+    /* 25..29 奇葩双卡 · 彩色 */
+    "奇葩双卡整图·彩色：独眼怪兽，上卡/下卡独立格数",
+    "奇葩双卡整图·彩色：骷髅骨头，上卡/下卡独立格数",
+    "奇葩双卡整图·彩色：赛博闪电，上卡/下卡独立格数",
+    "奇葩双卡整图·彩色：粉色触手，上卡/下卡独立格数",
+    "奇葩双卡整图·彩色：咸鱼三角，上卡/下卡独立格数",
+    /* 30..34 奇葩双卡 · 白色（深底） */
+    "奇葩双卡整图·白色：深底状态栏，独眼怪兽",
+    "奇葩双卡整图·白色：深底状态栏，骷髅骨头",
+    "奇葩双卡整图·白色：深底状态栏，赛博闪电",
+    "奇葩双卡整图·白色：深底状态栏，粉色触手",
+    "奇葩双卡整图·白色：深底状态栏，咸鱼三角",
+    /* 35..39 奇葩双卡 · 黑色（浅底） */
+    "奇葩双卡整图·黑色：浅底状态栏，独眼怪兽",
+    "奇葩双卡整图·黑色：浅底状态栏，骷髅骨头",
+    "奇葩双卡整图·黑色：浅底状态栏，赛博闪电",
+    "奇葩双卡整图·黑色：浅底状态栏，粉色触手",
+    "奇葩双卡整图·黑色：浅底状态栏，咸鱼三角"
 };
 
 const char *JBSignalStyleName(int style) {
@@ -1893,6 +1920,106 @@ const char *JBSignalStyleName(int style) {
 const char *JBSignalStyleDesc(int style) {
     if (style < 0 || style >= JB_SIGNAL_STYLE_COUNT) return "";
     return SIG_DESCS[style];
+}
+
+/* ==========================================================================
+ * 奇葩双卡位图系列（Weird Signal Icons Dual SIM，index 25..39）
+ *
+ * 与前 25 款矢量主题不同，这 15 款是现成 PNG 整图（一张图内上排 SIM1、下排
+ * SIM2，各 0..4 格），资源在 JiboBatteryIconResources.bundle/weird/。
+ * 本文件同时编入 SB 与 Prefs 两个 dylib：用 dladdr 取本函数所在 dylib 目录，
+ * 两个 dylib 都与 Resources.bundle 同处 TweakInject 目录，故拼出的路径一致。
+ * 纯 C + CoreGraphics（CGDataProvider / CGImageCreateWithPNGDataProvider），
+ * 不依赖 ImageIO framework，也不引入 ObjC 字符串字面量。
+ * ==========================================================================*/
+
+int JBWeirdIsStyle(int style) {
+    return style >= JB_WEIRD_START && style < JB_WEIRD_START + JB_WEIRD_COUNT;
+}
+
+void JBWeirdDecode(int style, int *design, int *mode) {
+    int k = style - JB_WEIRD_START;
+    if (k < 0 || k >= JB_WEIRD_COUNT) k = 0;
+    if (mode) *mode = k / JB_WEIRD_DESIGNS;   /* 0=color 1=white 2=black */
+    if (design) *design = k % JB_WEIRD_DESIGNS;
+}
+
+const char *JBWeirdModeName(int mode) {
+    static const char *const names[JB_WEIRD_MODES] = {"color", "white", "black"};
+    if (mode < 0 || mode >= JB_WEIRD_MODES) return names[0];
+    return names[mode];
+}
+
+/* 定位 <dylib目录>/JiboBatteryIconResources.bundle/weird，成功返回 1。 */
+static int JBWeirdBundleDir(char *out, size_t outSize) {
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (!dladdr((const void *)&JBWeirdSignalCreateImage, &info) || !info.dli_fname)
+        return 0;
+    const char *slash = strrchr(info.dli_fname, '/');
+    if (!slash) return 0;
+    size_t dirLen = (size_t)(slash - info.dli_fname);
+    int n = snprintf(out, outSize, "%.*s/JiboBatteryIconResources.bundle/weird",
+                     (int)dirLen, info.dli_fname);
+    return n > 0 && (size_t)n < outSize;
+}
+
+CGImageRef JBWeirdSignalCreateImage(int style, int sim1, int sim2,
+                                    double wPt, double hPt, double scale) {
+    if (!JBWeirdIsStyle(style)) return NULL;
+    if (wPt <= 0.0 || hPt <= 0.0) return NULL;
+    if (scale <= 0.0) scale = 2.0;
+    if (sim1 < 0) sim1 = 0; else if (sim1 > 4) sim1 = 4;
+    if (sim2 < 0) sim2 = 0; else if (sim2 > 4) sim2 = 4;
+
+    int design = 0, mode = 0;
+    JBWeirdDecode(style, &design, &mode);
+    int pickScale = (scale >= 2.5) ? 3 : 2;   /* 主流 @3x，老设备 @2x */
+
+    char dir[PATH_MAX];
+    if (!JBWeirdBundleDir(dir, sizeof(dir))) return NULL;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/w%02d_%s_%d_%d@%dx.png",
+                     dir, design + 1, JBWeirdModeName(mode), sim1, sim2, pickScale);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return NULL;
+
+    CGDataProviderRef provider = CGDataProviderCreateWithFilename(path);
+    if (!provider) return NULL;
+    CGImageRef src = CGImageCreateWithPNGDataProvider(provider, NULL, true,
+                                                      kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    if (!src) return NULL;
+
+    size_t wPx = (size_t)ceil(wPt * scale);
+    size_t hPx = (size_t)ceil(hPt * scale);
+    if (wPx < 2 || hPx < 2) { CGImageRelease(src); return NULL; }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, wPx, hPx, 8, 0, cs,
+                                            kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { CGImageRelease(src); return NULL; }
+
+    /* aspect-fit：源图与目标盒比例不一致时居中留边，绝不拉伸变形 */
+    size_t sw = CGImageGetWidth(src), sh = CGImageGetHeight(src);
+    double dw = (double)wPx, dh = (double)hPx;
+    if (sw > 0 && sh > 0) {
+        double ar = (double)sw / (double)sh;
+        if (dw / dh > ar) dw = dh * ar;
+        else dh = dw / ar;
+    }
+    CGRect dst = CGRectMake(((double)wPx - dw) * 0.5, ((double)hPx - dh) * 0.5, dw, dh);
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    /* bitmap context 原点在左下，PNG 原点在左上：翻转 y 后按左上坐标绘制 */
+    CGContextTranslateCTM(ctx, 0.0, (CGFloat)hPx);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGContextDrawImage(ctx, dst, src);
+    CGImageRelease(src);
+
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;
 }
 
 /* ---------------- 主绘制入口 ---------------- */
@@ -1922,6 +2049,7 @@ void JBSignalDraw(CGContextRef ctx, CGRect rect, int style,
                   int activeBars, int totalBars, int dark) {
     (void)totalBars; (void)dark;
     if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+    if (JBWeirdIsStyle(style)) return; /* 位图系列不走矢量绘制 */
     if (style < 0 || style >= JB_SIGNAL_STYLE_COUNT) style = 0;
     if (activeBars < 0) activeBars = 0;
     if (activeBars > 4) activeBars = 4; /* iOS 蜂窝信号固定 4 格 */
@@ -1949,6 +2077,7 @@ void JBSignalDraw(CGContextRef ctx, CGRect rect, int style,
 
 CGImageRef JBSignalCreateImage(int style, int activeBars, int totalBars,
                                double wPt, double hPt, double scale) {
+    if (JBWeirdIsStyle(style)) return NULL; /* 位图系列走 JBWeirdSignalCreateImage */
     if (wPt <= 0.0 || hPt <= 0.0) return NULL;
     if (scale <= 0.0) scale = 2.0;
     size_t wPx = (size_t)ceil(wPt * scale);
@@ -2082,6 +2211,7 @@ void JBSignalDrawDots(CGContextRef ctx, CGRect rect, int style,
                       int activeBars, int totalBars, int dark) {
     (void)totalBars; (void)dark;
     if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+    if (JBWeirdIsStyle(style)) return;
     if (style < 0 || style >= JB_SIGNAL_STYLE_COUNT) style = 0;
     if (activeBars < 0) activeBars = 0;
     if (activeBars > 4) activeBars = 4;
@@ -2112,6 +2242,7 @@ void JBSignalDrawDualCombo(CGContextRef ctx, CGRect rect, int style,
                            int activeBars, int totalBars, int dark) {
     (void)totalBars; (void)dark;
     if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+    if (JBWeirdIsStyle(style)) return;
     if (style < 0 || style >= JB_SIGNAL_STYLE_COUNT) style = 0;
     if (activeBars < 0) activeBars = 0;
     if (activeBars > 4) activeBars = 4;
@@ -2154,6 +2285,7 @@ void JBSignalDrawDualCombo(CGContextRef ctx, CGRect rect, int style,
 
 CGImageRef JBSignalCreateDotsImage(int style, int activeBars, int totalBars,
                                    double wPt, double hPt, double scale) {
+    if (JBWeirdIsStyle(style)) return NULL;
     if (wPt <= 0.0 || hPt <= 0.0) return NULL;
     if (scale <= 0.0) scale = 2.0;
     size_t wPx = (size_t)ceil(wPt * scale);
@@ -2176,6 +2308,7 @@ CGImageRef JBSignalCreateDotsImage(int style, int activeBars, int totalBars,
 
 CGImageRef JBSignalCreateDualImage(int style, int activeBars, int totalBars,
                                    double wPt, double hPt, double scale) {
+    if (JBWeirdIsStyle(style)) return NULL;
     if (wPt <= 0.0 || hPt <= 0.0) return NULL;
     if (scale <= 0.0) scale = 2.0;
     size_t wPx = (size_t)ceil(wPt * scale);
