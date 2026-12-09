@@ -6,7 +6,7 @@
 判为「旧式面板插件」，无法接管名称 / 图标 / 排序。1.0.34 改为标准 PreferenceBundle：
 
   入口  layout/Library/PreferenceLoader/Preferences/JiboBatteryIcon.plist
-        只保留 entry（bundle / detail / isController / icon / label）+ title；
+        顶层只保留 entry（bundle / detail / isController / icon / label），与 theos 模板一致；
   bundle layout/Library/PreferenceBundles/JiboBatteryIcon.bundle/
         Info.plist（NSPrincipalClass=JBRootListController）
         Root.plist（全部 items + title，由 JBRootListController 加载）
@@ -87,9 +87,10 @@ def main() -> None:
         if src.exists():
             shutil.copy2(src, BUNDLE_DIR / name)
 
-    # 5) 写精简入口 plist（只 entry + title，标准 PreferenceBundle 入口）
+    # 5) 写精简入口 plist（标准 PreferenceBundle 入口：顶层只有 entry，
+    #    与 theos preference_bundle 模板 / 已真机验证的 WeatherClock 结构一致；
+    #    列表显示名来自 entry.label，不需要顶层 title）
     new_entry = {
-        "title": "季伯状态栏",
         "entry": {
             "bundle": BUNDLE_NAME,
             "cell": "PSLinkCell",

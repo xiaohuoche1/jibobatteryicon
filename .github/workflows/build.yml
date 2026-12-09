@@ -35,8 +35,8 @@ jobs:
             dpkg-deb -x "$d" /tmp/chk
             echo "--- dylib 架构 ---"
             find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
-            echo "--- 设置页版本标签 ---"
-            find /tmp/chk -path '*PreferenceLoader*' -name 'JiboBatteryIcon.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u
+            echo "--- 设置页版本标签（入口 + PreferenceBundle/Root.plist）---"
+            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u
             echo "--- 安装路径前缀 ---"
             find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
           done
