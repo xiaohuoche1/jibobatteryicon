@@ -25,6 +25,7 @@
 #include "JBSignalDraw.h"
 #include "JBCellularDraw.h"
 #include "JBWifiDraw.h"
+#include "JBDuoDraw.h"
 #include "JBBridge.h"
 
 static const CGFloat JBThemePalette[9][3] = {
@@ -287,6 +288,12 @@ static const char *JBStepperKey(const char *kind) {
     if (JBEq(kind, "cellularOffsetY")) return "CellularOffsetY";
     if (JBEq(kind, "wifiOffsetX")) return "WifiOffsetX";
     if (JBEq(kind, "wifiOffsetY")) return "WifiOffsetY";
+    if (JBEq(kind, "duoSize")) return "DuoScale";
+    if (JBEq(kind, "duoOffsetX")) return "DuoOffsetX";
+    if (JBEq(kind, "duoOffsetY")) return "DuoOffsetY";
+    if (JBEq(kind, "duoCenterX")) return "DuoCenterX";
+    if (JBEq(kind, "duoCenterY")) return "DuoCenterY";
+    if (JBEq(kind, "duoFontScale")) return "DuoFontScale";
     return "";
 }
 
@@ -307,6 +314,12 @@ static double JBStepperValue(const char *kind) {
     if (JBEq(kind, "cellularOffsetY")) return JBBridgeReadNumber("CellularOffsetY", 0.0);
     if (JBEq(kind, "wifiOffsetX")) return JBBridgeReadNumber("WifiOffsetX", 0.0);
     if (JBEq(kind, "wifiOffsetY")) return JBBridgeReadNumber("WifiOffsetY", 0.0);
+    if (JBEq(kind, "duoSize")) return JBBridgeReadNumber("DuoScale", 1.0);
+    if (JBEq(kind, "duoOffsetX")) return JBBridgeReadNumber("DuoOffsetX", 0.0);
+    if (JBEq(kind, "duoOffsetY")) return JBBridgeReadNumber("DuoOffsetY", 0.0);
+    if (JBEq(kind, "duoCenterX")) return JBBridgeReadNumber("DuoCenterX", 0.0);
+    if (JBEq(kind, "duoCenterY")) return JBBridgeReadNumber("DuoCenterY", 0.0);
+    if (JBEq(kind, "duoFontScale")) return JBBridgeReadNumber("DuoFontScale", 1.0);
     return 0;
 }
 
@@ -328,6 +341,18 @@ static void JBStepperApply(const char *kind, double value) {
                JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY")) {
         if (value < -20.0) value = -20.0;
         if (value > 20.0) value = 20.0;
+    } else if (JBEq(kind, "duoFontScale")) {
+        if (value < 0.70) value = 0.70;
+        if (value > 1.50) value = 1.50;
+    } else if (JBEq(kind, "duoSize")) {
+        if (value < 0.50) value = 0.50;
+        if (value > 1.50) value = 1.50;
+    } else if (JBEq(kind, "duoOffsetX") || JBEq(kind, "duoOffsetY")) {
+        if (value < -30.0) value = -30.0;
+        if (value > 30.0) value = 30.0;
+    } else if (JBEq(kind, "duoCenterX") || JBEq(kind, "duoCenterY")) {
+        if (value < -15.0) value = -15.0;
+        if (value > 15.0) value = 15.0;
     } else {
         if (value < -40) value = -40;
         if (value > 40) value = 40;
@@ -1307,24 +1332,31 @@ static void JBBuildWifiCard(id cell) { JBBuildWifiRow(cell); }
 #define JB_HUB_PAD 14.0
 
 static CGRect JBHubCardFrame(CGSize size, int index) {
+    const int rows = 3; /* 5 张卡：前 4 张 2×2，第 5 张 Duo 跨两列横幅 */
     int col = index % 2;
     int row = index / 2;
     CGFloat w = (size.width - JB_HUB_PAD * 2.0 - JB_HUB_GAP) / 2.0;
-    CGFloat h = (size.height - JB_HUB_PAD * 2.0 - JB_HUB_GAP) / 2.0;
+    CGFloat h = (size.height - JB_HUB_PAD * 2.0 - JB_HUB_GAP * (rows - 1)) / rows;
     CGFloat x = JB_HUB_PAD + (CGFloat)col * (w + JB_HUB_GAP);
     CGFloat y = JB_HUB_PAD + (CGFloat)row * (h + JB_HUB_GAP);
+    if (index == 4) { /* Duo 三合一：第三行跨两列横幅 */
+        x = JB_HUB_PAD;
+        w = size.width - JB_HUB_PAD * 2.0;
+    }
     return CGRectMake(x, y, w, h);
 }
 
-static const char *JB_HUB_NAME[4] = {"电池图标", "信号图标", "WiFi 图标", "蜂窝图标"};
-static const char *JB_HUB_SUB[4]  = {"形状 · 颜色 · 描边", "35 款主题 · 自动适配", "25 款主题 · 信号强度", "25 款主题 · 5G/4G/LTE"};
-static const int JB_HUB_AVAIL[4]  = {1, 1, 1, 1};
-/* 图标底色（饱和）RGB；不可用项统一灰。蜂窝用青蓝 teal，区别于信号紫/WiFi 蓝/电池绿 */
-static const double JB_HUB_ICON_RGB[4][3] = {
+static const char *JB_HUB_NAME[5] = {"电池图标", "信号图标", "WiFi 图标", "蜂窝图标", "Duo 三合一"};
+static const char *JB_HUB_SUB[5]  = {"形状 · 颜色 · 描边", "35 款主题 · 自动适配", "25 款主题 · 信号强度", "25 款主题 · 5G/4G/LTE", "原装圆环 · 增强可选"};
+static const int JB_HUB_AVAIL[5]  = {1, 1, 1, 1, 1};
+/* 图标底色（饱和）RGB；不可用项统一灰。蜂窝用青蓝 teal，区别于信号紫/WiFi 蓝/电池绿；
+ * Duo 用深灰黑，贴合 iPhone Duo 原装黑白圆环。 */
+static const double JB_HUB_ICON_RGB[5][3] = {
     {0.180, 0.810, 0.340},
     {0.420, 0.360, 0.980},
     {0.000, 0.478, 1.000},
-    {0.050, 0.720, 0.780}
+    {0.050, 0.720, 0.780},
+    {0.120, 0.120, 0.140}
 };
 
 /* 在 side×side 位图上画白色 glyph（电池/信号条/WiFi/SIM），返回 UIImage。
@@ -1421,9 +1453,10 @@ static void JBBuildHub(id cell) {
         double sc = ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale"));
         if (sc > 0.0) scale = sc;
     }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         CGRect f = JBHubCardFrame(size, i);
         BOOL avail = JB_HUB_AVAIL[i] != 0;
+        BOOL duo = (i == 4);
         id card = JBViewNew("UIView", f);
         if (!card) continue;
         if (avail) {
@@ -1435,9 +1468,12 @@ static void JBBuildHub(id cell) {
         JBSendD(JBSend0(card, "layer"), "setCornerRadius:", 16.0);
         JBSendV1(content, "addSubview:", card);
 
-        /* 彩色图标底 + 白色 glyph */
+        /* 彩色图标底 + 白色 glyph；Duo 横幅卡图标垂直居中，其余左上 */
         CGFloat iconSide = 50.0;
-        id iconBg = JBViewNew("UIView", CGRectMake(14, 14, iconSide, iconSide));
+        CGRect iconFrame = duo
+            ? CGRectMake(16, (f.size.height - iconSide) * 0.5, iconSide, iconSide)
+            : CGRectMake(14, 14, iconSide, iconSide);
+        id iconBg = JBViewNew("UIView", iconFrame);
         if (iconBg) {
             if (avail)
                 JBSendV1(iconBg, "setBackgroundColor:",
@@ -1446,33 +1482,74 @@ static void JBBuildHub(id cell) {
                 JBSendV1(iconBg, "setBackgroundColor:", JBColorWhite(0.78, 1.0));
             JBSendD(JBSend0(iconBg, "layer"), "setCornerRadius:", 13.0);
             JBSendV1(card, "addSubview:", iconBg);
-            UIImage *glyph = JBHubGlyphImage(i, iconSide, scale);
-            if (glyph) {
-                id iv = JBViewNew("UIImageView",
-                                  CGRectMake(iconSide*0.18, iconSide*0.18, iconSide*0.64, iconSide*0.64));
-                if (iv) {
-                    JBSendV1(iv, "setImage:", glyph);
-                    JBSendV1(iconBg, "addSubview:", iv);
+
+            if (duo) {
+                /* Duo 入口直接复用权威绘制层：深底上的白色原装圆环（64% / WiFi 满格） */
+                JBDuoState st = {0};
+                st.valid = 1;
+                st.batteryPct = 64;
+                st.wifiOn = 1;
+                st.wifiBars = 3;
+                st.cellBars = 4;
+                st.cellTotal = 4;
+                st.dark = 1;
+                JBDuoPrefs pf = JBDuoDefaultPrefs();
+                CGFloat gs = iconSide * 0.82;
+                CGImageRef duoImg = JBDuoCreateImage(gs, gs, scale, &st, &pf);
+                if (duoImg) {
+                    UIImage *duoUI = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+                        (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), duoImg);
+                    CGImageRelease(duoImg);
+                    if (duoUI) {
+                        id iv = JBViewNew("UIImageView",
+                                          CGRectMake((iconSide - gs) * 0.5, (iconSide - gs) * 0.5, gs, gs));
+                        if (iv) {
+                            JBSendV1(iv, "setImage:", duoUI);
+                            JBSendV1(iconBg, "addSubview:", iv);
+                        }
+                    }
+                }
+            } else {
+                UIImage *glyph = JBHubGlyphImage(i, iconSide, scale);
+                if (glyph) {
+                    id iv = JBViewNew("UIImageView",
+                                      CGRectMake(iconSide*0.18, iconSide*0.18, iconSide*0.64, iconSide*0.64));
+                    if (iv) {
+                        JBSendV1(iv, "setImage:", glyph);
+                        JBSendV1(iconBg, "addSubview:", iv);
+                    }
                 }
             }
         }
 
+        /* Duo 横幅：文字在图标右侧垂直居中；其余小卡：名称/副标题在图标下方 */
+        CGFloat textX = duo ? 80.0 : 14.0;
+        CGFloat textW = f.size.width - textX - (duo ? 46.0 : 28.0);
+        CGRect nameFrame = duo
+            ? CGRectMake(textX, f.size.height * 0.5 - 21, textW, 22)
+            : CGRectMake(14, 74, f.size.width - 28, 22);
+        CGRect subFrame = duo
+            ? CGRectMake(textX, f.size.height * 0.5 + 3, textW, 16)
+            : CGRectMake(14, 98, f.size.width - 28, 16);
         id name = JBLabel(JB_HUB_NAME[i], 16.5,
                           avail ? JBColorWhite(0.0, 1.0) : JBColorWhite(0.45, 1.0), YES, 0);
         if (name) {
-            JBSetFrame(name, CGRectMake(14, 74, f.size.width - 28, 22));
+            JBSetFrame(name, nameFrame);
             JBSendV1(card, "addSubview:", name);
         }
         id sub = JBLabel(JB_HUB_SUB[i], 11.5,
                          avail ? JBColorWhite(0.42, 1.0) : JBColorWhite(0.55, 1.0), NO, 0);
         if (sub) {
-            JBSetFrame(sub, CGRectMake(14, 98, f.size.width - 28, 16));
+            JBSetFrame(sub, subFrame);
             JBSendV1(card, "addSubview:", sub);
         }
         if (avail) {
             id chev = JBLabel("\xE2\x80\xBA", 22.0, JBColorWhite(0.60, 1.0), NO, 1); /* › */
             if (chev) {
-                JBSetFrame(chev, CGRectMake(f.size.width - 36, 8, 26, 26));
+                CGRect cf = duo
+                    ? CGRectMake(f.size.width - 38, (f.size.height - 26) * 0.5, 26, 26)
+                    : CGRectMake(f.size.width - 36, 8, 26, 26);
+                JBSetFrame(chev, cf);
                 JBSendV1(card, "addSubview:", chev);
             }
         } else {
@@ -1565,7 +1642,8 @@ static void JBBuildStepper(id cell, const char *kind) {
     }
     char valueText[16];
     if (JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
-        JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize"))
+        JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize") ||
+        JBEq(kind, "duoSize") || JBEq(kind, "duoFontScale"))
         snprintf(valueText, sizeof valueText, "%.2f", JBStepperValue(kind));
     else
         snprintf(valueText, sizeof valueText, "%.1f", JBStepperValue(kind));
@@ -1582,6 +1660,110 @@ static void JBBuildStepper(id cell, const char *kind) {
             JBSendV1(sep, "setBackgroundColor:", JBColorWhite(0.875, 1.0));
             JBSendV1(boxView, "addSubview:", sep);
         }
+    }
+}
+
+/* ---------------- Duo 数字位置三选一（关闭 / 环顶缺口 / 环内居中） ---------------- */
+
+static void JBBuildDuoNumPos(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    const int count = 3;
+    int current = JBBridgeReadInt("DuoNumPos", 0);
+    if (current < 0) current = 0;
+    if (current > count - 1) current = count - 1;
+    UIColor *blue = JBAccentBlue();
+    const char *names[3] = {"关闭", "环顶缺口", "环内居中"};
+    for (int i = 0; i < count; i++) {
+        CGRect frame = JBPillRect(size, i, count);
+        BOOL on = (i == current);
+        id pill = JBViewNew("UIView", frame);
+        if (!pill) continue;
+        JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
+        JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
+        JBSendV1(content, "addSubview:", pill);
+        id label = JBLabel(names[i], 13.5,
+                           on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
+            JBSendV1(pill, "addSubview:", label);
+        }
+    }
+}
+
+/* ---------------- Duo 外观预览（Prefs 进程用示例状态渲染，形态随偏好实时变） ---------------- */
+
+static void JBBuildDuoPreview(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+
+    CGFloat pad = 14.0;
+    CGRect box = CGRectMake(pad, 10.0, size.width - pad * 2.0, size.height - 20.0);
+    id card = JBViewNew("UIView", box);
+    if (!card) return;
+    JBSendV1(card, "setBackgroundColor:", JBColorWhite(0.955, 1.0));
+    JBSendD(JBSend0(card, "layer"), "setCornerRadius:", 14.0);
+    JBSendV1(content, "addSubview:", card);
+
+    double scale = 2.0;
+    id screen = JBSend0(JBC("UIScreen"), "mainScreen");
+    if (screen) {
+        double sc = ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale"));
+        if (sc > 0.0) scale = sc;
+    }
+
+    int netOn = JBBridgeReadInt("DuoNetType", 0);
+    int boltOn = JBBridgeReadInt("DuoBolt", 0);
+
+    /* 示例状态：64%、4 格信号；开闪电则模拟充电；开制式则模拟无 WiFi 显 5G */
+    JBDuoState st = {0};
+    st.valid = 1;
+    st.batteryPct = 64;
+    st.charging = boltOn ? 1 : 0;
+    st.lowPower = 0;
+    st.cellBars = 4;
+    st.cellTotal = 4;
+    st.dark = 0;
+    if (netOn) {
+        st.wifiOn = 0;
+        st.wifiBars = 0;
+        snprintf(st.netType, sizeof(st.netType), "5G");
+    } else {
+        st.wifiOn = 1;
+        st.wifiBars = 3;
+    }
+
+    JBDuoPrefs pf = JBDuoDefaultPrefs();
+    pf.numPos = JBBridgeReadInt("DuoNumPos", 0);
+    pf.fontScale = JBBridgeReadNumber("DuoFontScale", 1.0);
+    pf.bolt = boltOn;
+    pf.stateColor = JBBridgeReadInt("DuoStateColor", 0);
+    pf.netType = netOn;
+    /* 预览固定默认 scale/offset/center：整体大小与位置在真机状态栏微调 */
+
+    CGFloat imgSide = 132.0;
+    CGImageRef img = JBDuoCreateImage(imgSide, imgSide, scale, &st, &pf);
+    if (img) {
+        UIImage *ui = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+            (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), img);
+        CGImageRelease(img);
+        if (ui) {
+            id iv = JBViewNew("UIImageView",
+                              CGRectMake((box.size.width - imgSide) * 0.5, 12.0, imgSide, imgSide));
+            if (iv) {
+                JBSendV1(iv, "setImage:", ui);
+                JBSendV1(card, "addSubview:", iv);
+            }
+        }
+    }
+
+    id hint = JBLabel("示例状态 64% · 大小 / 位置请在真机微调", 10.5,
+                      JBColorWhite(0.50, 1.0), NO, 1);
+    if (hint) {
+        JBSetFrame(hint, CGRectMake(0, box.size.height - 24.0, box.size.width, 16.0));
+        JBSendV1(card, "addSubview:", hint);
     }
 }
 
@@ -1637,7 +1819,7 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         id hbox = objc_getAssociatedObject(cell, &JBBoxKey);
         id hsubs = hbox ? JBSend0(hbox, "subviews") : nil;
         NSUInteger hn = hsubs ? ((NSUInteger (*)(id, SEL))objc_msgSend)(hsubs, sel_registerName("count")) : 0;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             CGRect f = JBHubCardFrame(size, i);
             if (i < (int)hn) {
                 id card = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(hsubs, sel_registerName("objectAtIndex:"), (NSUInteger)i);
@@ -1651,6 +1833,7 @@ static void JBTapAtPoint(id cell, CGPoint p) {
             if (i == 1) { JBBridgeLog("hub tap signal -> page2"); JBSSwitchPage(2); return; }
             if (i == 2) { JBBridgeLog("hub tap wifi -> page3"); JBSSwitchPage(3); return; }
             if (i == 3) { JBBridgeLog("hub tap cellular -> page4"); JBSSwitchPage(4); return; }
+            if (i == 4) { JBBridgeLog("hub tap duo -> page5"); JBSSwitchPage(5); return; }
             JBBridgeLog("hub tap entry %d coming soon", i);
             return;
         }
@@ -1780,13 +1963,27 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
+    if (JBEq(kind, "duoNumPos")) {
+        for (int i = 0; i < 3; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 3), -4, -8), p)) continue;
+            JBBridgeWriteInt("DuoNumPos", i);
+            JBBridgeLog("duo numpos -> %d", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            return;
+        }
+        return;
+    }
+
     if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
         JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
         JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize") ||
         JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
         JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
         JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY") ||
-        JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY")) {
+        JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY") ||
+        JBEq(kind, "duoSize") || JBEq(kind, "duoOffsetX") || JBEq(kind, "duoOffsetY") ||
+        JBEq(kind, "duoCenterX") || JBEq(kind, "duoCenterY") || JBEq(kind, "duoFontScale")) {
         CGRect box = JBStepperBox(size);
         BOOL inHot = CGRectContainsPoint(CGRectInset(box, -8, -14), p);
         int side = 0; /* -1=减号区 0=热区外或中间数值区 1=加号区 */
@@ -1800,11 +1997,14 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         if (!inHot || side == 0) return;
         double step = JBEq(kind, "font") ? 0.2
                      : ((JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
-                         JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize")) ? 0.05
+                         JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize") ||
+                         JBEq(kind, "duoSize") || JBEq(kind, "duoFontScale")) ? 0.05
                      : ((JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
                          JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
                          JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY") ||
-                         JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY")) ? 0.5 : 0.1));
+                         JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY") ||
+                         JBEq(kind, "duoOffsetX") || JBEq(kind, "duoOffsetY") ||
+                         JBEq(kind, "duoCenterX") || JBEq(kind, "duoCenterY")) ? 0.5 : 0.1));
         if (side < 0) {
             JBStepperApply(kind, JBStepperValue(kind) - step);
         } else {
@@ -1842,13 +2042,17 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "color")) JBBuildChips(cell);
     else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
+    else if (JBEq(kind, "duoNumPos")) JBBuildDuoNumPos(cell);
+    else if (JBEq(kind, "duoPreview")) JBBuildDuoPreview(cell);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
              JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
              JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize") ||
              JBEq(kind, "batteryOffsetX") || JBEq(kind, "batteryOffsetY") ||
              JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
              JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY") ||
-             JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY"))
+             JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY") ||
+             JBEq(kind, "duoSize") || JBEq(kind, "duoOffsetX") || JBEq(kind, "duoOffsetY") ||
+             JBEq(kind, "duoCenterX") || JBEq(kind, "duoCenterY") || JBEq(kind, "duoFontScale"))
         JBBuildStepper(cell, kind);
 }
 

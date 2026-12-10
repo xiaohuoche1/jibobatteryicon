@@ -131,7 +131,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.41 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.42 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -3140,7 +3140,7 @@ static void JBLogRotateIfNeeded(void) {
 __attribute__((constructor)) static void JBLoad(void) {
  @autoreleasepool {
   JBLogRotateIfNeeded();
-  JBLog("==== constructor entered pid=%d ver=1.0.41 ====",(int)getpid());
+  JBLog("==== constructor entered pid=%d ver=1.0.42 ====",(int)getpid());
   if(!objc_getClass("UIApplication")) {JBLog("UIApplication not ready, skip");return;}
   dispatch_async_f(dispatch_get_main_queue(),NULL,JBLoadMainAdapter);
  }
