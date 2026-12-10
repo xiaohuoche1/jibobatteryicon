@@ -80,3 +80,21 @@ jobs:
           name: cellular-render
           path: /tmp/cellrender/*.png
           retention-days: 14
+
+      - name: 编译并运行 Duo 三合一原生渲染自检
+        run: |
+          set -e
+          clang -O2 -Isrc tools/render_duo_native.c src/JBDuoDraw.c \
+            -framework CoreGraphics -framework CoreText -framework CoreFoundation \
+            -framework ImageIO -o /tmp/render_duo
+          mkdir -p /tmp/duorender
+          /tmp/render_duo /tmp/duorender
+          echo "png count: $(ls /tmp/duorender/*.png | wc -l | tr -d ' ')"
+          ls -l /tmp/duorender | head -8
+
+      - name: 上传 Duo 渲染自检图
+        uses: actions/upload-artifact@v4
+        with:
+          name: duo-render
+          path: /tmp/duorender/*.png
+          retention-days: 14
