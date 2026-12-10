@@ -1,24 +1,34 @@
 /*
  * JBDuoBarView.m — iPhone Duo 三合一聚合视图管理器（SpringBoard 侧）
  *
- * 见 JBDuoBarView.h 的职责说明。本文件含两个类：
- *   JBDuoBarView  —— 单个状态栏容器上的聚合视图（imageView + 定位 + 隐藏 + 手势）；
- *   JBDuoManager  —— 单例，管理所有容器的 bar、全局偏好与一个 1s 刷新定时器。
+ * 见 JBDuoBarView.h 的职责说明。本文件含三个类：
+ *   JBDuoTapImageView —— 接收点击的 UIImageView 子类（touchesEnded 直接回调，
+ *                         不依赖 UITapGestureRecognizer，避免被状态栏系统手势竞争）；
+ *   JBDuoBarView       —— 单个状态栏容器上的聚合视图（imageView + 定位 + 隐藏 + 点击）；
+ *   JBDuoManager       —— 单例，管理所有容器的 bar、全局偏好与一个 1s 刷新定时器。
+ *
+ * 1.0.43 修复真机反馈：
+ *   - 关闭 Duo / 关总开关后图标不消失、原生图标不恢复：重写 setEnabled:，NO 时
+ *     restoreGlyphs + 移除 imageView；manager 不再因状态相同而早退，幂等同步所有 bar；
+ *   - 点击无法恢复原始状态栏：点击改为「临时展开原始图标」——恢复原生 glyph、隐藏
+ *     Duo 圆图，3 秒后自动重新隐藏 glyph 并显示 Duo（再点一次立即收回）；
+ *   - 隐藏 glyph 改用 layer.hidden（不污染 UIView.hidden），采集 WiFi/蜂窝时读到的
+ *     host.hidden 仍是系统真实显隐，修掉"自己隐藏自己导致 WiFi 被误判关闭"；
+ *   - 定时器每秒先 JBDuoPollCollect() 轮询各 host 表，再刷新 bar（glyph 被隐藏后
+ *     系统可能不再回调 layoutSubviews，仅靠 Apply 采集会停在旧值/空值）。
  *
  * 规范：主 dylib 禁 CFString 字面量与 block；本文件所有 NSString/SEL 运行时构造，
  *       手势与 NSTimer 均 target-action，递归用普通 ObjC 方法。
  */
 #import "JBDuoBarView.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <stdio.h>
 #import <stdarg.h>
 #import <time.h>
 #import <string.h>
 
-/* 运行时字符串 / 选择器（与 JBTweak.m 的 JBStr/JBSel 同规范，本文件独立） */
-static NSString *JBDStr(const char *text) {
-    return text ? [NSString stringWithUTF8String:text] : nil;
-}
+/* 运行时选择器（与 JBTweak.m 的 JBSel 同规范，本文件独立；类名/日志均用 C 串） */
 static SEL JBDSel(const char *name) {
     return sel_registerName(name);
 }
@@ -40,9 +50,11 @@ static void JBDuoLog(const char *format, ...) {
     fclose(file);
 }
 
-/* 关联对象 key：container -> 对应 bar；glyph -> 被隐藏前的 hidden 状态 */
+/* 关联对象 key：container -> 对应 bar；glyph -> 被我们 layer.hidden 隐藏的标记；
+ * 祖先视图 -> 被我们临时打开 userInteractionEnabled 前的原始值（NSNumber BOOL）。 */
 static const char JBDuoBarKey = 0;
 static const char JBDuoHiddenKey = 0;
+static const char JBDuoTouchOrigKey = 0;
 
 /* 判定一个视图类是否为原生电池/WiFi/信号/蜂窝/飞行模式 glyph（C 字符串匹配，
  * 不产生 CFString 字面量）。DuoBar 同款类名策略。 */
@@ -59,11 +71,50 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 可点击的 Duo 图像视图：直接在 touchesEnded 判定 tap 并 target-action */
+/* ------------------------------------------------------------------ */
+@interface JBDuoTapImageView : UIImageView
+@property (nonatomic, weak) id tapTarget;
+@property (nonatomic) SEL tapAction;
+@property (nonatomic, assign) CGPoint jbStart;
+@end
+
+@implementation JBDuoTapImageView
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    UITouch *t = touches.anyObject;
+    if (t) self.jbStart = [t locationInView:self];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    UITouch *t = touches.anyObject;
+    if (!t || !self.tapTarget || !self.tapAction) return;
+    CGPoint end = [t locationInView:self];
+    CGFloat dx = end.x - self.jbStart.x;
+    CGFloat dy = end.y - self.jbStart.y;
+    /* 移动 <=10pt 视为单击（避免滑动/拖拽误触） */
+    if (dx * dx + dy * dy <= 100.0) {
+        if ([self.tapTarget respondsToSelector:self.tapAction]) {
+            ((void (*)(id, SEL))objc_msgSend)(self.tapTarget, self.tapAction);
+        }
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    self.jbStart = CGPointZero;
+}
+
+@end
+
+/* ------------------------------------------------------------------ */
 /* 单个状态栏容器上的 Duo 聚合视图                                      */
 /* ------------------------------------------------------------------ */
 @interface JBDuoBarView : NSObject
 
-@property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, strong) JBDuoTapImageView *imageView;
 @property (nonatomic, weak) UIView *container;
 @property (nonatomic, weak) UIView *anchor;
 @property (nonatomic, assign) CGRect unionFrame;
@@ -71,8 +122,9 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 @property (nonatomic, assign) JBDuoState lastDrawn;
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL tapExpand;
-@property (nonatomic, assign) BOOL expanded;
-@property (nonatomic, assign) NSTimeInterval expandAt;
+@property (nonatomic, assign) BOOL peek;        /* 临时展开原始图标态 */
+@property (nonatomic, assign) NSTimeInterval peekAt;
+@property (nonatomic, assign) BOOL touchLogged;
 
 - (instancetype)initWithContainer:(UIView *)container;
 - (void)installImageView;
@@ -80,8 +132,13 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 - (void)layoutImage;
 - (void)refreshImage;
 - (void)tick;
-- (void)duoTapped:(UITapGestureRecognizer *)recognizer;
+- (void)duoTapped;
+- (void)collapsePeek;
 - (void)restoreGlyphs;
+- (void)teardown;
+- (void)logTouchChain;
+- (void)ensureTouchableChain;
+- (void)restoreTouchChain;
 
 @end
 
@@ -99,16 +156,13 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 
 - (void)installImageView {
     if (self.imageView) return;
-    UIImageView *view = [[UIImageView alloc] initWithFrame:CGRectZero];
+    JBDuoTapImageView *view = [[JBDuoTapImageView alloc] initWithFrame:CGRectZero];
     view.contentMode = UIViewContentModeScaleAspectFit;
     view.backgroundColor = UIColor.clearColor;
     view.userInteractionEnabled = YES;
     view.layer.zPosition = 1000;
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:JBDSel("duoTapped:")];
-    tap.numberOfTapsRequired = 1;
-    tap.cancelsTouchesInView = NO;
-    [view addGestureRecognizer:tap];
+    view.tapTarget = self;
+    view.tapAction = JBDSel("duoTapped");
     self.imageView = view;
 }
 
@@ -125,7 +179,7 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 }
 
 /* 递归遍历 container 子树：收集所有 glyph 在 container 坐标系的联合 frame，
- * 并在 hide=YES 时打标记隐藏。一次遍历完成，避免重复走树。 */
+ * 并在 hide=YES 时用 layer.hidden 隐藏（不修改 UIView.hidden，保证采集可读系统值）。 */
 - (void)walkGlyphsIn:(UIView *)root container:(UIView *)container hide:(BOOL)hide {
     if (!root) return;
     for (UIView *sub in root.subviews) {
@@ -133,10 +187,12 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
             CGRect frame = [container convertRect:sub.bounds fromView:sub];
             if (CGRectIsNull(self.unionFrame)) self.unionFrame = frame;
             else self.unionFrame = CGRectUnion(self.unionFrame, frame);
-            if (hide && !objc_getAssociatedObject(sub, &JBDuoHiddenKey)) {
-                objc_setAssociatedObject(sub, &JBDuoHiddenKey,
-                    @(sub.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                sub.hidden = YES;
+            if (hide) {
+                if (!objc_getAssociatedObject(sub, &JBDuoHiddenKey)) {
+                    objc_setAssociatedObject(sub, &JBDuoHiddenKey,
+                        @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                sub.layer.hidden = YES;
             }
         }
         [self walkGlyphsIn:sub container:container hide:hide];
@@ -151,14 +207,96 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 - (void)restoreWalkIn:(UIView *)root {
     if (!root) return;
     for (UIView *sub in root.subviews) {
-        NSNumber *saved = objc_getAssociatedObject(sub, &JBDuoHiddenKey);
-        if (saved) {
-            sub.hidden = saved.boolValue;
+        if (objc_getAssociatedObject(sub, &JBDuoHiddenKey)) {
+            /* 我们只改过 layer.hidden，UIView.hidden 始终是系统设置值；
+             * 恢复时让 layer 与系统 UIView.hidden 同步即可。 */
+            sub.layer.hidden = sub.hidden;
             objc_setAssociatedObject(sub, &JBDuoHiddenKey, nil,
                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         [self restoreWalkIn:sub];
     }
+}
+
+/* 诊断：打印 imageView 父链的交互/显隐状态，定位"点不动"是哪一层拦截。 */
+- (void)logTouchChain {
+    if (self.touchLogged) return;
+    self.touchLogged = YES;
+    UIView *iv = self.imageView;
+    JBDuoLog("touch chain iv=%s uiEnabled=%d hidden=%d alpha=%.2f window=%d",
+             class_getName(iv.class), iv.userInteractionEnabled, iv.hidden, iv.alpha,
+             iv.window != nil);
+    UIView *p = iv.superview;
+    int depth = 0;
+    while (p && depth < 12) {
+        JBDuoLog("  chain[%d] %s uiEnabled=%d hidden=%d alpha=%.2f",
+                 depth, class_getName(p.class), p.userInteractionEnabled, p.hidden, p.alpha);
+        p = p.superview;
+        depth++;
+    }
+}
+
+/* UIKit hit-test 要求从 window 到 imageView 路径上所有视图 userInteractionEnabled=YES，
+ * 否则 imageView 收不到触摸。状态栏某层容器可能默认 NO（纯展示），这里临时打开并把原值
+ * 存到关联对象，teardown 时恢复，避免污染系统视图状态。若整条链本来就可交互则什么都不改。 */
+- (void)ensureTouchableChain {
+    UIView *v = self.container;
+    int patched = 0;
+    while (v) {
+        if (!v.userInteractionEnabled) {
+            if (!objc_getAssociatedObject(v, &JBDuoTouchOrigKey)) {
+                objc_setAssociatedObject(v, &JBDuoTouchOrigKey, @(NO),
+                                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            v.userInteractionEnabled = YES;
+            patched++;
+        }
+        v = v.superview;
+    }
+    if (patched > 0) JBDuoLog("touch chain patched %d ancestor(s) enabled=YES", patched);
+}
+
+- (void)restoreTouchChain {
+    UIView *v = self.container;
+    while (v) {
+        NSNumber *orig = objc_getAssociatedObject(v, &JBDuoTouchOrigKey);
+        if (orig) {
+            v.userInteractionEnabled = orig.boolValue;
+            objc_setAssociatedObject(v, &JBDuoTouchOrigKey, nil,
+                                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        v = v.superview;
+    }
+}
+
+- (void)setEnabled:(BOOL)on {
+    if (_enabled == on) {
+        /* 状态相同也要保证关闭路径幂等清理（manager 每次 reload 都会同步） */
+        if (!on) [self teardown];
+        return;
+    }
+    _enabled = on;
+    if (on) {
+        self.peek = NO;
+        self.peekAt = 0.0;
+        self.imageView.hidden = NO;
+        [self attach];
+    } else {
+        [self teardown];
+    }
+}
+
+/* 关闭 / 总开关关闭：恢复全部原生 glyph、移除聚合视图、清空定位。 */
+- (void)teardown {
+    self.peek = NO;
+    self.peekAt = 0.0;
+    [self restoreTouchChain];
+    [self restoreGlyphs];
+    if (self.imageView) {
+        [self.imageView removeFromSuperview];
+        self.imageView.hidden = YES;
+    }
+    self.unionFrame = CGRectNull;
 }
 
 - (void)attach {
@@ -168,10 +306,13 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         [self.imageView removeFromSuperview];
         [self.container addSubview:self.imageView];
     }
+    [self.container bringSubviewToFront:self.imageView];
+    [self ensureTouchableChain];
     self.unionFrame = CGRectNull;
     [self walkGlyphsIn:self.container container:self.container hide:YES];
     [self layoutImage];
     [self refreshImage];
+    [self logTouchChain];
 }
 
 - (void)layoutImage {
@@ -201,7 +342,7 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     JBDuoState state = JBDuoStateGet();
     self.lastDrawn = state;
     JBDuoPrefs prefs = self.prefs;
-    prefs.expanded = self.expanded ? 1 : 0;
+    prefs.expanded = 0;   /* 点击改为 peek 原始图标，不再用展开态改绘制 */
     CGFloat diameter = 44.0 * (CGFloat)prefs.scale;
     if (!(diameter > 0.0) || !isfinite((double)diameter)) diameter = 44.0;
     CGFloat scale = [UIScreen mainScreen].scale;
@@ -216,15 +357,15 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 
 - (void)tick {
     if (!self.enabled) return;
-    /* 单击展开 3 秒后自动收缩（在 1s 定时器里判断，避免 dispatch block） */
-    if (self.expanded && self.tapExpand && self.expandAt > 0.0) {
+
+    /* peek（临时展开原始图标）3 秒后自动收回 */
+    if (self.peek && self.tapExpand && self.peekAt > 0.0) {
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        if (now - self.expandAt > 3.0) {
-            self.expanded = NO;
-            self.expandAt = 0.0;
-            [self refreshImage];
-        }
+        if (now - self.peekAt > 3.0) [self collapsePeek];
     }
+    /* peek 期间原始 glyph 可见、Duo 圆图隐藏：不做 walkHide/layout/重绘 */
+    if (self.peek) return;
+
     /* 自愈：容器重建 / imageView 被系统移除时重新挂载 */
     if (self.anchor.window &&
         (!self.imageView.superview || self.container.window == nil)) {
@@ -237,6 +378,7 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         self.unionFrame = CGRectNull;
         [self walkGlyphsIn:self.container container:self.container hide:YES];
         [self layoutImage];
+        [self.container bringSubviewToFront:self.imageView];
     }
     /* 仅在状态快照变化时重绘位图，省电（ObjC property 不能直接取地址，先拷到局部） */
     JBDuoState current = JBDuoStateGet();
@@ -246,13 +388,33 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     }
 }
 
-- (void)duoTapped:(UITapGestureRecognizer *)recognizer {
-    (void)recognizer;
+/* 点击 Duo 圆图：在「显示 Duo」与「临时恢复原始状态栏图标」之间切换。 */
+- (void)duoTapped {
     if (!self.enabled || !self.tapExpand) return;
-    self.expanded = !self.expanded;
-    self.expandAt = self.expanded ? [NSDate timeIntervalSinceReferenceDate] : 0.0;
-    [self refreshImage];
-    JBDuoLog("tap expanded=%d", (int)self.expanded);
+    if (self.peek) {
+        [self collapsePeek];
+        return;
+    }
+    self.peek = YES;
+    self.peekAt = [NSDate timeIntervalSinceReferenceDate];
+    /* 恢复原生/插件 glyph，隐藏 Duo 圆图，露出常规状态栏 */
+    [self restoreGlyphs];
+    self.imageView.hidden = YES;
+    JBDuoLog("tap peek open container=%s", class_getName(self.container.class));
+}
+
+- (void)collapsePeek {
+    if (!self.peek) return;
+    self.peek = NO;
+    self.peekAt = 0.0;
+    if (self.enabled && self.container) {
+        self.unionFrame = CGRectNull;
+        [self walkGlyphsIn:self.container container:self.container hide:YES];
+        [self layoutImage];
+        self.imageView.hidden = NO;
+        [self refreshImage];
+    }
+    JBDuoLog("tap peek close");
 }
 
 @end
@@ -310,11 +472,14 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 
 - (void)managerTick:(NSTimer *)timer {
     (void)timer;
+    /* 先轮询采集最新状态（glyph 被隐藏后 Apply 可能不再触发），再刷新各 bar */
+    if (self.enabled) JBDuoPollCollect();
     for (JBDuoBarView *bar in self.bars.allObjects) [bar tick];
 }
 
 - (void)setDuoEnabled:(BOOL)on {
-    if (self.enabled == on) return;
+    /* 不再因 self.enabled==on 早退：关闭路径必须遍历所有 bar 执行 teardown，
+     * 否则会出现"开关已关但 Duo 图标仍在、原生图标未恢复"。 */
     self.enabled = on;
     if (on) {
         [self ensureTimer];
@@ -335,8 +500,8 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         bar.prefs = self.prefs;
         bar.tapExpand = tapExpand;
         if (!tapExpand) {
-            bar.expanded = NO;
-            bar.expandAt = 0.0;
+            bar.peek = NO;
+            bar.peekAt = 0.0;
         }
         if (self.enabled) {
             [bar layoutImage];
@@ -361,7 +526,6 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         objc_setAssociatedObject(container, &JBDuoBarKey, bar,
                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [self.bars addObject:bar];
-        [bar installImageView];
         JBDuoLog("new bar container=%s bars=%lu",
                  class_getName(container.class), (unsigned long)self.bars.count);
     }

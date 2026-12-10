@@ -40,8 +40,12 @@
 #define DUO_GAP_L     232.0    /* 环顶数字缺口左沿 */
 #define DUO_GAP_R     308.0    /* 环顶数字缺口右沿 */
 
-#define DUO_DOT_R     22.5     /* 信号点半径 */
-static const double DUO_DOT_ANG[4] = { 121.0, 100.0, 80.0, 60.0 }; /* 从左到右 */
+#define DUO_DOT_R     22.5     /* 单卡信号点半径 */
+static const double DUO_DOT_ANG[4] = { 121.0, 100.0, 80.0, 60.0 }; /* 单卡 4 点，从左到右 */
+/* 双卡 8 点：竞品真机实测共圆、关于 90° 垂直轴对称，角度 44.1..135.9（左->右），
+ * 间隔约 13.1°。左半 4 点(i0..3)=主卡，右半 4 点(i4..7)=副卡，各自从外侧向中间点亮。 */
+#define DUO_DOT_R8    19.0
+static const double DUO_DOT_ANG8[8] = { 135.9, 123.0, 110.3, 97.4, 82.6, 69.7, 56.8, 44.1 };
 
 #define DUO_WX        540.02   /* WiFi 圆心 */
 #define DUO_WY        343.43
@@ -280,26 +284,40 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
 
     int pct = duoClampI(st->batteryPct, 0, 100);
     int cell = duoClampI(st->cellBars, 0, 4);
+    int cell2 = duoClampI(st->cellBars2, 0, 4);
+    int dual = (cell2 > 0);
     int wifiBars = duoClampI(st->wifiBars, 0, 3);
     int numPos = duoClampI(pf->numPos, 0, 2);
     double fs = duoClampD(pf->fontScale, 0.7, 1.5);
     int centerMode = (numPos == JB_DUO_NUM_CENTER) || pf->expanded;
 
     /* 1) C 形电量环：底轨（20% 前景色）+ 按电量填充的激活弧。
-     *    RING 模式顶部留数字缺口 [232,308]，轨道与激活弧都在缺口处断开。 */
-    double end = DUO_A_L + (DUO_A_END - DUO_A_L) * ((double)pct / 100.0);
+     *    RING 模式顶部留数字缺口 [232,308]，轨道与激活弧都在缺口处断开。
+     *    1.0.43 修正"环电量不准"：缺口是给数字让位的空段，不占电量进度，
+     *    激活填充按两段【可见轨道】总弧长 (GAP_L-A_L)+(A_END-GAP_R) 映射，
+     *    先填左段、填满后跨缺口填右段，保证环填充比例与环顶数字严格一致。 */
     if (numPos == JB_DUO_NUM_RING) {
+        double l1 = DUO_GAP_L - DUO_A_L;          /* 左段轨道长（84°） */
+        double l2 = DUO_A_END - DUO_GAP_R;        /* 右段轨道长（84°） */
+        double lTot = l1 + l2;
+        double prog = ((double)pct / 100.0) * lTot;
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_GAP_L,
                DUO_RING_W, ink, 0.20);
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, DUO_A_END,
                DUO_RING_W, ink, 0.20);
-        if (end > DUO_A_L)
-            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L,
-                   fmin(end, DUO_GAP_L), DUO_RING_W, active, 1.0);
-        if (end > DUO_GAP_R)
-            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R,
-                   fmin(end, DUO_A_END), DUO_RING_W, active, 1.0);
+        if (prog > 0.0) {
+            double leftEnd = DUO_A_L + fmin(prog, l1);
+            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, leftEnd,
+                   DUO_RING_W, active, 1.0);
+            if (prog > l1) {
+                double rightProg = fmin(prog - l1, l2);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R,
+                       DUO_GAP_R + rightProg, DUO_RING_W, active, 1.0);
+            }
+        }
     } else {
+        /* OFF / CENTER：顶部无数字缺口，完整 C 形环，按 C 弧总长映射 */
+        double end = DUO_A_L + (DUO_A_END - DUO_A_L) * ((double)pct / 100.0);
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_A_END,
                DUO_RING_W, ink, 0.20);
         if (end > DUO_A_L)
@@ -307,12 +325,27 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
                    DUO_RING_W, active, 1.0);
     }
 
-    /* 2) 底部 4 个信号圆点（左 -> 右点亮） */
-    for (int i = 0; i < 4; i++) {
-        double a = DUO_DOT_ANG[i] * (double)M_PI / 180.0;
-        double x = DUO_CX + DUO_RING_R * cos(a);
-        double y = DUO_CY + DUO_RING_R * sin(a);
-        duoDot(c, x, y, DUO_DOT_R, ink, (i < cell) ? 1.0 : 0.20);
+    /* 2) 底部信号圆点：
+     *    单卡（cellBars2=0）：原装 4 点 [121,100,80,60]，从左到右点亮；
+     *    双卡（cellBars2>0）：竞品同款 8 点宽弧，左半 4 点主卡、右半 4 点副卡，
+     *    主卡从最左向中间、副卡从最右向中间对称点亮。 */
+    if (dual) {
+        for (int i = 0; i < 8; i++) {
+            double a = DUO_DOT_ANG8[i] * (double)M_PI / 180.0;
+            double x = DUO_CX + DUO_RING_R * cos(a);
+            double y = DUO_CY + DUO_RING_R * sin(a);
+            int lit;
+            if (i < 4) lit = (i < cell);                 /* 主卡：i0 最左=第1格 */
+            else       lit = ((7 - i) < cell2);         /* 副卡：i7 最右=第1格 */
+            duoDot(c, x, y, DUO_DOT_R8, ink, lit ? 1.0 : 0.20);
+        }
+    } else {
+        for (int i = 0; i < 4; i++) {
+            double a = DUO_DOT_ANG[i] * (double)M_PI / 180.0;
+            double x = DUO_CX + DUO_RING_R * cos(a);
+            double y = DUO_CY + DUO_RING_R * sin(a);
+            duoDot(c, x, y, DUO_DOT_R, ink, (i < cell) ? 1.0 : 0.20);
+        }
     }
 
     /* 3) 中心组（WiFi / 闪电 / 数字 / 制式），随 centerX/Y 整体偏移。

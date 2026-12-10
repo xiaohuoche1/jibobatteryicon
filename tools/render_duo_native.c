@@ -83,6 +83,7 @@ typedef struct {
     const char *net;
     int numPos, bolt, stateColor, netType, expanded;
     double bg[3];
+    int cellBars2;   /* 1.0.43 副卡格数：>0 时底部画 8 点（双卡），0 画原装 4 点 */
 } DuoCase;
 
 int main(int argc, char **argv) {
@@ -129,11 +130,28 @@ int main(int argc, char **argv) {
         /* 15 深底环顶数字 */
         { "duo_15_darkring", 1, 71,0,0, 1,3,4, "", 1,0,0,0,0, {DARK[0],DARK[1],DARK[2]} },
         /* 16 环内数字 + 状态配色（充电绿环但无闪电，验证配色与数字共存） */
-        { "duo_16_centercolor",0,64,1,0, 1,3,4, "", 2,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_16_centercolor",0,64,1,0, 1,3,4, "", 2,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        /* ===== 1.0.43：环电量缺口映射修复 + 双卡 8 点 ===== */
+        /* 17 RING 40% 单卡 WiFi（复现真机截图电量，验证缺口不吞进度） */
+        { "duo_17_ring40_single", 0, 40,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        /* 18 RING 40% 双卡8点 + 无WiFi中心5G（对标竞品 IMG_2761，最关键） */
+        { "duo_18_ring40_dual5g", 0, 40,0,0, 0,0,4, "5G", 1,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        /* 19 RING 50% 双卡8点（左段刚好填满到缺口左沿，临界） */
+        { "duo_19_ring50_dual", 0, 50,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        /* 20 RING 60% 双卡8点（左段满后跨缺口填右段） */
+        { "duo_20_ring60_dual", 0, 60,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        /* 21 RING 100% 双卡8点（两段全满） */
+        { "duo_21_ring100_dual", 0,100,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        /* 22 RING 40% 双卡8点 + WiFi满格（中心 WiFi 弧，不显示制式） */
+        { "duo_22_ring40_dualwifi", 0,40,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        /* 23 OFF 无数字 双卡8点（原装 C 环 + 底部 8 点） */
+        { "duo_23_off_dual", 0, 64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        /* 24 CENTER 环内数字64 双卡8点 */
+        { "duo_24_center64_dual", 0,64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
     };
 
     int ok = 0, fail = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 24; i++) {
         const DuoCase *cs = &cases[i];
         JBDuoState st;
         memset(&st, 0, sizeof(st));
@@ -146,6 +164,7 @@ int main(int argc, char **argv) {
         st.wifiBars = cs->wifiBars;
         st.cellBars = cs->cellBars;
         st.cellTotal = 4;
+        st.cellBars2 = cs->cellBars2;
         if (cs->net && *cs->net) strncpy(st.netType, cs->net, sizeof(st.netType) - 1);
 
         JBDuoPrefs pf = JBDuoDefaultPrefs();
@@ -165,8 +184,8 @@ int main(int argc, char **argv) {
         CGImageRelease(img);
         ok++;
 
-        /* 真机小图：44pt @3x = 132px，仅关键状态（05/06/07/12/15） */
-        if (i == 4 || i == 5 || i == 6 || i == 11 || i == 14) {
+        /* 真机小图：44pt @3x = 132px，关键状态（05/06/07/12/15 + 双卡对标 18/22） */
+        if (i == 4 || i == 5 || i == 6 || i == 11 || i == 14 || i == 17 || i == 21) {
             CGImageRef sm = render_bg(&st, &pf, 44.0, 44.0, 3.0,
                                       cs->bg[0], cs->bg[1], cs->bg[2]);
             if (sm) {

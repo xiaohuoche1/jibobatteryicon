@@ -44,9 +44,11 @@ typedef struct {
     int lowPower;       /* 1=低电量模式 */
     int wifiOn;         /* 1=WiFi 开启（含已连接） */
     int wifiBars;       /* WiFi 格数 0..3 */
-    int cellBars;       /* 蜂窝信号格数 0..4（已点亮） */
+    int cellBars;       /* 主卡（数据卡）蜂窝信号格数 0..4（已点亮） */
     int cellTotal;      /* 信号点总数（默认 4） */
-    char netType[16];   /* 制式 UTF-8："5G"/"4G"/"LTE"/""（空=不显示） */
+    int cellBars2;      /* 副卡信号格数 0..4；>0=双卡，底部画 8 点（0=单卡，画原装 4 点） */
+    char netType[16];   /* 主卡制式 UTF-8："5G"/"4G"/"LTE"/""（空=不显示） */
+    char netType2[16];  /* 副卡制式（预留，首版不绘制） */
     int dark;           /* 1=深色背景用白图标；0=浅色背景用黑图标 */
 } JBDuoState;
 

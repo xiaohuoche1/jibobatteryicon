@@ -131,7 +131,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.42 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.43 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -2676,8 +2676,12 @@ static void JBWifInstall(void) {
  * Enabled 判断之前）调用 JBDuoCollect*。采集只写 C 全局快照 JBDuoState，
  * 绘制 / 挂载 / 互斥隐藏 / 点击手势全部在 JBDuoManager（JBDuoBarView.m）。
  * ==========================================================================*/
-static void JBDuoOnBatteryLayout(UIView *host) {
- if(!JBDuoEnabled || !host || !host.window) return;
+/* 1.0.43：Duo 实际生效条件 = Duo 开关 && 季伯总开关。总开关关闭时也要彻底还原。 */
+static BOOL JBDuoActive(void) {
+ return JBDuoEnabled && JBEnabled;
+}
+static void JBDuoCollectBattery(UIView *host) {
+ if(!host || !host.window) return;
  if(![host respondsToSelector:JBSel("chargePercent")]) return;
  double level=((double(*)(id,SEL))objc_msgSend)(host,JBSel("chargePercent"));
  JBDuoState st=JBDuoStateGet();
@@ -2685,10 +2689,17 @@ static void JBDuoOnBatteryLayout(UIView *host) {
  st.batteryPct=JBIconPercent(level);
  st.charging=(JBIsCharging(host)!=0);
  JBDuoStateUpdate(&st);
+}
+static void JBDuoOnBatteryLayout(UIView *host) {
+ if(!JBDuoActive() || !host || !host.window) return;
+ JBDuoCollectBattery(host);
  [JBDuoManager.shared attachWithAnchor:host];
 }
 static void JBDuoCollectSignal(UIView *host) {
- if(!JBDuoEnabled || !host || !host.window) return;
+ if(!JBDuoActive() || !host || !host.window) return;
+ /* 双卡容器（DualCellularSignal）内的信号视图统一由 JBDuoPollSignalDual 按主/副采集，
+  * 避免两个 host 各自 Apply 时互相覆盖主卡 cellBars 造成格数闪烁。 */
+ if(JBSigFindDualContainer(host)) return;
  if(![host respondsToSelector:JBSel("numberOfActiveBars")]) return;
  long long active=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfActiveBars"));
  long long total=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfBars"));
@@ -2696,7 +2707,7 @@ static void JBDuoCollectSignal(UIView *host) {
  if(total>8) total=4;
  if(active<0) active=0;
  if(active>total) active=total;
- /* 原生格数映射到 Duo 底部 4 个圆点（按比例点亮） */
+ /* 原生格数映射到 Duo 底部 4 个圆点（按比例点亮）；双卡副卡由轮询 JBDuoPollSignalDual 补 */
  int bars=(int)llround((double)active*4.0/(double)total);
  if(bars<0) bars=0;
  if(bars>4) bars=4;
@@ -2707,10 +2718,12 @@ static void JBDuoCollectSignal(UIView *host) {
  JBDuoStateUpdate(&st);
 }
 static void JBDuoCollectWifi(UIView *host) {
- if(!JBDuoEnabled || !host || !host.window) return;
- /* 不可见（WiFi 关闭 / 隐藏 / 透明）时清零，避免残留上一次的 WiFi 状态 */
+ if(!JBDuoActive() || !host || !host.window) return;
+ /* 1.0.43：Duo 改用 layer.hidden 隐藏 glyph，host.hidden 仍是系统真实显隐，
+  * 因此这里能正确识别"系统本身隐藏了 WiFi（WiFi 关闭/无网络）"。 */
  if(host.hidden || host.alpha<0.05) {
   JBDuoState st=JBDuoStateGet();
+  if(st.wifiOn!=0) JBLog("duo wifi off (host hidden/alpha)");
   st.wifiOn=0; st.wifiBars=0;
   JBDuoStateUpdate(&st);
   return;
@@ -2727,7 +2740,7 @@ static void JBDuoCollectWifi(UIView *host) {
  JBDuoStateUpdate(&st);
 }
 static void JBDuoCollectCell(UIView *host) {
- if(!JBDuoEnabled || !host || !host.window) return;
+ if(!JBDuoActive() || !host || !host.window) return;
  NSString *raw=JBCellReadText(host);
  NSString *net=JBCellNormalize(raw);
  JBDuoState st=JBDuoStateGet();
@@ -2741,6 +2754,89 @@ static void JBDuoCollectCell(UIView *host) {
  }
  JBDuoStateUpdate(&st);
 }
+
+/* 1.0.43 双卡轮询：Duo 底部 8 点。复用插件已验证的 DualCellularSignal 容器结构，
+ * 递归收集其中有效信号视图（换算到 dual 坐标系、格数映射到 0..4），排序后取
+ * 最前=主卡(数据卡)、最后=副卡。排序键：先按 y（上下排列时上=主），y 差<=3pt
+ * 视为同一横排则按 x（左右排列时左=主）。容器内 >=2 个信号视图才判双卡
+ * （cellBars2>0 触发 8 点），否则单卡保持 4 点。 */
+static void JBDuoPollSignalDual(void) {
+ if(!JBSigHosts || JBSigHosts.count==0) return;
+ UIView *dual=nil;
+ for(UIView *h in JBSigHosts.allObjects) {
+  if(!h.window) continue;
+  if(h.window.hidden || h.window.alpha<0.05) continue;
+  UIView *d=JBSigFindDualContainer(h);
+  if(d){ dual=d; break; }
+ }
+ JBDuoState st=JBDuoStateGet();
+ st.valid=1;
+ if(!dual) {
+  /* 无 DualCellularSignal 容器（单卡机 / 旧系统 / 非活跃状态栏）：保持单卡 4 点 */
+  st.cellBars2=0;
+  JBDuoStateUpdate(&st);
+  return;
+ }
+ NSMutableArray *frames=[NSMutableArray array];
+ NSMutableArray *vals=[NSMutableArray array];
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:dual];
+ while(stack.count) {
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  if(v!=dual) {
+   long long a=0,t=4;
+   if(JBSigReadBars(v,&a,&t)) {
+    CGRect rf=[dual convertRect:v.bounds fromView:v];
+    if(JBSigRectValid(rf) && rf.size.width>0.5 && rf.size.height>0.5) {
+     int b=(int)llround((double)a*4.0/(double)t);
+     if(b<0) b=0; if(b>4) b=4;
+     [frames addObject:[NSValue valueWithCGRect:rf]];
+     [vals addObject:@(b)];
+    }
+   }
+  }
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ NSUInteger n=frames.count;
+ if(n>=2) {
+  /* 选择排序：y 优先、同排 x 次之（无 block，纯 C 比较） */
+  for(NSUInteger i=0;i<n;i++) {
+   for(NSUInteger j=i+1;j<n;j++) {
+    CGRect fi=[frames[i] CGRectValue];
+    CGRect fj=[frames[j] CGRectValue];
+    BOOL swap=NO;
+    if(fj.origin.y < fi.origin.y - 3.0) swap=YES;
+    else if(fabs(fj.origin.y-fi.origin.y)<=3.0 && fj.origin.x < fi.origin.x) swap=YES;
+    if(swap) {
+     [frames exchangeObjectAtIndex:i withObjectAtIndex:j];
+     [vals exchangeObjectAtIndex:i withObjectAtIndex:j];
+    }
+   }
+  }
+  int mainBars=[vals[0] intValue];
+  int subBars=[vals[n-1] intValue];
+  st.cellBars=mainBars;
+  st.cellBars2=subBars;
+  st.cellTotal=4;
+  JBDuoStateUpdate(&st);
+  JBLog("duo poll dual sig=%lu main=%d sub=%d",(unsigned long)n,mainBars,subBars);
+ } else {
+  st.cellBars2=0;
+  JBDuoStateUpdate(&st);
+ }
+}
+
+/* 1.0.43 每秒轮询采集（由 JBDuoManager 定时器在启用时调用，声明见 JBDuoBarView.h）。
+ * Duo 用 layer.hidden 隐藏原生 glyph 后，系统可能不再对其 layoutSubviews，
+ * 仅靠各 hook 的 Apply 回调会停在旧值/空值；轮询直接读 host 模型属性补齐。 */
+void JBDuoPollCollect(void) {
+ if(!JBDuoActive()) return;
+ if(JBHosts) for(UIView *h in JBHosts.allObjects) JBDuoCollectBattery(h);
+ if(JBWifHosts) for(UIView *h in JBWifHosts.allObjects) JBDuoCollectWifi(h);
+ if(JBCellHosts) for(UIView *h in JBCellHosts.allObjects) JBDuoCollectCell(h);
+ JBDuoPollSignalDual();
+}
+
 /* JBReload 读偏好后调用：填充 JBDuoPrefs 下发管理器，并立即对已存在的电池
  * host 挂载一次（开启 Duo 时不必等下一次状态栏 layout）。 */
 static void JBDuoApplyPrefs(void) {
@@ -2754,13 +2850,16 @@ static void JBDuoApplyPrefs(void) {
  pf.bolt=JBDuoBolt?1:0;
  pf.stateColor=JBDuoStateColor?1:0;
  pf.netType=JBDuoNetType?1:0;
+ BOOL active=JBDuoActive();
  [JBDuoManager.shared applyPrefs:&pf tapExpand:JBDuoTapExpand];
- [JBDuoManager.shared setDuoEnabled:JBDuoEnabled];
- if(JBDuoEnabled) {
+ [JBDuoManager.shared setDuoEnabled:active];
+ if(active) {
   for(UIView *h in JBHosts.allObjects) JBDuoOnBatteryLayout(h);
+  /* 立即轮询一次，避免等 1 秒定时器才拿到 WiFi/制式/双卡 */
+  JBDuoPollCollect();
  }
- JBLog("reload duo enabled=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d tap=%d",
-  (int)JBDuoEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
+ JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d tap=%d",
+  (int)active,(int)JBDuoEnabled,(int)JBEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
   JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoTapExpand);
 }
 
@@ -3140,7 +3239,7 @@ static void JBLogRotateIfNeeded(void) {
 __attribute__((constructor)) static void JBLoad(void) {
  @autoreleasepool {
   JBLogRotateIfNeeded();
-  JBLog("==== constructor entered pid=%d ver=1.0.42 ====",(int)getpid());
+  JBLog("==== constructor entered pid=%d ver=1.0.43 ====",(int)getpid());
   if(!objc_getClass("UIApplication")) {JBLog("UIApplication not ready, skip");return;}
   dispatch_async_f(dispatch_get_main_queue(),NULL,JBLoadMainAdapter);
  }

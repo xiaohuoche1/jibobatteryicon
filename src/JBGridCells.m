@@ -1725,6 +1725,7 @@ static void JBBuildDuoPreview(id cell) {
     st.lowPower = 0;
     st.cellBars = 4;
     st.cellTotal = 4;
+    st.cellBars2 = 4;   /* 预览固定双卡满格，展示底部 8 点；真机单卡自动回退 4 点 */
     st.dark = 0;
     if (netOn) {
         st.wifiOn = 0;
@@ -1759,7 +1760,7 @@ static void JBBuildDuoPreview(id cell) {
         }
     }
 
-    id hint = JBLabel("示例状态 64% · 大小 / 位置请在真机微调", 10.5,
+    id hint = JBLabel("示例64% · 双卡8点/单卡4点 · 大小位置真机微调", 10.5,
                       JBColorWhite(0.50, 1.0), NO, 1);
     if (hint) {
         JBSetFrame(hint, CGRectMake(0, box.size.height - 24.0, box.size.width, 16.0));

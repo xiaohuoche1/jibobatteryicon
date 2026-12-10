@@ -24,6 +24,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/* JBTweak.m 实现：每秒轮询各 host 表（电池/WiFi/信号/蜂窝）采集最新状态。
+ * Duo 接管后原生 glyph 被 layer.hidden 隐藏，系统可能不再回调 layoutSubviews，
+ * 仅靠 Apply 采集会停在旧值/空值，故由 JBDuoManager 定时器在启用时每秒调用。 */
+void JBDuoPollCollect(void);
+
 @interface JBDuoManager : NSObject
 
 + (instancetype)shared;
