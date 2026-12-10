@@ -29,6 +29,7 @@ static SEL JBDSel(const char *name) {
 }
 
 /* 与 JBTweak.m 同一日志文件，加 [duo] 前缀便于真机排查 */
+static void JBDuoLog(const char *format, ...) __attribute__((format(printf,1,2)));
 static void JBDuoLog(const char *format, ...) {
     FILE *file = fopen("/var/mobile/Library/Logs/JiboBatteryIcon.log", "a");
     if (!file) return;

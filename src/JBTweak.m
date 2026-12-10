@@ -64,6 +64,7 @@ static void JBDuoApplyPrefs(void);
 static const char JBLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
 /* C-only logger: the Foundation version ran inside a dyld initializer and
    crashed SpringBoard on 0.1.7, so nothing here touches ObjC. */
+static void JBLog(const char *format,...) __attribute__((format(printf,1,2)));
 static void JBLog(const char *format,...) {
  FILE *file=fopen(JBLogPath,"a");
  if(!file) return;
@@ -2032,9 +2033,9 @@ static void JBCellEndNative(UIView *host,BOOL tracked,BOOL completed) {
 static void JBCellDumpNode(UIView *v,int depth) {
  if(!v || depth>5) return;
  NSString *t=JBCellSimpleText(v);
- JBLog("celldump d%d %s frame=(%.1f,%.1f %.1fx%.1f) hidden=%d alpha=%.2f text=%@",
+ JBLog("celldump d%d %s frame=(%.1f,%.1f %.1fx%.1f) hidden=%d alpha=%.2f text=%s",
        depth,class_getName(v.class),v.frame.origin.x,v.frame.origin.y,
-       v.frame.size.width,v.frame.size.height,v.hidden?1:0,v.alpha,t?:JBStr("-"));
+       v.frame.size.width,v.frame.size.height,v.hidden?1:0,v.alpha,(t?:JBStr("-")).UTF8String);
  for(UIView *sub in v.subviews) JBCellDumpNode(sub,depth+1);
 }
 static void JBCellDumpTree(UIView *host) {
@@ -2080,11 +2081,11 @@ static void JBCellApply(UIView *host) {
  NSString *rawText=JBCellReadText(host);
  NSString *net=JBCellNormalize(rawText);
  if(JBShouldLog([JBStr("cellenter/") stringByAppendingString:logName],12))
-  JBLog("cell apply %s super=%s enabled=%d window=%d statusbar=%d sv=%s bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f text=%@ net=%@",
+  JBLog("cell apply %s super=%s enabled=%d window=%d statusbar=%d sv=%s bounds=%.1fx%.1f@(%.1f,%.1f) tf=%.3f,%.3f text=%s net=%s",
         object_getClassName(host),cellSupName.UTF8String,JBCellEnabled,host.window!=nil,JBIsStatusBar(host),
         cellSVName.UTF8String,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds),
         host.bounds.origin.x,host.bounds.origin.y,cellTF.a,cellTF.d,
-        rawText?:JBStr("-"),net?:JBStr("-"));
+        (rawText?:JBStr("-")).UTF8String,(net?:JBStr("-")).UTF8String);
  if(!JBCellEnabled) {
   if(JBShouldLog([JBStr("cellskip/") stringByAppendingString:logName],12))
    JBLog("cell skip %s reason=disabled",object_getClassName(host));
@@ -2098,7 +2099,7 @@ static void JBCellApply(UIView *host) {
  /* 文本守卫：通用 _UIStatusBarStringView 被时间 / 运营商共用，非网络制式一律恢复原生 */
  if(!net) {
   if(JBShouldLog([JBStr("celltext/") stringByAppendingString:logName],12))
-   JBLog("cell skip %s reason=text-not-network raw=%@",object_getClassName(host),rawText?:JBStr("-"));
+   JBLog("cell skip %s reason=text-not-network raw=%s",object_getClassName(host),(rawText?:JBStr("-")).UTF8String);
   JBCellRestore(host);
   return;
  }
@@ -3050,7 +3051,7 @@ static BOOL JBDuoCollectFromDataModel(void) {
 
  JBDuoStateUpdate(&st);
  JBDuoDumpDataModel(data,bar,cell,cell2);
- JBLog("duo model ok bar=%s wifi=%d/%d cell=%d/%d sec=%d/%d dual=%d net='%s' secField=%s",
+ JBLog("duo model ok bar=%s wifi=%d/%d cell=%d/%d sec=%d/%d net='%s' secField=%s",
        object_getClassName(bar),st.wifiOn,st.wifiBars,st.cellBars,st.cellTotal,
        st.cellBars2,st.dualSim,st.netType,secName);
  return YES;
@@ -3420,7 +3421,7 @@ static void JBReload(void) {
  JBDuoStateColor=JBBoolPref("DuoStateColor",NO);
  JBDuoNetType=JBBoolPref("DuoNetType",NO);
  JBDuoApplyPrefs();
- JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
+ JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d waterfill=%d gloss=%d spinwhen=%d spinsec=%.2f spinaxis=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
  if(JBSigHosts) {
   JBLog("reload signal hosts=%lu",(unsigned long)JBSigHosts.count);
