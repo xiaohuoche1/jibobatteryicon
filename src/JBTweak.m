@@ -2676,9 +2676,25 @@ static void JBWifInstall(void) {
  * Enabled 判断之前）调用 JBDuoCollect*。采集只写 C 全局快照 JBDuoState，
  * 绘制 / 挂载 / 互斥隐藏 / 点击手势全部在 JBDuoManager（JBDuoBarView.m）。
  * ==========================================================================*/
-/* 1.0.43：Duo 实际生效条件 = Duo 开关 && 季伯总开关。总开关关闭时也要彻底还原。 */
+/* 1.0.43 同号覆盖（真机反馈：必须先打开"电池图标"开关再开 Duo 才显示）：
+ * Duo 是独立的三合一聚合模式，只由 DuoEnabled 控制。JBEnabled 是电池图标分组下
+ * 的"启用图标"子开关（Root.plist item10，仅控制电池皮肤自定义），与 Duo 无关；
+ * 旧逻辑 JBDuoEnabled&&JBEnabled 导致电池开关关闭时 Duo 不挂载。关闭时的彻底还原
+ * 由 JBDuoApplyPrefs 按 JBDuoEnabled 走 setDuoEnabled:NO（teardown 幂等）。 */
 static BOOL JBDuoActive(void) {
- return JBDuoEnabled && JBEnabled;
+ return JBDuoEnabled;
+}
+
+/* 1.0.43 同号覆盖：host 是否为当前屏幕上活跃可见的状态栏 glyph。
+ * Duo 隐藏 glyph 只改 layer.hidden（不改 UIView.hidden/alpha），故这里读到的
+ * host.hidden/alpha 是系统真实显隐，不会被 Duo 自己的隐藏误判。weak host 表会
+ * 累积主屏/锁屏/控制中心/通知中心等多实例，只有活跃可见实例允许写全局快照，
+ * 否则隐藏实例会把 wifiOn/netType 清零（真机：5G 过一会消失、WiFi 始终不显示）。 */
+static BOOL JBDuoHostLive(UIView *h) {
+ if(!h || !h.window) return NO;
+ if(h.hidden || h.alpha < 0.05) return NO;
+ if(!JBIsStatusBar(h)) return NO;
+ return YES;
 }
 static void JBDuoCollectBattery(UIView *host) {
  if(!host || !host.window) return;
@@ -2693,7 +2709,9 @@ static void JBDuoCollectBattery(UIView *host) {
 static void JBDuoOnBatteryLayout(UIView *host) {
  if(!JBDuoActive() || !host || !host.window) return;
  JBDuoCollectBattery(host);
- [JBDuoManager.shared attachWithAnchor:host];
+ /* 1.0.43 同号覆盖：只给活跃可见状态栏挂载，避免锁屏/控制中心等隐藏实例也建 bar
+  * 造成重复图标；瞬时不可见（layout 早于 window 就绪）由每秒轮询用 live host 兜底。 */
+ if(JBDuoHostLive(host)) [JBDuoManager.shared attachWithAnchor:host];
 }
 static void JBDuoCollectSignal(UIView *host) {
  if(!JBDuoActive() || !host || !host.window) return;
@@ -2719,17 +2737,17 @@ static void JBDuoCollectSignal(UIView *host) {
 }
 static void JBDuoCollectWifi(UIView *host) {
  if(!JBDuoActive() || !host || !host.window) return;
- /* 1.0.43：Duo 改用 layer.hidden 隐藏 glyph，host.hidden 仍是系统真实显隐，
-  * 因此这里能正确识别"系统本身隐藏了 WiFi（WiFi 关闭/无网络）"。 */
- if(host.hidden || host.alpha<0.05) {
-  JBDuoState st=JBDuoStateGet();
-  if(st.wifiOn!=0) JBLog("duo wifi off (host hidden/alpha)");
-  st.wifiOn=0; st.wifiBars=0;
-  JBDuoStateUpdate(&st);
+ /* 1.0.43 同号覆盖：只采用活跃可见 host。隐藏实例（多状态栏 / 系统关闭 WiFi）
+  * 不在这里写空，统一由 JBDuoPollCollect 做"全隐藏才判关闭"，避免一个隐藏 host
+  * 把主屏可见 host 刚写入的 wifiOn=1 覆盖成 0（真机 WiFi 始终不显示的根因）。 */
+ if(!JBDuoHostLive(host)) return;
+ long long active=0,total=3;
+ if(!JBSigReadBars(host,&active,&total)) {
+  /* live 但读不到格数（selector 不兼容 / 瞬时未布局）：保留 last-good，不清零 */
+  static NSUInteger s_wifiNoBarsLogged=0;
+  if(s_wifiNoBarsLogged<8) { s_wifiNoBarsLogged++; JBLog("duo wifi live but no bars selector cls=%s",object_getClassName(host)); }
   return;
  }
- long long active=0,total=3;
- if(!JBSigReadBars(host,&active,&total)) return;
  if(total>3) total=3;
  if(active<0) active=0;
  if(active>total) active=total;
@@ -2741,17 +2759,19 @@ static void JBDuoCollectWifi(UIView *host) {
 }
 static void JBDuoCollectCell(UIView *host) {
  if(!JBDuoActive() || !host || !host.window) return;
+ /* 1.0.43 同号覆盖：只采用活跃可见 host。旧逻辑只查 window，锁屏/控制中心的
+  * 网络类型 host 即使 hidden 也会进入并读空、把 netType 清空，导致主屏 5G 过一会
+  * 消失；隐藏实例不覆盖，清空统一交给 JBDuoPollCollect 的"全隐藏"判定。 */
+ if(!JBDuoHostLive(host)) return;
  NSString *raw=JBCellReadText(host);
  NSString *net=JBCellNormalize(raw);
+ /* live 但读不到制式文字（瞬时未布局 / 读取方式不兼容）：保留 last-good，不清空 */
+ if(!net || net.length==0) return;
+ const char *utf=net.UTF8String;
  JBDuoState st=JBDuoStateGet();
  st.valid=1;
- if(net && net.length>0) {
-  const char *utf=net.UTF8String;
-  memset(st.netType,0,sizeof(st.netType));
-  if(utf) { strncpy(st.netType,utf,sizeof(st.netType)-1); st.netType[sizeof(st.netType)-1]=0; }
- } else {
-  st.netType[0]=0;
- }
+ memset(st.netType,0,sizeof(st.netType));
+ if(utf) { strncpy(st.netType,utf,sizeof(st.netType)-1); st.netType[sizeof(st.netType)-1]=0; }
  JBDuoStateUpdate(&st);
 }
 
@@ -2766,6 +2786,8 @@ static void JBDuoPollSignalDual(void) {
  for(UIView *h in JBSigHosts.allObjects) {
   if(!h.window) continue;
   if(h.window.hidden || h.window.alpha<0.05) continue;
+  /* 1.0.43 同号覆盖：host 自身也必须活跃可见，避免取到隐藏状态栏的双卡容器 */
+  if(h.hidden || h.alpha<0.05) continue;
   UIView *d=JBSigFindDualContainer(h);
   if(d){ dual=d; break; }
  }
@@ -2828,13 +2850,111 @@ static void JBDuoPollSignalDual(void) {
 
 /* 1.0.43 每秒轮询采集（由 JBDuoManager 定时器在启用时调用，声明见 JBDuoBarView.h）。
  * Duo 用 layer.hidden 隐藏原生 glyph 后，系统可能不再对其 layoutSubviews，
- * 仅靠各 hook 的 Apply 回调会停在旧值/空值；轮询直接读 host 模型属性补齐。 */
+ * 仅靠各 hook 的 Apply 回调会停在旧值/空值；轮询直接读 host 模型属性补齐。
+ * 1.0.43 同号覆盖：多状态栏实例（主屏/锁屏/控制中心）会累积进 weak host 表，
+ * 必须只采用活跃可见 host，隐藏实例不得覆盖主屏有效值；读空保留 last-good，
+ * 仅当"无可见 host 且存在系统隐藏 host"时才判定 WiFi 关闭 / 制式消失。 */
 void JBDuoPollCollect(void) {
+ BOOL wLive=NO,wHidden=NO,wGot=NO;
+ BOOL cLive=NO,cHidden=NO,cGot=NO;
+ JBDuoState now;
+ static int s_lastWifi=-1,s_lastBars=-1,s_lastDual=-1;
+ static char s_lastNet[16]={0};
  if(!JBDuoActive()) return;
- if(JBHosts) for(UIView *h in JBHosts.allObjects) JBDuoCollectBattery(h);
- if(JBWifHosts) for(UIView *h in JBWifHosts.allObjects) JBDuoCollectWifi(h);
- if(JBCellHosts) for(UIView *h in JBCellHosts.allObjects) JBDuoCollectCell(h);
+
+ /* 电池：第一个活跃可见且响应 chargePercent 的 host 采集，并兜底挂载 Duo
+  * （不再只依赖电池 hook 的 layout 回调——电池子开关关闭 / hook 未触发时，
+  * 每秒轮询也能把 bar 挂到当前状态栏容器）。 */
+ if(JBHosts) {
+  for(UIView *h in JBHosts.allObjects) {
+   if(!JBDuoHostLive(h)) continue;
+   if(![h respondsToSelector:JBSel("chargePercent")]) continue;
+   JBDuoCollectBattery(h);
+   [JBDuoManager.shared attachWithAnchor:h];
+   break;
+  }
+ }
+
+ /* WiFi 合并：可见 host 读到 bars 即采用；若没有任何可见 host、但表里存在被系统
+  * 隐藏的 WiFi host（WiFi 关闭 / 无网络，视图仍在树中但 hidden），才判关闭；
+  * 表空（尚未采集到）时保留 last-good，避免误清。 */
+ if(JBWifHosts) {
+  for(UIView *h in JBWifHosts.allObjects) {
+   if(![h isKindOfClass:UIView.class]) continue;
+   if(JBDuoHostLive(h)) {
+    wLive=YES;
+    long long active=0,total=3;
+    if(JBSigReadBars(h,&active,&total)) {
+     if(total>3) total=3;
+     if(active<0) active=0;
+     if(active>total) active=total;
+     JBDuoState st=JBDuoStateGet();
+     st.valid=1; st.wifiOn=1; st.wifiBars=(int)active;
+     JBDuoStateUpdate(&st);
+     wGot=YES;
+     break;
+    }
+   } else if(h.window && (h.hidden || h.alpha<0.05)) {
+    wHidden=YES;
+   }
+  }
+ }
+ if(!wGot && !wLive && wHidden) {
+  JBDuoState st=JBDuoStateGet();
+  if(st.wifiOn!=0 || st.wifiBars!=0) {
+   st.wifiOn=0; st.wifiBars=0; JBDuoStateUpdate(&st);
+   JBLog("duo poll wifi off (no live host, hidden present)");
+  }
+ }
+
+ /* 制式合并：可见 host 读到非空文字即采用；可见但读空保留 last-good；一个可见
+  * host 都没有、但存在隐藏的制式 host（无服务 / 飞行模式）才清空。 */
+ if(JBCellHosts) {
+  for(UIView *h in JBCellHosts.allObjects) {
+   if(![h isKindOfClass:UIView.class]) continue;
+   if(JBDuoHostLive(h)) {
+    cLive=YES;
+    NSString *raw=JBCellReadText(h);
+    NSString *net=JBCellNormalize(raw);
+    if(net && net.length>0) {
+     const char *utf=net.UTF8String;
+     JBDuoState st=JBDuoStateGet();
+     st.valid=1;
+     memset(st.netType,0,sizeof(st.netType));
+     if(utf){ strncpy(st.netType,utf,sizeof(st.netType)-1); st.netType[sizeof(st.netType)-1]=0; }
+     JBDuoStateUpdate(&st);
+     cGot=YES;
+     break;
+    }
+   } else if(h.window && (h.hidden || h.alpha<0.05)) {
+    cHidden=YES;
+   }
+  }
+ }
+ if(!cGot && !cLive && cHidden) {
+  JBDuoState st=JBDuoStateGet();
+  if(st.netType[0]!=0) {
+   memset(st.netType,0,sizeof(st.netType)); JBDuoStateUpdate(&st);
+   JBLog("duo poll net clear (no live host, hidden present)");
+  }
+ }
+
+ /* 双卡信号（内部已做可见性过滤） */
  JBDuoPollSignalDual();
+
+ /* 状态变化时打一条精简日志（静态上次值，避免每秒刷盘），供真机定位采集来源 */
+ now=JBDuoStateGet();
+ if(now.wifiOn!=s_lastWifi || now.wifiBars!=s_lastBars || now.cellBars2!=s_lastDual ||
+    strncmp(now.netType,s_lastNet,sizeof(s_lastNet))!=0) {
+  JBLog("duo poll state wifi=%d/%d net='%s' cell=%d dual=%d (wN=%lu wLive=%d wHidden=%d cN=%lu cLive=%d cHidden=%d bN=%lu)",
+        now.wifiOn,now.wifiBars,now.netType,now.cellBars,now.cellBars2,
+        JBWifHosts?(unsigned long)JBWifHosts.count:0,(int)wLive,(int)wHidden,
+        JBCellHosts?(unsigned long)JBCellHosts.count:0,(int)cLive,(int)cHidden,
+        JBHosts?(unsigned long)JBHosts.count:0);
+  s_lastWifi=now.wifiOn; s_lastBars=now.wifiBars; s_lastDual=now.cellBars2;
+  memset(s_lastNet,0,sizeof(s_lastNet));
+  strncpy(s_lastNet,now.netType,sizeof(s_lastNet)-1);
+ }
 }
 
 /* JBReload 读偏好后调用：填充 JBDuoPrefs 下发管理器，并立即对已存在的电池
