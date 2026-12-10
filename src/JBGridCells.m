@@ -311,6 +311,7 @@ static double JBStepperValue(const char *kind) {
 }
 
 static void JBStepperApply(const char *kind, double value) {
+    double oldValue = JBStepperValue(kind);
     if (JBEq(kind, "font")) {
         if (value < 7.5) value = 7.5;
         if (value > 9.5) value = 9.5;
@@ -331,6 +332,8 @@ static void JBStepperApply(const char *kind, double value) {
         if (value < -40) value = -40;
         if (value > 40) value = 40;
     }
+    JBBridgeLog("stepper apply kind=%s key=%s old=%.2f new=%.2f",
+                kind, JBStepperKey(kind), oldValue, value);
     JBBridgeWriteNumber(JBStepperKey(kind), value);
     JBBridgeCommit();
 }
@@ -1785,7 +1788,16 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY") ||
         JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY")) {
         CGRect box = JBStepperBox(size);
-        if (!CGRectContainsPoint(CGRectInset(box, -8, -14), p)) return;
+        BOOL inHot = CGRectContainsPoint(CGRectInset(box, -8, -14), p);
+        int side = 0; /* -1=减号区 0=热区外或中间数值区 1=加号区 */
+        if (inHot) {
+            if (p.x < box.origin.x + 38) side = -1;
+            else if (p.x > CGRectGetMaxX(box) - 38) side = 1;
+        }
+        JBBridgeLog("stepper tap kind=%s p=(%.1f,%.1f) box=(%.1f,%.1f,%.1f,%.1f) hot=%d side=%d cur=%.2f",
+                    kind, p.x, p.y, box.origin.x, box.origin.y, box.size.width, box.size.height,
+                    inHot ? 1 : 0, side, JBStepperValue(kind));
+        if (!inHot || side == 0) return;
         double step = JBEq(kind, "font") ? 0.2
                      : ((JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
                          JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize")) ? 0.05
@@ -1793,9 +1805,9 @@ static void JBTapAtPoint(id cell, CGPoint p) {
                          JBEq(kind, "signalOffsetX") || JBEq(kind, "signalOffsetY") ||
                          JBEq(kind, "cellularOffsetX") || JBEq(kind, "cellularOffsetY") ||
                          JBEq(kind, "wifiOffsetX") || JBEq(kind, "wifiOffsetY")) ? 0.5 : 0.1));
-        if (p.x < box.origin.x + 38) {
+        if (side < 0) {
             JBStepperApply(kind, JBStepperValue(kind) - step);
-        } else if (p.x > CGRectGetMaxX(box) - 38) {
+        } else {
             JBStepperApply(kind, JBStepperValue(kind) + step);
         }
     }

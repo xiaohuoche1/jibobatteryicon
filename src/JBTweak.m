@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <limits.h>
+#include <sys/stat.h>
 #include <notify.h>
 #include <stdatomic.h>
 #include <dlfcn.h>
@@ -21,6 +22,7 @@
 
 static const char JBStateKey=0;
 static const char JBCallKey=0;
+static const char JBRetryKey=0;
 static BOOL JBEnabled=YES;
 /* 1.0.12 user-tunable placement + native text switch */
 static BOOL JBShowDigits=YES;
@@ -267,6 +269,11 @@ static BOOL JBIsCharging(UIView *host) {
  if(JBScalarGetter(host,JBSel("batteryState"),&state))
   return state==UIDeviceBatteryStateCharging || state==UIDeviceBatteryStateFull;
  UIDevice *device=UIDevice.currentDevice;
+ /* 1.0.41：host 上没有可用充电 getter 时，系统电池状态是最后兜底；但
+  * batteryMonitoringEnabled 默认 NO，不开启则 batteryState 恒为 Unknown，会把充电
+  * 误判成未充电（闪电不显示、数字不给闪电让位）。整个进程只开启一次。 */
+ static BOOL monitoringArmed=NO;
+ if(!monitoringArmed) { device.batteryMonitoringEnabled=YES; monitoringArmed=YES; }
  if(device.batteryMonitoringEnabled)
   return device.batteryState==UIDeviceBatteryStateCharging || device.batteryState==UIDeviceBatteryStateFull;
  return NO;
@@ -585,6 +592,7 @@ static BOOL JBUseDarkOutline(UIView *host) {
  if(choice<0) choice=JBOutlineForUIColor(UIColor.labelColor,traits);
  return choice==1;
 }
+static void JBApplyRetainedAdapter(void *context);
 static void JBApply(UIView *host) {
  if(![NSThread isMainThread]) return;
  JBKeysInit();
@@ -601,9 +609,25 @@ static void JBApply(UIView *host) {
  JBIconGeometry g=JBIconCalculateShape(hostW+padX*2.0,hostH+padY*2.0,level,JBShape);
  NSArray<CALayer *> *layers=JBOriginalLayers(host);
  if(!g.valid || !layers.count) {
-  if(JBShouldLog([JBStr("restore/") stringByAppendingString:logName],6))
-   JBLog("apply %s level=%.2f valid=%d layers=%lu bounds=%.1fx%.1f -> skip",object_getClassName(host),level,g.valid,(unsigned long)layers.count,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds));
-  JBRestore(host);return;
+  /* 1.0.41 充电百分比偶发消失修复：走到这里说明 host 已在窗口且是状态栏（L602 已挡掉
+   * 禁用/离窗/非状态栏），bounds=0 或几何无效通常是充电切换、布局动画的瞬时状态。
+   * 旧逻辑立即 JBRestore 移除 container 并清空 state，若之后没有 layout/charge/window
+   * 事件再触发一次"有效"JBApply，自定义百分比就一直缺失（即"充电时有时候没了"）。
+   * 改为保留已挂载的 container/state，仅跳过本次更新；并对"曾成功绘制"的 host 安排
+   * 最多 3 次延迟重试（0.6s 起），系统不再发事件时也能自愈。 */
+  NSMutableDictionary *holdState=objc_getAssociatedObject(host,&JBStateKey);
+  NSInteger retryN=[(NSNumber *)objc_getAssociatedObject(host,&JBRetryKey) integerValue];
+  if(JBShouldLog([JBStr("hold/") stringByAppendingString:logName],12))
+   JBLog("apply %s level=%.2f pct=%d valid=%d layers=%lu bounds=%.1fx%.1f win=%d hold=%d retry=%ld",
+    object_getClassName(host),level,JBIconPercent(level),g.valid,(unsigned long)layers.count,
+    CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds),host.window!=nil,
+    holdState!=nil,(long)retryN);
+  if(holdState && retryN<3) {
+   objc_setAssociatedObject(host,&JBRetryKey,@(retryN+1),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.6*NSEC_PER_SEC)),
+    dispatch_get_main_queue(),(void *)CFBridgingRetain(host),JBApplyRetainedAdapter);
+  }
+  return;
  }
  if(JBShouldLog([JBStr("ok/") stringByAppendingString:logName],4))
   JBLog("apply %s level=%.2f valid=%d layers=%lu bounds=%.1fx%.1f -> draw",object_getClassName(host),level,g.valid,(unsigned long)layers.count,CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds));
@@ -689,6 +713,7 @@ static void JBApply(UIView *host) {
   label.hidden=YES;
  }
  state[JBSuppressedKey]=@YES; container.hidden=NO;
+ objc_setAssociatedObject(host,&JBRetryKey,@(0),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  double sc=JBPixelScale();
  container.frame=CGRectMake(JBSnap(-padX+JBBatOffX,sc),JBSnap(-padY+JBBatOffY,sc),JBSnap(hostW+padX*2.0,sc),JBSnap(hostH+padY*2.0,sc));
  container.zPosition=10;
@@ -870,6 +895,9 @@ static void JBApply(UIView *host) {
   if(percent<0||!JBShowDigits||cute) {text.hidden=YES;}
   else {
    double availPt=JBIconTextAvailUnits(JBShape,charging?1:0)*g.scale*0.97;
+   /* 1.0.41：充电让位 / 极小 host 时给位图一个最小可用宽度，避免字号被缩到
+    * wPx<2 而返回 NULL，导致百分比图层无内容可显示。 */
+   if(availPt<3.0) availPt=3.0;
    double capPt=JBFontCap*JBIconTextCapScale(JBShape);
    /* 充电时闪电占左侧：普通形状固定在 21.4，枪械形状跟着机匣中心右移一点 */
    double tx=JBIconTextCenterX(JBShape);
@@ -902,10 +930,18 @@ static void JBApply(UIView *host) {
      state[JBPctCacheKey]=@(percent);state[JBChargeCacheKey]=@(charging);
      state[JBInkCacheKey]=@(dark);state[JBGeomCacheKey]=@(geomTag);
      state[JBFontCapCacheKey]=@(JBFontCap);state[JBSplitCacheKey]=@(splitTag);
+     if(charging && JBShouldLog([JBStr("digitchg/") stringByAppendingString:logName],30))
+      JBLog("digit draw pct=%d chg=1 avail=%.2f cap=%.2f scale=%.2f pos=(%.1f,%.1f) w=%.1f h=%.1f",
+       percent,availPt,capPt,g.scale,textPos.x,textPos.y,iw,ih);
+    } else if(JBShouldLog([JBStr("digitnull/") stringByAppendingString:logName],20)) {
+     JBLog("digit image NULL pct=%d chg=%d avail=%.2f cap=%.2f scale=%.2f shape=%d oldCG=%d",
+      percent,(int)charging,availPt,capPt,g.scale,JBShape,text.contents!=NULL);
     }
    }
    double sc3=JBPixelScale();
    text.position=CGPointMake(JBSnap(textPos.x,sc3),JBSnap(textPos.y,sc3));
+   /* 1.0.41：仅当从未成功生成位图（contents 为空）才隐藏；本次生成失败但旧图仍在时
+    * 保留旧图，避免充电瞬间一次位图失败就把百分比永久藏掉。 */
    text.hidden=(text.contents==NULL);
   }
  }
@@ -2686,6 +2722,13 @@ static int JBIntPref(const char *key,int fallback) {
  }
  return result;
 }
+/* 1.0.41：判断某个偏好键是否真实存在于偏好域（区别于读到 fallback 默认值）。
+ * 用于 respring 后区分"设置页根本没写进盘"与"写了但 SB 读取/应用异常"。 */
+static BOOL JBKeyPresent(const char *key) {
+ CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
+ if(value){CFRelease(value);return YES;}
+ return NO;
+}
 static void JBReload(void) {
  JBKeysInit();JBDomainInit();
  CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr("Enabled"),JBDomain);
@@ -2741,6 +2784,10 @@ static void JBReload(void) {
  if(JBBatOffY<-20.0) JBBatOffY=-20.0;
  if(JBBatOffY>20.0) JBBatOffY=20.0;
  JBLog("reload battery scale=%.2f off=%.1f,%.1f",JBBatteryScale,JBBatOffX,JBBatOffY);
+ JBLog("reload battery-pos scale=%.2f[%d] offX=%.1f[%d] offY=%.1f[%d] dx=%.2f[%d] dy=%.2f[%d] font=%.2f[%d]",
+  JBBatteryScale,JBKeyPresent("BatteryScale"),JBBatOffX,JBKeyPresent("BatteryOffsetX"),
+  JBBatOffY,JBKeyPresent("BatteryOffsetY"),JBPercentDX,JBKeyPresent("OffsetX"),
+  JBPercentDY,JBKeyPresent("OffsetY"),JBFontCap,JBKeyPresent("FontCap"));
  JBSigEnabled=JBBoolPref("SignalEnabled",NO);
  JBSigShape=JBSignalNormalizeStyle(JBIntPref("SignalShape",0));
  if(JBSigShape<0) JBSigShape=0;
@@ -2933,10 +2980,21 @@ static void JBLoadMain(void) {
   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delays[i]*NSEC_PER_SEC)),dispatch_get_main_queue(),NULL,JBInstallAdapter);
 }
 static void JBLoadMainAdapter(void *context) {(void)context;JBLoadMain();}
+/* 1.0.41：不再每次 respring 都 remove 日志——respring 前设置页写入的 [prefs] write
+ * 记录会随文件一起被删，导致"改位置→注销→复原"永远抓不到现场。改为按大小轮转：
+ * 超过 1.5MB 把当前日志改名 .prev（覆盖旧 .prev），新进程写新文件，保留上一轮现场。 */
+static void JBLogRotateIfNeeded(void) {
+ struct stat st;
+ if(stat(JBLogPath,&st)==0 && st.st_size > 1536*1024) {
+  char prev[sizeof(JBLogPath)+8];
+  snprintf(prev,sizeof(prev),"%s.prev",JBLogPath);
+  rename(JBLogPath,prev);
+ }
+}
 __attribute__((constructor)) static void JBLoad(void) {
  @autoreleasepool {
-  remove(JBLogPath);
-  JBLog("==== constructor entered pid=%d",(int)getpid());
+  JBLogRotateIfNeeded();
+  JBLog("==== constructor entered pid=%d ver=1.0.41 ====",(int)getpid());
   if(!objc_getClass("UIApplication")) {JBLog("UIApplication not ready, skip");return;}
   dispatch_async_f(dispatch_get_main_queue(),NULL,JBLoadMainAdapter);
  }

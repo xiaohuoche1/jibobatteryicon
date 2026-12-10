@@ -108,6 +108,22 @@ static void JBSWriteNumber(const char *key,double number) {
  if(k && domain && value) {
   CFPreferencesSetAppValue(k,value,domain);
   CFPreferencesAppSynchronize(domain);
+  /* 1.0.41：写入后立即回读校验，区分"没写进 cfprefsd"与"写了但 SB 读不到"。 */
+  CFPropertyListRef rb=CFPreferencesCopyAppValue(k,domain);
+  if(rb) {
+   char rbBuf[40]={0};
+   double rbVal=0.0;
+   if(CFGetTypeID(rb)==CFStringGetTypeID() &&
+      CFStringGetCString((CFStringRef)rb,rbBuf,sizeof(rbBuf),kCFStringEncodingUTF8))
+    rbVal=strtod(rbBuf,NULL);
+   else if(CFGetTypeID(rb)==CFNumberGetTypeID())
+    CFNumberGetValue((CFNumberRef)rb,kCFNumberDoubleType,&rbVal);
+   JBSLog("write verify %s want=%s readback=%s ok=%d",key,text,rbBuf[0]?rbBuf:"(num)",
+          (fabs(rbVal-atof(text))<0.005)?1:0);
+   CFRelease(rb);
+  } else {
+   JBSLog("write verify %s want=%s readback=NULL ok=0",key,text);
+  }
  }
  if(value) CFRelease(value);
  if(k) CFRelease(k);
@@ -326,15 +342,22 @@ void JBSEnsureFiltered(void *controllerPtr) {
  int page=JBSCurrentPage;
  SEL pk=sel_registerName("propertyForKey:");
  BOOL mismatch=NO;
+ int pc[5]={0,0,0,0,0};
  for(id spec in cur) {
   if(![spec respondsToSelector:pk]) continue;
   id v=((id(*)(id,SEL,id))objc_msgSend)(spec,pk,[NSString stringWithUTF8String:"jbPage"]);
-  if([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v intValue]!=page) { mismatch=YES; break; }
+  if([v isKindOfClass:[NSNumber class]]) {
+   int pg=[(NSNumber *)v intValue];
+   if(pg>=0 && pg<5) pc[pg]++;
+   if(pg!=page) mismatch=YES;
+  }
  }
  if(!mismatch || JBSEnsureScheduled) return;
  JBSController=controller;
  JBSEnsureScheduled=YES;
- JBSLog("ensure mismatch page=%d cur=%lu -> schedule reapply",page,(unsigned long)cur.count);
+ JBSLog("ensure mismatch page=%d cur=%lu cls=%s pages={0:%d,1:%d,2:%d,3:%d,4:%d} -> schedule reapply",
+        page,(unsigned long)cur.count,class_getName(object_getClass(controller)),
+        pc[0],pc[1],pc[2],pc[3],pc[4]);
  dispatch_async_f(dispatch_get_main_queue(),NULL,JBSEnsureApply);
 }
 static void JBSWillAppear(id self,SEL command,BOOL animated) {
