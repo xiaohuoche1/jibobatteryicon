@@ -19,6 +19,8 @@
 #include "JBSignalDraw.h"
 #include "JBCellularDraw.h"
 #include "JBWifiDraw.h"
+#include "JBDuoDraw.h"
+#import "JBDuoBarView.h"
 
 static const char JBStateKey=0;
 static const char JBCallKey=0;
@@ -38,6 +40,26 @@ static double JBBatteryScale=1.0;   /* 1.0.33: 电池整体缩放 0.50-1.30，�
 static double JBBatOffX=0.0, JBBatOffY=0.0;
 static double JBSigOffX=0.0, JBSigOffY=0.0;
 static double JBCellOffX=0.0, JBCellOffY=0.0;
+
+/* ---- 1.0.42 iPhone Duo 三合一聚合图标（互斥接管电池/WiFi/信号/蜂窝） ---- */
+static BOOL JBDuoEnabled=NO;
+static double JBDuoScale=1.0;
+static double JBDuoOffX=0.0, JBDuoOffY=0.0;
+static double JBDuoCenterX=0.0, JBDuoCenterY=0.0;
+static int JBDuoNumPos=0;
+static double JBDuoFontScale=1.0;
+static BOOL JBDuoBolt=NO;
+static BOOL JBDuoStateColor=NO;
+static BOOL JBDuoNetType=NO;
+static BOOL JBDuoTapExpand=YES;
+/* 前向声明：采集/下发实现位于 JBWifInstall 之后（依赖 JBIsCharging /
+ * JBSigReadBars / JBCellReadText 等后定义的 static 函数），但四个 Apply
+ * 在更靠前的位置就要调用，故在此先声明。 */
+static void JBDuoOnBatteryLayout(UIView *host);
+static void JBDuoCollectSignal(UIView *host);
+static void JBDuoCollectWifi(UIView *host);
+static void JBDuoCollectCell(UIView *host);
+static void JBDuoApplyPrefs(void);
 
 /* ---- 0.1.5 diagnostics: append-only log for on-device verification ---- */
 static const char JBLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
@@ -597,6 +619,7 @@ static void JBApply(UIView *host) {
  if(![NSThread isMainThread]) return;
  JBKeysInit();
  [JBHosts addObject:host];
+ JBDuoOnBatteryLayout(host);
  if([(NSNumber *)objc_getAssociatedObject(host,&JBCallKey) unsignedIntegerValue]) return;
  NSString *logName=NSStringFromClass(host.class);
  if(JBShouldLog([JBStr("enter/") stringByAppendingString:logName],6))
@@ -1426,6 +1449,7 @@ static void JBSigApply(UIView *host) {
  if(sigCn && strstr(sigCn,"Wifi")) { JBSigKeysInit(); JBSigRestore(host); return; }
  JBSigKeysInit();
  [JBSigHosts addObject:host];
+ JBDuoCollectSignal(host);
  if([(NSNumber *)objc_getAssociatedObject(host,&JBSigCallKey) unsignedIntegerValue]) return;
  NSString *logName=NSStringFromClass(host.class);
  Class sigSup=class_getSuperclass(host.class);
@@ -2046,6 +2070,7 @@ static void JBCellApply(UIView *host) {
  if(![NSThread isMainThread]) return;
  JBCellKeysInit();
  [JBCellHosts addObject:host];
+ JBDuoCollectCell(host);
  if([(NSNumber *)objc_getAssociatedObject(host,&JBCellCallKey) unsignedIntegerValue]) return;
  NSString *logName=NSStringFromClass(host.class);
  Class cellSup=class_getSuperclass(host.class);
@@ -2421,6 +2446,7 @@ static void JBWifApply(UIView *host) {
   return;
  }
  [JBWifHosts addObject:host];
+ JBDuoCollectWifi(host);
  if([(NSNumber *)objc_getAssociatedObject(host,&JBWifCallKey) unsignedIntegerValue]) return;
  NSString *logName=NSStringFromClass(host.class);
  Class wifSup=class_getSuperclass(host.class);
@@ -2642,6 +2668,102 @@ static void JBWifInstall(void) {
  }
 }
 
+/* ============================================================================
+ * 1.0.42 iPhone Duo 三合一聚合图标接入
+ *
+ * 数据采集独立于各子功能 Enabled 开关（Duo 接管时用户可关闭电池/WiFi/信号/
+ * 蜂窝各自的自定义皮肤），故在每个 Apply 的最早位置（callKey 提前 return 之前、
+ * Enabled 判断之前）调用 JBDuoCollect*。采集只写 C 全局快照 JBDuoState，
+ * 绘制 / 挂载 / 互斥隐藏 / 点击手势全部在 JBDuoManager（JBDuoBarView.m）。
+ * ==========================================================================*/
+static void JBDuoOnBatteryLayout(UIView *host) {
+ if(!JBDuoEnabled || !host || !host.window) return;
+ if(![host respondsToSelector:JBSel("chargePercent")]) return;
+ double level=((double(*)(id,SEL))objc_msgSend)(host,JBSel("chargePercent"));
+ JBDuoState st=JBDuoStateGet();
+ st.valid=1;
+ st.batteryPct=JBIconPercent(level);
+ st.charging=(JBIsCharging(host)!=0);
+ JBDuoStateUpdate(&st);
+ [JBDuoManager.shared attachWithAnchor:host];
+}
+static void JBDuoCollectSignal(UIView *host) {
+ if(!JBDuoEnabled || !host || !host.window) return;
+ if(![host respondsToSelector:JBSel("numberOfActiveBars")]) return;
+ long long active=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfActiveBars"));
+ long long total=((long long(*)(id,SEL))objc_msgSend)(host,JBSel("numberOfBars"));
+ if(total<=0) total=4;
+ if(total>8) total=4;
+ if(active<0) active=0;
+ if(active>total) active=total;
+ /* 原生格数映射到 Duo 底部 4 个圆点（按比例点亮） */
+ int bars=(int)llround((double)active*4.0/(double)total);
+ if(bars<0) bars=0;
+ if(bars>4) bars=4;
+ JBDuoState st=JBDuoStateGet();
+ st.valid=1;
+ st.cellBars=bars;
+ st.cellTotal=4;
+ JBDuoStateUpdate(&st);
+}
+static void JBDuoCollectWifi(UIView *host) {
+ if(!JBDuoEnabled || !host || !host.window) return;
+ /* 不可见（WiFi 关闭 / 隐藏 / 透明）时清零，避免残留上一次的 WiFi 状态 */
+ if(host.hidden || host.alpha<0.05) {
+  JBDuoState st=JBDuoStateGet();
+  st.wifiOn=0; st.wifiBars=0;
+  JBDuoStateUpdate(&st);
+  return;
+ }
+ long long active=0,total=3;
+ if(!JBSigReadBars(host,&active,&total)) return;
+ if(total>3) total=3;
+ if(active<0) active=0;
+ if(active>total) active=total;
+ JBDuoState st=JBDuoStateGet();
+ st.valid=1;
+ st.wifiOn=1;
+ st.wifiBars=(int)active;
+ JBDuoStateUpdate(&st);
+}
+static void JBDuoCollectCell(UIView *host) {
+ if(!JBDuoEnabled || !host || !host.window) return;
+ NSString *raw=JBCellReadText(host);
+ NSString *net=JBCellNormalize(raw);
+ JBDuoState st=JBDuoStateGet();
+ st.valid=1;
+ if(net && net.length>0) {
+  const char *utf=net.UTF8String;
+  memset(st.netType,0,sizeof(st.netType));
+  if(utf) { strncpy(st.netType,utf,sizeof(st.netType)-1); st.netType[sizeof(st.netType)-1]=0; }
+ } else {
+  st.netType[0]=0;
+ }
+ JBDuoStateUpdate(&st);
+}
+/* JBReload 读偏好后调用：填充 JBDuoPrefs 下发管理器，并立即对已存在的电池
+ * host 挂载一次（开启 Duo 时不必等下一次状态栏 layout）。 */
+static void JBDuoApplyPrefs(void) {
+ JBDuoPrefs pf;
+ memset(&pf,0,sizeof(pf));
+ pf.scale=JBDuoScale;
+ pf.offX=JBDuoOffX; pf.offY=JBDuoOffY;
+ pf.centerX=JBDuoCenterX; pf.centerY=JBDuoCenterY;
+ pf.numPos=JBDuoNumPos;
+ pf.fontScale=JBDuoFontScale;
+ pf.bolt=JBDuoBolt?1:0;
+ pf.stateColor=JBDuoStateColor?1:0;
+ pf.netType=JBDuoNetType?1:0;
+ [JBDuoManager.shared applyPrefs:&pf tapExpand:JBDuoTapExpand];
+ [JBDuoManager.shared setDuoEnabled:JBDuoEnabled];
+ if(JBDuoEnabled) {
+  for(UIView *h in JBHosts.allObjects) JBDuoOnBatteryLayout(h);
+ }
+ JBLog("reload duo enabled=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d tap=%d",
+  (int)JBDuoEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
+  JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoTapExpand);
+}
+
 static void JBInstall(void) {
  const char *names[]={"_UIBatteryView","STUIBatteryView"};
  for(unsigned i=0;i<2;i++) {
@@ -2839,6 +2961,30 @@ static void JBReload(void) {
  if(JBWifOffY>20.0) JBWifOffY=20.0;
  JBLog("reload wifi enabled=%d shape=%d scale=%.2f",
        (int)JBWifEnabled,JBWifShape,JBWifScale);
+ /* 1.0.42 iPhone Duo 三合一：偏好读取 + 下发管理器（默认关闭，保持原装） */
+ JBDuoEnabled=JBBoolPref("DuoEnabled",NO);
+ JBDuoScale=JBDoublePref("DuoScale",1.0);
+ if(!(JBDuoScale>0.0)||!isfinite(JBDuoScale)) JBDuoScale=1.0;
+ if(JBDuoScale<0.5) JBDuoScale=0.5;
+ if(JBDuoScale>1.5) JBDuoScale=1.5;
+ JBDuoOffX=JBDoublePref("DuoOffsetX",0.0);
+ JBDuoOffY=JBDoublePref("DuoOffsetY",0.0);
+ if(JBDuoOffX<-30.0) JBDuoOffX=-30.0; if(JBDuoOffX>30.0) JBDuoOffX=30.0;
+ if(JBDuoOffY<-30.0) JBDuoOffY=-30.0; if(JBDuoOffY>30.0) JBDuoOffY=30.0;
+ JBDuoCenterX=JBDoublePref("DuoCenterX",0.0);
+ JBDuoCenterY=JBDoublePref("DuoCenterY",0.0);
+ if(JBDuoCenterX<-15.0) JBDuoCenterX=-15.0; if(JBDuoCenterX>15.0) JBDuoCenterX=15.0;
+ if(JBDuoCenterY<-15.0) JBDuoCenterY=-15.0; if(JBDuoCenterY>15.0) JBDuoCenterY=15.0;
+ JBDuoNumPos=JBIntPref("DuoNumPos",0);
+ if(JBDuoNumPos<0) JBDuoNumPos=0; if(JBDuoNumPos>2) JBDuoNumPos=2;
+ JBDuoFontScale=JBDoublePref("DuoFontScale",1.0);
+ if(!(JBDuoFontScale>0.0)||!isfinite(JBDuoFontScale)) JBDuoFontScale=1.0;
+ if(JBDuoFontScale<0.7) JBDuoFontScale=0.7; if(JBDuoFontScale>1.5) JBDuoFontScale=1.5;
+ JBDuoBolt=JBBoolPref("DuoBolt",NO);
+ JBDuoStateColor=JBBoolPref("DuoStateColor",NO);
+ JBDuoNetType=JBBoolPref("DuoNetType",NO);
+ JBDuoTapExpand=JBBoolPref("DuoTapExpand",YES);
+ JBDuoApplyPrefs();
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
  if(JBSigHosts) {

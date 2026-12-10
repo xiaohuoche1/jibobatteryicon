@@ -392,9 +392,10 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     double tx = rect.origin.x + (rect.size.width - dw) * 0.5;
     double ty = rect.origin.y + (rect.size.height - dh) * 0.5;
 
-    /* 整体偏移（pt -> 设计单位，在 y 向下的翻转坐标系里，正=右/下） */
-    double ox = p.offX / s;
-    double oy = p.offY / s;
+    /* 注意：整体偏移 offX/offY 由 SpringBoard 视图层（JBDuoBarView）作用于
+     * imageView.frame，让整个图标在状态栏移动；绘制层内部不再叠加，避免双重
+     * 偏移以及内容偏移后超出 imageView 被裁切。centerX/centerY 仍在内容层做
+     * 中心元素（WiFi/数字/闪电/制式）的微调。 */
 
     CGContextSaveGState(ctx);
     CGContextTranslateCTM(ctx, tx, ty);
@@ -402,8 +403,8 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     /* 翻转 y：之后坐标按 y 向下设计稿书写（与 JBWifiDraw/JBCellularDraw 一致） */
     CGContextTranslateCTM(ctx, 0.0, DUO_BOX);
     CGContextScaleCTM(ctx, 1.0, -1.0);
-    /* 进入 1080 权威坐标系：可视窗左边界 270，并叠加整体偏移 */
-    CGContextTranslateCTM(ctx, -DUO_WIN_X0 + ox, oy);
+    /* 进入 1080 权威坐标系：可视窗左边界 270 */
+    CGContextTranslateCTM(ctx, -DUO_WIN_X0, 0.0);
 
     duoDrawContent(ctx, st, &p, s);
 
