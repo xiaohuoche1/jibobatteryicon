@@ -97,38 +97,39 @@ int main(int argc, char **argv) {
     const double LIGHT[3] = { 236.0/255.0, 236.0/255.0, 236.0/255.0 };
     const double DARK[3]  = { 28.0/255.0, 28.0/255.0, 30.0/255.0 };
 
-    /* 与 duo_enhance_preview.py 的 16 态一一对应 */
-    const DuoCase cases[16] = {
+    /* 24 态：16 个基础态 + 8 个 1.0.43 双卡/环电量边界态。
+     * 数组大小留空由初始化器推断，循环用 sizeof 取长度，避免增删用例后硬编码失配。 */
+    const DuoCase cases[] = {
         /* 01 原装极简满电 */
-        { "duo_01_original", 0,100,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_01_original", 0,100,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 02 深底白图标 */
-        { "duo_02_dark",     1, 82,0,0, 1,3,4, "", 0,0,0,0,0, {DARK[0],DARK[1],DARK[2]} },
+        { "duo_02_dark",     1, 82,0,0, 1,3,4, "", 0,0,0,0,0, {DARK[0],DARK[1],DARK[2]}, 0 },
         /* 03 64% 环填充 */
-        { "duo_03_64",       0, 64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_03_64",       0, 64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 04 低电 12% 红 */
-        { "duo_04_lowred",   0, 12,0,0, 1,2,3, "", 0,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_04_lowred",   0, 12,0,0, 1,2,3, "", 0,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 05 环顶数字 71 */
-        { "duo_05_ring71",   0, 71,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_05_ring71",   0, 71,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 06 环内数字 64 */
-        { "duo_06_center64", 0, 64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_06_center64", 0, 64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 07 环顶 + 充电绿闪电 */
-        { "duo_07_ringbolt", 0, 71,1,0, 1,3,4, "", 1,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_07_ringbolt", 0, 71,1,0, 1,3,4, "", 1,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 08 环内 + 充电闪电 */
-        { "duo_08_centerbolt",0,80,1,0, 1,3,4, "", 2,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_08_centerbolt",0,80,1,0, 1,3,4, "", 2,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 09 充电绿环 + 闪电（无数字） */
-        { "duo_09_charge",   0, 80,1,0, 1,3,4, "", 0,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_09_charge",   0, 80,1,0, 1,3,4, "", 0,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 10 省电黄 + 24 */
-        { "duo_10_lowpower", 0, 24,0,1, 1,2,4, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_10_lowpower", 0, 24,0,1, 1,2,4, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 11 危险红 + 12 */
-        { "duo_11_danger",   0, 12,0,0, 1,1,2, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_11_danger",   0, 12,0,0, 1,1,2, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 12 无 WiFi 环内 5G */
-        { "duo_12_5g",       0, 79,0,0, 0,0,4, "5G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_12_5g",       0, 79,0,0, 0,0,4, "5G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 13 无 WiFi 环内 4G */
-        { "duo_13_4g",       0, 55,0,0, 0,0,3, "4G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_13_4g",       0, 55,0,0, 0,0,3, "4G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 14 展开态（expanded 强制详细布局，numPos 留 OFF 验证强制生效） */
-        { "duo_14_expand",   0, 64,0,0, 1,3,4, "", 0,0,0,0,1, {LIGHT[0],LIGHT[1],LIGHT[2]} },
+        { "duo_14_expand",   0, 64,0,0, 1,3,4, "", 0,0,0,0,1, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* 15 深底环顶数字 */
-        { "duo_15_darkring", 1, 71,0,0, 1,3,4, "", 1,0,0,0,0, {DARK[0],DARK[1],DARK[2]} },
+        { "duo_15_darkring", 1, 71,0,0, 1,3,4, "", 1,0,0,0,0, {DARK[0],DARK[1],DARK[2]}, 0 },
         /* 16 环内数字 + 状态配色（充电绿环但无闪电，验证配色与数字共存） */
         { "duo_16_centercolor",0,64,1,0, 1,3,4, "", 2,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
         /* ===== 1.0.43：环电量缺口映射修复 + 双卡 8 点 ===== */
@@ -151,7 +152,8 @@ int main(int argc, char **argv) {
     };
 
     int ok = 0, fail = 0;
-    for (int i = 0; i < 24; i++) {
+    int caseCount = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < caseCount; i++) {
         const DuoCase *cs = &cases[i];
         JBDuoState st;
         memset(&st, 0, sizeof(st));
