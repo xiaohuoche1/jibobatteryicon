@@ -285,7 +285,9 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     int pct = duoClampI(st->batteryPct, 0, 100);
     int cell = duoClampI(st->cellBars, 0, 4);
     int cell2 = duoClampI(st->cellBars2, 0, 4);
-    int dual = (cell2 > 0);
+    /* 1.0.43#35：dualSim 由 STStatusBarData.secondaryCellularEntry 权威给出，
+     * 双卡机即使副卡 0 格也画 8 点（右 4 点全暗）；cell2>0 兼容旧 host 采集。 */
+    int dual = (st->dualSim || cell2 > 0);
     int wifiBars = duoClampI(st->wifiBars, 0, 3);
     int numPos = duoClampI(pf->numPos, 0, 2);
     double fs = duoClampD(pf->fontScale, 0.7, 1.5);

@@ -46,7 +46,8 @@ typedef struct {
     int wifiBars;       /* WiFi 格数 0..3 */
     int cellBars;       /* 主卡（数据卡）蜂窝信号格数 0..4（已点亮） */
     int cellTotal;      /* 信号点总数（默认 4） */
-    int cellBars2;      /* 副卡信号格数 0..4；>0=双卡，底部画 8 点（0=单卡，画原装 4 点） */
+    int cellBars2;      /* 副卡信号格数 0..4；dualSim=1 时即使为 0 也画 8 点（副卡未点亮） */
+    int dualSim;        /* 1=双卡机（STStatusBarData.secondaryCellularEntry 启用），底部画 8 点；0=单卡画 4 点 */
     char netType[16];   /* 主卡制式 UTF-8："5G"/"4G"/"LTE"/""（空=不显示） */
     char netType2[16];  /* 副卡制式（预留，首版不绘制） */
     int dark;           /* 1=深色背景用白图标；0=浅色背景用黑图标 */
@@ -65,7 +66,7 @@ typedef struct {
     int bolt;           /* 1=充电时显示闪电（默认 0） */
     int stateColor;     /* 1=环/闪电按状态着色（绿/黄/红，默认 0=统一前景色） */
     int netType;        /* 1=无 WiFi 时显示制式（默认 0） */
-    int expanded;       /* 1=点击展开的详细布局（视图层临时置位，默认 0） */
+    int expanded;       /* 预留：强制居中大数字布局（命令行自检器使用）；SB 视图层恒置 0 */
 } JBDuoPrefs;
 
 /* 全局状态快照（JBTweak 写，绘制读）。 */
