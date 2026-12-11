@@ -1,5 +1,6 @@
 #import "JBBridge.h"
 #include <stdlib.h>
+#include <spawn.h>
 
 /* 运行时建自定义格子类（类数据不能落进 arm64e 旧 ABI 镜像，否则 readClass SIGBUS） */
 extern int JBCellsInstall(void);
@@ -225,6 +226,88 @@ static void JBSResetAction(id target,SEL command,id sender) {
  JBSReloadRows(target);
 }
 
+/* 1.0.43#38：写 CFBoolean（开关类偏好与 PSSwitchCell 类型一致，SB JBBoolPref 可读）。 */
+static void JBSWriteBool(const char *key,int value) {
+ CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8);
+ CFStringRef domain=CFStringCreateWithCString(NULL,JBSDomain,kCFStringEncodingUTF8);
+ if(k && domain) {
+  CFBooleanRef b=value?kCFBooleanTrue:kCFBooleanFalse;
+  CFPreferencesSetAppValue(k,b,domain);
+  CFPreferencesAppSynchronize(domain);
+ }
+ if(k) CFRelease(k);
+ if(domain) CFRelease(domain);
+ JBSLog("write %s=%s",key,value?"true":"false");
+}
+
+/* 1.0.43#38：写字符串偏好（DuoCustomColor hex）。 */
+static void JBSWriteString(const char *key,const char *value) {
+ CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8);
+ CFStringRef domain=CFStringCreateWithCString(NULL,JBSDomain,kCFStringEncodingUTF8);
+ CFStringRef v=CFStringCreateWithCString(NULL,value?value:"",kCFStringEncodingUTF8);
+ if(k && domain && v) {
+  CFPreferencesSetAppValue(k,v,domain);
+  CFPreferencesAppSynchronize(domain);
+ }
+ if(v) CFRelease(v);
+ if(k) CFRelease(k);
+ if(domain) CFRelease(domain);
+ JBSLog("write %s=%s",key,value?value:"");
+}
+
+/* 1.0.43#38：Duo 分组「恢复默认」——只重置 Duo 外观/增强/位置/颜色，保留 DuoEnabled
+ * 总开关（与主页「恢复默认外观与位置」不碰总开关的策略一致）。 */
+static void JBSDuoResetAction(id target,SEL command,id sender) {
+ (void)command;(void)sender;
+ JBSWriteNumber("DuoScale",1.0);
+ JBSWriteNumber("DuoOffsetX",0.0);
+ JBSWriteNumber("DuoOffsetY",0.0);
+ JBSWriteNumber("DuoCenterX",0.0);
+ JBSWriteNumber("DuoCenterY",0.0);
+ JBSWriteInt("DuoNumPos",0);
+ JBSWriteNumber("DuoFontScale",1.0);
+ JBSWriteBool("DuoBolt",0);
+ JBSWriteBool("DuoStateColor",0);
+ JBSWriteBool("DuoNetType",0);
+ JBSWriteBool("DuoAirplane",1);
+ JBSWriteInt("DuoColorMode",0);
+ JBSWriteString("DuoCustomColor","#FFFFFF");
+ JBSWriteBool("DuoAdaptiveColor",1);
+ notify_post(JBSChangedNote);
+ JBSLog("duo reset to defaults");
+ JBSReloadRows(target);
+}
+
+/* 1.0.43#38：Duo 分组「立即注销」。iOS SDK 把 system() 标为 unavailable，改用
+ * posix_spawn（竞品 DuoBar 真机验证）：优先 sbreload，失败再 killall -9 SpringBoard。
+ * 同时尝试 /var/jb（rootless/roothide 兼容）与 /usr/bin（系统）路径，覆盖无根/隐根。
+ * 不 waitpid：异步拉起，避免阻塞 Preferences 主线程。 */
+static int JBSRespringSpawn(const char *path,char *const argv[]) {
+ pid_t pid=0;
+ int rc=posix_spawn(&pid,path,NULL,NULL,argv,NULL);
+ JBSLog("duo spawn %s rc=%d pid=%d",path,rc,(int)pid);
+ return rc;
+}
+
+static void JBSDuoRespringAction(id target,SEL command,id sender) {
+ (void)target;(void)command;(void)sender;
+ JBSLog("duo respring requested");
+ int ok=0;
+ static const char *sbreloadPaths[]={"/var/jb/usr/bin/sbreload","/usr/bin/sbreload",NULL};
+ char *sbreloadArgv[]={(char*)"sbreload",NULL};
+ for(int i=0;sbreloadPaths[i];i++){
+  if(JBSRespringSpawn(sbreloadPaths[i],sbreloadArgv)==0){ok=1;break;}
+ }
+ if(!ok){
+  static const char *killallPaths[]={"/var/jb/usr/bin/killall","/usr/bin/killall",NULL};
+  char *killallArgv[]={(char*)"killall",(char*)"-9",(char*)"SpringBoard",NULL};
+  for(int i=0;killallPaths[i];i++){
+   if(JBSRespringSpawn(killallPaths[i],killallArgv)==0){ok=1;break;}
+  }
+ }
+ JBSLog("duo respring spawned=%d",ok);
+}
+
 /* 选项子页（PSListItemsController）写完值不一定发通知，这里在「我们自己的页面」
  * 重新出现时补发一次。标题用 C 字符串比较，避免把 ObjC 字面量交给 CoreFoundation。 */
 static IMP JBSOrigWillAppear;
@@ -447,13 +530,16 @@ static void JBSInstall(void) {
  for(unsigned i=0;i<sizeof(steps)/sizeof(steps[0]);i++)
   if(class_addMethod(cls,sel_registerName(steps[i]),(IMP)JBSStepAction,"v@:@")) added++;
  BOOL reset=class_addMethod(cls,sel_registerName("jbBattery014Reset:"),(IMP)JBSResetAction,"v@:@");
+ BOOL duoReset=class_addMethod(cls,sel_registerName("jbDuoReset:"),(IMP)JBSDuoResetAction,"v@:@");
+ BOOL duoRespring=class_addMethod(cls,sel_registerName("jbDuoRespring:"),(IMP)JBSDuoRespringAction,"v@:@");
  int choices=0;
  for(unsigned i=0;i<sizeof(JBSChoices)/sizeof(JBSChoices[0]);i++)
   if(class_addMethod(cls,sel_registerName(JBSChoices[i].selector),(IMP)JBSSetChoiceAction,"v@:@")) choices++;
  int cells=JBCellsInstall();
  JBSGridHookInstall();
  JBSLog("install: cells=%d",cells);
- JBSLog("install: sponsor=%d qq=%d steps=%d reset=%d choices=%d",(int)sponsor,(int)group,added,(int)reset,choices);
+ JBSLog("install: sponsor=%d qq=%d steps=%d reset=%d choices=%d duoReset=%d duoRespring=%d",
+        (int)sponsor,(int)group,added,(int)reset,choices,(int)duoReset,(int)duoRespring);
  JBSInstallSwizzle(cls);
 }
 
@@ -554,6 +640,26 @@ int JBBridgeReadInt(const char *key, int fallback) {
 
 double JBBridgeReadNumber(const char *key, double fallback) {
  return JBSReadNumber(key,fallback);
+}
+
+/* 读字符串偏好（DuoCustomColor hex）。调用方提供 out 缓冲，无堆分配；
+ * 缺失/类型不符时先填 fallback。 */
+void JBBridgeReadString(const char *key,char *out,size_t outSize,const char *fallback) {
+ if(!out || outSize==0) return;
+ out[0]='\0';
+ if(fallback){ strncpy(out,fallback,outSize-1); out[outSize-1]='\0'; }
+ if(!key || !*key) return;
+ CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8);
+ CFStringRef domain=CFStringCreateWithCString(NULL,JBSDomain,kCFStringEncodingUTF8);
+ if(k && domain) {
+  CFPropertyListRef value=CFPreferencesCopyAppValue(k,domain);
+  if(value && CFGetTypeID(value)==CFStringGetTypeID()) {
+   CFStringGetCString((CFStringRef)value,out,outSize,kCFStringEncodingUTF8);
+  }
+  if(value) CFRelease(value);
+ }
+ if(k) CFRelease(k);
+ if(domain) CFRelease(domain);
 }
 
 void JBBridgeWriteInt(const char *key, int value) {

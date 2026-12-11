@@ -1692,7 +1692,100 @@ static void JBBuildDuoNumPos(id cell) {
     }
 }
 
+/* ---------------- Duo 颜色模式四选一（自适应 / 白 / 黑 / 自定义） ---------------- */
+
+static void JBBuildDuoColorMode(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    const int count = 4;
+    /* 与 SB 侧一致的迁移：DuoColorMode 缺省(-1)时从旧 DuoAdaptiveColor 推断 */
+    int current = JBBridgeReadInt("DuoColorMode", -1);
+    if (current < 0) current = JBBridgeReadInt("DuoAdaptiveColor", 1) ? 0 : 2;
+    if (current < 0) current = 0;
+    if (current > count - 1) current = count - 1;
+    UIColor *blue = JBAccentBlue();
+    const char *names[4] = {"自适应", "白色", "黑色", "自定义"};
+    for (int i = 0; i < count; i++) {
+        CGRect frame = JBPillRect(size, i, count);
+        BOOL on = (i == current);
+        id pill = JBViewNew("UIView", frame);
+        if (!pill) continue;
+        JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
+        JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
+        JBSendV1(content, "addSubview:", pill);
+        id label = JBLabel(names[i], 12.5,
+                           on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
+            JBSendV1(pill, "addSubview:", label);
+        }
+    }
+}
+
 /* ---------------- Duo 外观预览（Prefs 进程用示例状态渲染，形态随偏好实时变） ---------------- */
+
+/* 预览卡内单个状态缩略图：圆角底 + Duo 渲染图 + 底部小标签。
+ * 缩略图统一用自适应配色（colorMode=0），直观展示深底白 / 浅底黑。 */
+static void JBDuoAddThumb(id card, double scale, CGFloat cx, CGFloat y, CGFloat side,
+                          int dark, int dual, int airplane, int charging,
+                          int wifiOn, const char *netType, const char *label) {
+    id bg = JBViewNew("UIView", CGRectMake(cx - side * 0.5, y, side, side));
+    if (!bg) return;
+    JBSendV1(bg, "setBackgroundColor:",
+             dark ? JBColorWhite(0.13, 1.0) : JBColorWhite(0.955, 1.0));
+    JBSendD(JBSend0(bg, "layer"), "setCornerRadius:", 12.0);
+    JBSendV1(card, "addSubview:", bg);
+
+    JBDuoState st;
+    memset(&st, 0, sizeof(st));
+    st.valid = 1;
+    st.batteryPct = 64;
+    st.charging = charging ? 1 : 0;
+    st.cellBars = 4;
+    st.cellTotal = 4;
+    st.cellBars2 = dual ? 4 : 0;   /* 双卡满格 8 点；单卡 4 点 */
+    st.dualSim = dual ? 1 : 0;
+    st.dark = dark ? 1 : 0;
+    st.airplane = airplane ? 1 : 0;
+    if (airplane) {
+        st.wifiOn = 0; st.wifiBars = 0;
+    } else if (wifiOn) {
+        st.wifiOn = 1; st.wifiBars = 3;
+    } else {
+        st.wifiOn = 0; st.wifiBars = 0;
+        if (netType) snprintf(st.netType, sizeof(st.netType), "%s", netType);
+    }
+
+    JBDuoPrefs pf = JBDuoDefaultPrefs();
+    pf.colorMode = 0;
+    pf.adaptive = 1;
+    pf.airplane = 1;
+    pf.bolt = charging ? 1 : 0;
+    pf.netType = netType ? 1 : 0;
+
+    CGFloat imgSide = side - 12.0;
+    CGImageRef img = JBDuoCreateImage(imgSide, imgSide, scale, &st, &pf);
+    if (img) {
+        UIImage *ui = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+            (id)JBC("UIImage"), sel_registerName("imageWithCGImage:"), img);
+        CGImageRelease(img);
+        if (ui) {
+            id iv = JBViewNew("UIImageView",
+                CGRectMake((side - imgSide) * 0.5, (side - imgSide) * 0.5, imgSide, imgSide));
+            if (iv) {
+                JBSendV1(iv, "setImage:", ui);
+                JBSendV1(bg, "addSubview:", iv);
+            }
+        }
+    }
+
+    id lab = JBLabel(label, 9.0, JBColorWhite(0.50, 1.0), NO, 1);
+    if (lab) {
+        JBSetFrame(lab, CGRectMake(cx - side * 0.5 - 6.0, y + side + 1.0, side + 12.0, 12.0));
+        JBSendV1(card, "addSubview:", lab);
+    }
+}
 
 static void JBBuildDuoPreview(id cell) {
     CGSize size = JBContentSize(cell);
@@ -1716,18 +1809,28 @@ static void JBBuildDuoPreview(id cell) {
 
     int netOn = JBBridgeReadInt("DuoNetType", 0);
     int boltOn = JBBridgeReadInt("DuoBolt", 0);
+    int airOn = JBBridgeReadInt("DuoAirplane", 1);
+    int mode = JBBridgeReadInt("DuoColorMode", -1);
+    if (mode < 0) mode = JBBridgeReadInt("DuoAdaptiveColor", 1) ? 0 : 2;
+    if (mode < 0) mode = 0;
+    if (mode > 3) mode = 3;
+    char hex[24];
+    JBBridgeReadString("DuoCustomColor", hex, sizeof(hex), "#FFFFFF");
 
-    /* 示例状态：64%、4 格信号；开闪电则模拟充电；开制式则模拟无 WiFi 显 5G */
-    JBDuoState st = {0};
+    /* 主预览状态优先级：飞行模式 > 无 WiFi 显制式 > 常规 WiFi；开闪电则模拟充电 */
+    JBDuoState st;
+    memset(&st, 0, sizeof(st));
     st.valid = 1;
     st.batteryPct = 64;
     st.charging = boltOn ? 1 : 0;
-    st.lowPower = 0;
     st.cellBars = 4;
     st.cellTotal = 4;
-    st.cellBars2 = 4;   /* 预览固定双卡满格，展示底部 8 点；真机单卡自动回退 4 点 */
+    st.cellBars2 = 4;   /* 主预览固定双卡满格，展示底部 8 点；真机单卡自动回退 4 点 */
+    st.dualSim = 1;
     st.dark = 0;
-    if (netOn) {
+    if (airOn) {
+        st.airplane = 1;
+    } else if (netOn) {
         st.wifiOn = 0;
         st.wifiBars = 0;
         snprintf(st.netType, sizeof(st.netType), "5G");
@@ -1742,9 +1845,35 @@ static void JBBuildDuoPreview(id cell) {
     pf.bolt = boltOn;
     pf.stateColor = JBBridgeReadInt("DuoStateColor", 0);
     pf.netType = netOn;
+    pf.airplane = airOn;
+    pf.colorMode = mode;
+    pf.adaptive = (mode == 0) ? 1 : 0;
+    double rgb[3];
+    if (JBDuoParseHex(hex, rgb)) {
+        pf.customR = rgb[0]; pf.customG = rgb[1]; pf.customB = rgb[2];
+    }
     /* 预览固定默认 scale/offset/center：整体大小与位置在真机状态栏微调 */
 
-    CGFloat imgSide = 132.0;
+    /* 主图衬底：固定白图标用深底、固定黑/自适应（浅底示例）用浅底；
+     * 自定义色按亮度选衬底，保证任何颜色下图标都清晰。 */
+    CGFloat mainBox = 128.0;
+    CGFloat mainY = 4.0;
+    id mainBg = JBViewNew("UIView",
+                           CGRectMake((box.size.width - mainBox) * 0.5, mainY, mainBox, mainBox));
+    if (mainBg) {
+        int darkBg = 0;
+        if (mode == 1) darkBg = 1;
+        else if (mode == 3) {
+            double lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+            darkBg = (lum > 0.55) ? 1 : 0;
+        }
+        JBSendV1(mainBg, "setBackgroundColor:",
+                 darkBg ? JBColorWhite(0.13, 1.0) : JBColorWhite(0.955, 1.0));
+        JBSendD(JBSend0(mainBg, "layer"), "setCornerRadius:", 16.0);
+        JBSendV1(card, "addSubview:", mainBg);
+    }
+
+    CGFloat imgSide = 114.0;
     CGImageRef img = JBDuoCreateImage(imgSide, imgSide, scale, &st, &pf);
     if (img) {
         UIImage *ui = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
@@ -1752,18 +1881,33 @@ static void JBBuildDuoPreview(id cell) {
         CGImageRelease(img);
         if (ui) {
             id iv = JBViewNew("UIImageView",
-                              CGRectMake((box.size.width - imgSide) * 0.5, 12.0, imgSide, imgSide));
+                              CGRectMake((mainBox - imgSide) * 0.5, (mainBox - imgSide) * 0.5,
+                                         imgSide, imgSide));
             if (iv) {
                 JBSendV1(iv, "setImage:", ui);
-                JBSendV1(card, "addSubview:", iv);
+                JBSendV1(mainBg, "addSubview:", iv);
             }
         }
     }
 
-    id hint = JBLabel("示例64% · 双卡8点/单卡4点 · 大小位置真机微调", 10.5,
+    /* 4 个状态缩略图：深底双卡 / 浅底单卡 / 飞行模式 / 充电中 */
+    CGFloat thumbSide = 50.0, gap = 12.0;
+    CGFloat totalW = 4 * thumbSide + 3 * gap;
+    CGFloat startX = (box.size.width - totalW) * 0.5;
+    CGFloat thumbY = mainY + mainBox + 10.0;
+    JBDuoAddThumb(card, scale, startX + thumbSide * 0.5, thumbY, thumbSide,
+                  1, 1, 0, 0, 1, NULL, "深底双卡");
+    JBDuoAddThumb(card, scale, startX + thumbSide * 1.5 + gap, thumbY, thumbSide,
+                  0, 0, 0, 0, 1, NULL, "浅底单卡");
+    JBDuoAddThumb(card, scale, startX + thumbSide * 2.5 + gap * 2, thumbY, thumbSide,
+                  0, 1, 1, 0, 0, NULL, "飞行模式");
+    JBDuoAddThumb(card, scale, startX + thumbSide * 3.5 + gap * 3, thumbY, thumbSide,
+                  0, 1, 0, 1, 1, NULL, "充电中");
+
+    id hint = JBLabel("示例64% · 双卡8点/单卡4点 · 颜色/飞行实时预览 · 大小位置真机微调", 10.0,
                       JBColorWhite(0.50, 1.0), NO, 1);
     if (hint) {
-        JBSetFrame(hint, CGRectMake(0, box.size.height - 24.0, box.size.width, 16.0));
+        JBSetFrame(hint, CGRectMake(0, box.size.height - 22.0, box.size.width, 14.0));
         JBSendV1(card, "addSubview:", hint);
     }
 }
@@ -1976,6 +2120,18 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
+    if (JBEq(kind, "duoColorMode")) {
+        for (int i = 0; i < 4; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 4), -4, -8), p)) continue;
+            JBBridgeWriteInt("DuoColorMode", i);
+            JBBridgeLog("duo colormode -> %d", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            return;
+        }
+        return;
+    }
+
     if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
         JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
         JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize") ||
@@ -2044,6 +2200,7 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "stroke")) JBBuildStroke(cell);
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
     else if (JBEq(kind, "duoNumPos")) JBBuildDuoNumPos(cell);
+    else if (JBEq(kind, "duoColorMode")) JBBuildDuoColorMode(cell);
     else if (JBEq(kind, "duoPreview")) JBBuildDuoPreview(cell);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
              JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||

@@ -338,7 +338,10 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     (void)timer;
     /* 先轮询采集最新状态（glyph 被隐藏后 Apply 可能不再触发），再刷新各 bar */
     if (self.enabled) JBDuoPollCollect();
-    for (JBDuoBarView *bar in self.bars.allObjects) [bar tick];
+    for (JBDuoBarView *bar in self.bars.allObjects) {
+        @try { [bar tick]; }
+        @catch (NSException *e) { JBDuoLog("duo tick exception: %s", e.name.UTF8String ?: "?"); }
+    }
 }
 
 - (void)setDuoEnabled:(BOOL)on {

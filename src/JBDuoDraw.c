@@ -41,6 +41,7 @@
 #define DUO_GAP_R     308.0    /* 环顶数字缺口右沿 */
 
 #define DUO_DOT_R     22.5     /* 单卡信号点半径 */
+#define DUO_TRACK_A   0.28     /* 1.0.43#38 未填充轨道/暗槽透明度（原 0.20 偏淡） */
 static const double DUO_DOT_ANG[4] = { 121.0, 100.0, 80.0, 60.0 }; /* 单卡 4 点，从左到右 */
 /* 双卡 8 点：竞品真机实测共圆、关于 90° 垂直轴对称，角度 44.1..135.9（左->右），
  * 间隔约 13.1°。左半 4 点(i0..3)=主卡，右半 4 点(i4..7)=副卡，各自从外侧向中间点亮。 */
@@ -86,6 +87,9 @@ JBDuoPrefs JBDuoDefaultPrefs(void) {
     p.netType = 0;               /* 默认不显示制式 */
     p.expanded = 0;
     p.adaptive = 1;              /* 1.0.43#37 默认跟随系统前景色自适应黑白 */
+    p.colorMode = 0;             /* 1.0.43#38 默认自适应（与 adaptive=1 一致） */
+    p.customR = 1.0; p.customG = 1.0; p.customB = 1.0; /* 自定义色默认白 */
+    p.airplane = 1;             /* 飞行模式默认显示飞机剪影 */
     return p;
 }
 
@@ -124,6 +128,53 @@ static DuoCol duoActiveColor(const JBDuoState *st, const JBDuoPrefs *pf, DuoCol 
     if (st->lowPower)
         return duoCol(255.0/255.0, 204.0/255.0, 0.0/255.0);   /* 省电黄 */
     return ink;
+}
+
+/* 1.0.43#38 颜色模式：0=自适应（跟随 st->dark；旧 adaptive=0 时固定近黑）、
+ * 1=固定白、2=固定近黑、3=自定义 hex。 */
+static DuoCol duoInkFor(const JBDuoState *st, const JBDuoPrefs *pf) {
+    switch (pf->colorMode) {
+        case 1: return duoCol(1.0, 1.0, 1.0);
+        case 2: return duoCol(20.0/255.0, 20.0/255.0, 22.0/255.0);
+        case 3: {
+            double r = duoClampD(pf->customR, 0.0, 1.0);
+            double g = duoClampD(pf->customG, 0.0, 1.0);
+            double b = duoClampD(pf->customB, 0.0, 1.0);
+            return duoCol(r, g, b);
+        }
+        case 0:
+        default:
+            /* 自适应：无条件跟随采集侧 st->dark（深底白 / 浅底黑）。旧 pf.adaptive
+             * 字段仅保留兼容，不再参与判定，避免新四段选了「自适应」却被盘上残留的
+             * 旧 DuoAdaptiveColor=0 拉回固定黑。 */
+            return duoInk(st->dark);
+    }
+}
+
+/* 1.0.43#38 解析 #RRGGBB / RRGGBB / #RRGGBBAA（只取前 6 位，末尾 alpha 忽略）
+ * 为 0..1 RGB；非法输入返回 0 且 rgb 置白，避免脏值产生异常颜色。 */
+int JBDuoParseHex(const char *hex, double rgb[3]) {
+    if (rgb) { rgb[0] = 1.0; rgb[1] = 1.0; rgb[2] = 1.0; }
+    if (!hex || !rgb) return 0;
+    while (*hex == ' ' || *hex == '\t') hex++;
+    if (*hex == '#') hex++;
+    unsigned int v = 0;
+    int n = 0;
+    for (int i = 0; i < 6 && hex[i]; i++) {
+        char ch = hex[i];
+        int d = -1;
+        if (ch >= '0' && ch <= '9') d = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
+        else break;
+        v = (v << 4) | (unsigned)d;
+        n++;
+    }
+    if (n < 6) return 0;
+    rgb[0] = (double)((v >> 16) & 0xFF) / 255.0;
+    rgb[1] = (double)((v >> 8) & 0xFF) / 255.0;
+    rgb[2] = (double)(v & 0xFF) / 255.0;
+    return 1;
 }
 
 /* ---------------- 图元 ---------------- */
@@ -208,6 +259,50 @@ static void duoBolt(CGContextRef c, double cx, double cy, double w, double h,
     CGPathRelease(p);
 }
 
+/* 飞行模式飞机剪影（移植竞品 DuoBarView.m:146-176 贝塞尔，436 设计空间、中心
+ * (237,211)；局部 CTM 缩放到本层 1080 坐标并对齐中心内容区 y≈318）。
+ * 调用时已在中心组 CTM（含 centerX/Y 偏移）内；竞品坐标已含 YA(v)=v-18 上移。 */
+static void duoAirplane(CGContextRef c, DuoCol col, double alpha) {
+    if (!c || alpha <= 0.0) return;
+    const double k = DUO_RING_R / 163.0;   /* 436 空间 -> 1080 空间比例 */
+    CGMutablePathRef p = CGPathCreateMutable();
+    CGPathMoveToPoint(p, NULL, 237.0, 125.0);
+    CGPathAddCurveToPoint(p, NULL, 230.0,125.0, 226.0,133.0, 225.0,145.0);
+    CGPathAddLineToPoint(p, NULL, 221.0,187.0);
+    CGPathAddLineToPoint(p, NULL, 165.0,221.0);
+    CGPathAddCurveToPoint(p, NULL, 157.0,226.0, 154.0,233.0, 156.0,239.0);
+    CGPathAddCurveToPoint(p, NULL, 158.0,245.0, 166.0,246.0, 174.0,243.0);
+    CGPathAddLineToPoint(p, NULL, 221.0,226.0);
+    CGPathAddLineToPoint(p, NULL, 220.0,260.0);
+    CGPathAddLineToPoint(p, NULL, 196.0,279.0);
+    CGPathAddCurveToPoint(p, NULL, 191.0,283.0, 190.0,289.0, 193.0,293.0);
+    CGPathAddCurveToPoint(p, NULL, 196.0,297.0, 202.0,296.0, 207.0,294.0);
+    CGPathAddLineToPoint(p, NULL, 237.0,282.0);
+    CGPathAddLineToPoint(p, NULL, 267.0,294.0);
+    CGPathAddCurveToPoint(p, NULL, 272.0,296.0, 278.0,297.0, 281.0,293.0);
+    CGPathAddCurveToPoint(p, NULL, 284.0,289.0, 283.0,283.0, 278.0,279.0);
+    CGPathAddLineToPoint(p, NULL, 254.0,260.0);
+    CGPathAddLineToPoint(p, NULL, 253.0,226.0);
+    CGPathAddLineToPoint(p, NULL, 300.0,243.0);
+    CGPathAddCurveToPoint(p, NULL, 308.0,246.0, 316.0,245.0, 318.0,239.0);
+    CGPathAddCurveToPoint(p, NULL, 320.0,233.0, 317.0,226.0, 309.0,221.0);
+    CGPathAddLineToPoint(p, NULL, 253.0,187.0);
+    CGPathAddLineToPoint(p, NULL, 249.0,145.0);
+    CGPathAddCurveToPoint(p, NULL, 248.0,133.0, 244.0,125.0, 237.0,125.0);
+    CGPathCloseSubpath(p);
+
+    CGContextSaveGState(c);
+    /* 竞品 (237,211) -> 本层中心内容区 (DUO_CX,318)，再按 k 缩放 */
+    CGContextTranslateCTM(c, DUO_CX, 318.0);
+    CGContextScaleCTM(c, k, k);
+    CGContextTranslateCTM(c, -237.0, -211.0);
+    CGContextSetRGBFillColor(c, col.r, col.g, col.b, alpha);
+    CGContextAddPath(c, p);
+    CGContextFillPath(c);
+    CGContextRestoreGState(c);
+    CGPathRelease(p);
+}
+
 /* WiFi 三弧 + 水滴。scale/dx/dy 围绕 WiFi 圆心做缩放平移（环内居中模式用
  * scale=0.60, dy=-96 把 WiFi 缩到环内上部，给大数字让位）。 */
 static void duoWifi(CGContextRef c, int bars, DuoCol ink,
@@ -217,7 +312,7 @@ static void duoWifi(CGContextRef c, int bars, DuoCol ink,
     double ccy = DUO_WY + dy;
     for (int k = 0; k < 3; k++) {
         /* 内 -> 外：k < bars 点亮，其余画 20% 暗槽 */
-        double alpha = (k < bars) ? 1.0 : 0.20;
+        double alpha = (k < bars) ? 1.0 : DUO_TRACK_A;
         duoArc(c, ccx, ccy, DUO_W_R[k] * scale,
                DUO_W_A0, DUO_W_A1, DUO_W_W * scale, ink, alpha);
     }
@@ -239,10 +334,16 @@ static void duoText(CGContextRef c, const char *utf8,
 
     CFStringRef str = CFStringCreateWithCString(NULL, utf8, kCFStringEncodingUTF8);
     if (!str) return;
-    CFStringRef fontName = CFStringCreateWithCString(NULL, "Helvetica-Bold",
-                                                     kCFStringEncodingUTF8);
-    CTFontRef font = fontName ? CTFontCreateWithName(fontName, size, NULL) : NULL;
-    if (fontName) CFRelease(fontName);
+    /* 1.0.43#38：优先系统强调粗体（iOS 上即 SF Pro Bold，与竞品/系统数字一致），
+     * 不可用时回退 Helvetica-Bold。纯 C CoreText，SB/Prefs 双进程安全。 */
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem,
+                                                   size, NULL);
+    if (!font) {
+        CFStringRef fontName = CFStringCreateWithCString(NULL, "Helvetica-Bold",
+                                                         kCFStringEncodingUTF8);
+        font = fontName ? CTFontCreateWithName(fontName, size, NULL) : NULL;
+        if (fontName) CFRelease(fontName);
+    }
     if (!font) { CFRelease(str); return; }
 
     CGColorRef fg = CGColorCreateGenericRGB(col.r, col.g, col.b, 1.0);
@@ -282,7 +383,7 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
                            const JBDuoPrefs *pf, double s) {
     /* 1.0.43#37 自适应黑白：adaptive=1 时按采集侧写入的 st->dark 取白/黑；
      * 关闭时固定近黑（保持原装极简外观，与旧版一致）。 */
-    DuoCol ink = duoInk(pf->adaptive ? st->dark : 0);
+    DuoCol ink = duoInkFor(st, pf);
     DuoCol active = duoActiveColor(st, pf, ink);
 
     int pct = duoClampI(st->batteryPct, 0, 100);
@@ -307,9 +408,9 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
         double lTot = l1 + l2;
         double prog = ((double)pct / 100.0) * lTot;
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_GAP_L,
-               DUO_RING_W, ink, 0.20);
+               DUO_RING_W, ink, DUO_TRACK_A);
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, DUO_A_END,
-               DUO_RING_W, ink, 0.20);
+               DUO_RING_W, ink, DUO_TRACK_A);
         if (prog > 0.0) {
             double leftEnd = DUO_A_L + fmin(prog, l1);
             duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, leftEnd,
@@ -324,7 +425,7 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
         /* OFF / CENTER：顶部无数字缺口，完整 C 形环，按 C 弧总长映射 */
         double end = DUO_A_L + (DUO_A_END - DUO_A_L) * ((double)pct / 100.0);
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_A_END,
-               DUO_RING_W, ink, 0.20);
+               DUO_RING_W, ink, DUO_TRACK_A);
         if (end > DUO_A_L)
             duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, end,
                    DUO_RING_W, active, 1.0);
@@ -342,14 +443,14 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
             int lit;
             if (i < 4) lit = (i < cell);                 /* 主卡：i0 最左=第1格 */
             else       lit = ((7 - i) < cell2);         /* 副卡：i7 最右=第1格 */
-            duoDot(c, x, y, DUO_DOT_R8, ink, lit ? 1.0 : 0.20);
+            duoDot(c, x, y, DUO_DOT_R8, ink, lit ? 1.0 : DUO_TRACK_A);
         }
     } else {
         for (int i = 0; i < 4; i++) {
             double a = DUO_DOT_ANG[i] * (double)M_PI / 180.0;
             double x = DUO_CX + DUO_RING_R * cos(a);
             double y = DUO_CY + DUO_RING_R * sin(a);
-            duoDot(c, x, y, DUO_DOT_R, ink, (i < cell) ? 1.0 : 0.20);
+            duoDot(c, x, y, DUO_DOT_R, ink, (i < cell) ? 1.0 : DUO_TRACK_A);
         }
     }
 
@@ -361,7 +462,8 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     CGContextTranslateCTM(c, cxOff, cyOff);
 
     int showBolt = pf->bolt && st->charging;
-    int showNet = pf->netType && !st->wifiOn && st->netType[0] != '\0';
+    int showAirplane = pf->airplane && st->airplane;
+    int showNet = pf->netType && !st->wifiOn && !st->airplane && st->netType[0] != '\0';
 
     if (showBolt) {
         /* 充电：有 WiFi 则保留弧（center 模式缩小上移），中心叠闪电 */
@@ -372,6 +474,9 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
             duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, active, 1.0);
         else
             duoBolt(c, DUO_CX, 328.0, 72.0, 100.0, active, 1.0);
+    } else if (showAirplane) {
+        /* 飞行模式：环心飞机剪影（不画 WiFi/制式/中心数字，避免拥挤） */
+        duoAirplane(c, ink, 1.0);
     } else if (showNet) {
         /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE（垂直居中） */
         duoText(c, st->netType, DUO_CX, 306.0, 104.0 * fs, ink);
@@ -422,6 +527,11 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     p.netType    = p.netType ? 1 : 0;
     p.expanded   = p.expanded ? 1 : 0;
     p.adaptive   = p.adaptive ? 1 : 0;
+    p.colorMode  = duoClampI(p.colorMode, 0, 3);
+    p.customR    = duoClampD(p.customR, 0.0, 1.0);
+    p.customG    = duoClampD(p.customG, 0.0, 1.0);
+    p.customB    = duoClampD(p.customB, 0.0, 1.0);
+    p.airplane   = p.airplane ? 1 : 0;
 
     /* 540 方形窗等比 fit 到 rect 并居中 */
     double s = fmin(rect.size.width / DUO_BOX, rect.size.height / DUO_BOX) * p.scale;

@@ -41,7 +41,7 @@ else:
 TWEAKS = {
     'JiboBatteryIcon': {
         'sources': ['src/JBTweak.m', 'src/JBIconCore.c', 'src/JBSignalDraw.c', 'src/JBCellularDraw.c', 'src/JBWifiDraw.c', 'src/JBDuoDraw.c', 'src/JBDuoBarView.m'],
-        'frameworks': ['UIKit', 'Foundation', 'QuartzCore', 'CoreFoundation', 'CoreGraphics', 'CoreText'],
+        'frameworks': ['UIKit', 'Foundation', 'QuartzCore', 'CoreFoundation', 'CoreGraphics', 'CoreText', 'IOKit'],
     },
     'JiboBatteryPrefsActions': {
         'sources': ['src/JBSupport.m', 'src/JBGridCells.m', 'src/JBIconCore.c', 'src/JBSignalDraw.c', 'src/JBCellularDraw.c', 'src/JBWifiDraw.c', 'src/JBDuoDraw.c'],

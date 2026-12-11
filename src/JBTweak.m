@@ -52,6 +52,10 @@ static BOOL JBDuoBolt=NO;
 static BOOL JBDuoStateColor=NO;
 static BOOL JBDuoNetType=NO;
 static BOOL JBDuoAdaptiveColor=YES;   /* 1.0.43#37 自适应黑白，默认开：深底白图标/浅底黑图标 */
+/* 1.0.43#38 颜色四段 + 飞行模式 */
+static int JBDuoColorMode=0;          /* 0自适应 1白 2黑 3自定义（缺省由 DuoAdaptiveColor 迁移） */
+static char JBDuoCustomColor[16]="#FFFFFF"; /* 自定义 hex，默认白 */
+static BOOL JBDuoAirplane=YES;        /* 飞行模式环心显示飞机，默认开 */
 /* 前向声明：采集/下发实现位于 JBWifInstall 之后（依赖 JBIsCharging /
  * JBSigReadBars / JBCellReadText 等后定义的 static 函数），但四个 Apply
  * 在更靠前的位置就要调用，故在此先声明。 */
@@ -282,6 +286,44 @@ static BOOL JBScalarGetter(id object,SEL sel,long long *value) {
  *value=((long long(*)(id,SEL))objc_msgSend)(object,sel);
  return YES;
 }
+/* 1.0.43#38 稳定性：SpringBoard 内不要用 UIDevice.batteryMonitoringEnabled
+ * （竞品 DuoBar 实测会 re-enter SBBacklightController 引发间歇注销），改用
+ * IOKit 电源源纯 C 读取。GHA Xcode 完整 SDK 有 IOPowerSources.h；本地 theos
+ * 精简 SDK 缺 ps/ 头时用手动 extern 声明，符号由 -framework IOKit 提供。 */
+#if __has_include(<IOKit/ps/IOPowerSources.h>)
+#import <IOKit/ps/IOPowerSources.h>
+#else
+extern CFTypeRef IOPSCopyPowerSourcesInfo(void);
+extern CFArrayRef IOPSCopyPowerSourcesList(CFTypeRef blob);
+extern CFDictionaryRef IOPSGetPowerSourceDescription(CFTypeRef blob, CFTypeRef source);
+extern const CFStringRef kIOPSIsChargingKey;
+extern const CFStringRef kIOPSPowerSourceStateKey;
+extern const CFStringRef kIOPSACPowerValue;
+#endif
+
+/* IOKit 电源源：充电中或接 AC 电源即视为充电（纯 C，SB 安全）。 */
+static BOOL JBIOIsCharging(void) {
+ CFTypeRef blob=IOPSCopyPowerSourcesInfo();
+ if(!blob) return NO;
+ BOOL charging=NO;
+ CFArrayRef list=IOPSCopyPowerSourcesList(blob);
+ if(list) {
+  CFIndex n=CFArrayGetCount(list);
+  for(CFIndex i=0;i<n;i++) {
+   CFDictionaryRef d=IOPSGetPowerSourceDescription(blob,CFArrayGetValueAtIndex(list,i));
+   if(!d) continue;
+   CFBooleanRef chg=(CFBooleanRef)CFDictionaryGetValue(d,kIOPSIsChargingKey);
+   if(chg && CFBooleanGetValue(chg)) charging=YES;
+   CFStringRef state=(CFStringRef)CFDictionaryGetValue(d,kIOPSPowerSourceStateKey);
+   if(state && CFEqual(state,kIOPSACPowerValue)) charging=YES;
+   break; /* 只取第一个电源源（电池），与竞品 DuoBar 一致 */
+  }
+  CFRelease(list);
+ }
+ CFRelease(blob);
+ return charging;
+}
+
 static BOOL JBIsCharging(UIView *host) {
  for(NSString *name in @[JBStr("isCharging"),JBStr("charging"),JBStr("batteryCharging")]) {
   long long value=0;
@@ -291,15 +333,10 @@ static BOOL JBIsCharging(UIView *host) {
  if(JBScalarGetter(host,JBSel("chargingState"),&state)) return state>=1;
  if(JBScalarGetter(host,JBSel("batteryState"),&state))
   return state==UIDeviceBatteryStateCharging || state==UIDeviceBatteryStateFull;
- UIDevice *device=UIDevice.currentDevice;
- /* 1.0.41：host 上没有可用充电 getter 时，系统电池状态是最后兜底；但
-  * batteryMonitoringEnabled 默认 NO，不开启则 batteryState 恒为 Unknown，会把充电
-  * 误判成未充电（闪电不显示、数字不给闪电让位）。整个进程只开启一次。 */
- static BOOL monitoringArmed=NO;
- if(!monitoringArmed) { device.batteryMonitoringEnabled=YES; monitoringArmed=YES; }
- if(device.batteryMonitoringEnabled)
-  return device.batteryState==UIDeviceBatteryStateCharging || device.batteryState==UIDeviceBatteryStateFull;
- return NO;
+ /* 1.0.43#38：host 无充电 getter 时用 IOKit 电源源兜底（纯 C，SB 安全）。
+  * 不再开 UIDevice.batteryMonitoringEnabled——它在 SpringBoard 会 re-enter
+  * SBBacklightController 引发间歇注销（竞品 DuoBar 已踩坑并改用 IOKit）。 */
+ return JBIOIsCharging();
 }
 #include "JBTapTarget.inc"
 
@@ -3035,6 +3072,11 @@ static BOOL JBDuoCollectFromDataModel(void) {
   st.wifiBars=(int)dv;
  }
 
+ /* 1.0.43#38 飞行模式：airplaneModeEntry.isEnabled 权威；字段缺失时保持 0
+  * （dump 日志列出全部属性，真机若没有该 entry 再补 item hook 兜底）。 */
+ id air=JBDuoDataEntry(data,"airplaneModeEntry");
+ if(air) st.airplane=JBDuoEntryEnabled(air)?1:0;
+
  /* 主卡蜂窝：cellularEntry.displayValue=信号格数，isEnabled=是否启用 */
  id cell=JBDuoDataEntry(data,"cellularEntry");
  if(cell) {
@@ -3096,9 +3138,9 @@ static BOOL JBDuoCollectFromDataModel(void) {
 
  JBDuoStateUpdate(&st);
  JBDuoDumpDataModel(data,bar,cell,cell2);
- JBLog("duo model ok bar=%s wifi=%d/%d cell=%d/%d sec=%d/%d net='%s' secField=%s",
+ JBLog("duo model ok bar=%s wifi=%d/%d cell=%d/%d sec=%d/%d net='%s' secField=%s air=%d",
        object_getClassName(bar),st.wifiOn,st.wifiBars,st.cellBars,st.cellTotal,
-       st.cellBars2,st.dualSim,st.netType,secName);
+       st.cellBars2,st.dualSim,st.netType,secName,(int)st.airplane);
  return YES;
 }
 
@@ -3107,6 +3149,7 @@ static BOOL JBDuoCollectFromDataModel(void) {
  * 各 host 表合并（旧逻辑，读空保留 last-good，仅"无可见 host 且存在系统隐藏
  * host"才判 WiFi 关闭/制式消失）。电池始终走 host（chargePercent 模型稳定）。 */
 void JBDuoPollCollect(void) {
+ @try {
  BOOL wLive=NO,wHidden=NO,wGot=NO;
  BOOL cLive=NO,cHidden=NO,cGot=NO;
  JBDuoState now;
@@ -3233,6 +3276,9 @@ void JBDuoPollCollect(void) {
   memset(s_lastNet,0,sizeof(s_lastNet));
   strncpy(s_lastNet,now.netType,sizeof(s_lastNet)-1);
  }
+ } @catch(NSException *e) {
+  JBLog("duo poll exception: %s", e.name.UTF8String ?: "?");
+ }
 }
 
 /* JBReload 读偏好后调用：填充 JBDuoPrefs 下发管理器，并立即对已存在的电池
@@ -3249,6 +3295,12 @@ static void JBDuoApplyPrefs(void) {
  pf.stateColor=JBDuoStateColor?1:0;
  pf.netType=JBDuoNetType?1:0;
  pf.adaptive=JBDuoAdaptiveColor?1:0;
+ /* 1.0.43#38 颜色四段 + 飞行模式 */
+ pf.colorMode=JBDuoColorMode;
+ double cr=1,cg=1,cb=1;
+ if(!JBDuoParseHex(JBDuoCustomColor,&cr)) { cr=1;cg=1;cb=1; }
+ pf.customR=cr; pf.customG=cg; pf.customB=cb;
+ pf.airplane=JBDuoAirplane?1:0;
  BOOL active=JBDuoActive();
  [JBDuoManager.shared applyPrefs:&pf];
  [JBDuoManager.shared setDuoEnabled:active];
@@ -3257,9 +3309,10 @@ static void JBDuoApplyPrefs(void) {
   /* 立即轮询一次，避免等 1 秒定时器才拿到 WiFi/制式/双卡 */
   JBDuoPollCollect();
  }
- JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d",
+ JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d mode=%d hex=%s air=%d",
   (int)active,(int)JBDuoEnabled,(int)JBEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
-  JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoAdaptiveColor);
+  JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoAdaptiveColor,
+  JBDuoColorMode,JBDuoCustomColor,(int)JBDuoAirplane);
 }
 
 static void JBInstall(void) {
@@ -3348,6 +3401,19 @@ static BOOL JBKeyPresent(const char *key) {
  CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
  if(value){CFRelease(value);return YES;}
  return NO;
+}
+/* 1.0.43#38：读字符串偏好（DuoCustomColor hex），缺失/类型不符时用 fallback。 */
+static void JBStringPref(const char *key,char *out,size_t outSize,const char *fallback) {
+ if(!out || outSize==0) return;
+ if(fallback){ strncpy(out,fallback,outSize-1); out[outSize-1]=0; } else out[0]=0;
+ CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
+ if(value && CFGetTypeID(value)==CFStringGetTypeID()) {
+  char buf[32]={0};
+  if(CFStringGetCString((CFStringRef)value,buf,sizeof(buf),kCFStringEncodingUTF8) && buf[0]) {
+   strncpy(out,buf,outSize-1); out[outSize-1]=0;
+  }
+ }
+ if(value) CFRelease(value);
 }
 static void JBReload(void) {
  JBKeysInit();JBDomainInit();
@@ -3482,6 +3548,14 @@ static void JBReload(void) {
  JBDuoStateColor=JBBoolPref("DuoStateColor",NO);
  JBDuoNetType=JBBoolPref("DuoNetType",NO);
  JBDuoAdaptiveColor=JBBoolPref("DuoAdaptiveColor",YES);
+ /* 1.0.43#38 颜色四段：DuoColorMode 存在则用它；否则从旧 DuoAdaptiveColor 迁移
+  * （旧开关开=自适应 0；关=固定黑 2，保持 #37 之前的固定近黑行为）。 */
+ int cm=JBIntPref("DuoColorMode",-1);
+ if(cm<0) cm=JBDuoAdaptiveColor?0:2;
+ if(cm<0) cm=0; if(cm>3) cm=3;
+ JBDuoColorMode=cm;
+ JBStringPref("DuoCustomColor",JBDuoCustomColor,sizeof(JBDuoCustomColor),"#FFFFFF");
+ JBDuoAirplane=JBBoolPref("DuoAirplane",YES);
  JBDuoApplyPrefs();
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d waterfill=%d gloss=%d spinwhen=%d spinsec=%.2f spinaxis=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
