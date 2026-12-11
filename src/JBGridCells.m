@@ -20,6 +20,7 @@
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
+#include <notify.h>
 
 #include "JBIconCore.h"
 #include "JBSignalDraw.h"
@@ -1723,6 +1724,196 @@ static void JBBuildDuoColorMode(id cell) {
     }
 }
 
+/* ---------------- 1.0.44 原生取色器（UIColorPickerViewController） ----------------
+ * 旧实现只能在 PSEditTextCell 里手填 #RRGGBB，且该 cell 仅在 endEditing 时写盘，
+ * 用户填完直接点空白/点颜色段时 hex 停在输入框，SB 读到默认 #FFFFFF（表现为选了
+ * 自定义色却仍画白）。取色器选色即直写 DuoCustomColor + DuoColorMode=3 并通知 SB，
+ * 彻底绕开文本框提交时机。本文件是 MRC、禁 @interface/@implementation 与 block，
+ * 故 delegate 类用 objc_allocateClassPair 运行时建，回调走 selector IMP。 */
+
+/* UIColor -> #RRGGBB（优先 RGB，灰度色退化为 white） */
+static void JBColorToHex(id color, char *out, size_t outSize) {
+    if (!out || outSize < 8) { if (out && outSize) out[0] = '\0'; return; }
+    out[0] = '\0';
+    if (!color) return;
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    BOOL ok = ((BOOL (*)(id, SEL, CGFloat *, CGFloat *, CGFloat *, CGFloat *))objc_msgSend)(
+        color, sel_registerName("getRed:green:blue:alpha:"), &r, &g, &b, &a);
+    if (!ok) {
+        CGFloat w = 0;
+        if (((BOOL (*)(id, SEL, CGFloat *, CGFloat *))objc_msgSend)(
+                color, sel_registerName("getWhite:alpha:"), &w, &a)) {
+            r = g = b = w;
+        }
+    }
+    int ri = (int)lroundf((double)r * 255.0);
+    int gi = (int)lroundf((double)g * 255.0);
+    int bi = (int)lroundf((double)b * 255.0);
+    if (ri < 0) ri = 0; if (ri > 255) ri = 255;
+    if (gi < 0) gi = 0; if (gi > 255) gi = 255;
+    if (bi < 0) bi = 0; if (bi > 255) bi = 255;
+    snprintf(out, outSize, "#%02X%02X%02X", ri, gi, bi);
+}
+
+/* 选色过程中持续回调：直写偏好（每次都落盘）+ 节流通知 SB 实时预览，
+ * 但不重载设置表（避免拖动时整表 reload 卡顿）。 */
+static CFAbsoluteTime sLastColorNotify = 0;
+static void JBColorPickerDidSelect(id self, SEL _cmd, id picker) {
+    (void)self; (void)_cmd;
+    if (!picker) return;
+    id color = JBSend0(picker, "selectedColor");
+    char hex[16];
+    JBColorToHex(color, hex, sizeof(hex));
+    if (!hex[0]) return;
+    JBBridgeWriteString("DuoCustomColor", hex);
+    JBBridgeWriteInt("DuoColorMode", 3);
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - sLastColorNotify > 0.2) {
+        sLastColorNotify = now;
+        notify_post("local.jibo.batteryicon/changed");
+    }
+    JBBridgeLog("color picker select %s", hex);
+}
+
+/* 点 Done：兜底再写一次、关闭取色器、commit（通知 SB + 重载设置表同步 hex 框/色块）。 */
+static void JBColorPickerDidFinish(id self, SEL _cmd, id picker) {
+    (void)self; (void)_cmd;
+    if (picker) {
+        id color = JBSend0(picker, "selectedColor");
+        char hex[16];
+        JBColorToHex(color, hex, sizeof(hex));
+        if (hex[0]) {
+            JBBridgeWriteString("DuoCustomColor", hex);
+            JBBridgeWriteInt("DuoColorMode", 3);
+        }
+        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+            picker, sel_registerName("dismissViewControllerAnimated:completion:"), YES, nil);
+    }
+    JBBridgeCommit();
+    JBBridgeLog("color picker finish");
+}
+
+static id JBColorPickerDelegateObject(void) {
+    static id sDelegate = nil;   /* MRC：静态持有，故意不 release，随进程存活 */
+    if (sDelegate) return sDelegate;
+    Class base = JBC("NSObject");
+    if (!base) return nil;
+    Class cls = objc_getClass("JBColorPickerDelegate");
+    if (!cls) {
+        cls = objc_allocateClassPair(base, "JBColorPickerDelegate", 0);
+        if (!cls) return nil;
+        class_addMethod(cls, sel_registerName("colorPickerViewControllerDidSelectColor:"),
+                        (IMP)JBColorPickerDidSelect, "v@:@");
+        class_addMethod(cls, sel_registerName("colorPickerViewControllerDidFinish:"),
+                        (IMP)JBColorPickerDidFinish, "v@:@");
+        objc_registerClassPair(cls);
+    }
+    sDelegate = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    if (sDelegate) ((id (*)(id, SEL))objc_msgSend)(sDelegate, sel_registerName("init"));
+    return sDelegate;
+}
+
+/* 从当前设置页控制器往上找到最顶层 presented VC，弹出系统取色器。 */
+static void JBOpenColorPicker(void) {
+    void *rawCtrl = JBBridgeControllerRaw();
+    id ctrl = rawCtrl ? (id)rawCtrl : nil;
+    if (!ctrl) { JBBridgeLog("color picker: no controller"); return; }
+    id top = ctrl;
+    for (int i = 0; i < 8; i++) {
+        id pres = JBSend0(top, "presentedViewController");
+        if (!pres) break;
+        top = pres;
+    }
+    Class cls = JBC("UIColorPickerViewController");
+    if (!cls) { JBBridgeLog("color picker: UIColorPickerViewController unavailable"); return; }
+    id picker = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    picker = ((id (*)(id, SEL))objc_msgSend)(picker, sel_registerName("init"));
+    if (!picker) return;
+
+    id delegate = JBColorPickerDelegateObject();
+    if (delegate) JBSendV1(picker, "setDelegate:", delegate);
+
+    /* 初始色取当前 DuoCustomColor（解析失败用白） */
+    char hex[16];
+    JBBridgeReadString("DuoCustomColor", hex, sizeof(hex), "#FFFFFF");
+    double rgb[3];
+    UIColor *cur = JBColorRGBA(1.0, 1.0, 1.0, 1.0);
+    if (JBDuoParseHex(hex, rgb)) cur = JBColorRGBA(rgb[0], rgb[1], rgb[2], 1.0);
+    if (cur) JBSendV1(picker, "setSelectedColor:", cur);
+
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+        top, sel_registerName("presentViewController:animated:completion:"),
+        picker, YES, nil);
+    /* MRC：alloc/init 的 +1 引用在 present 后由 presenting VC 持有，这里释放，
+     * 避免每次打开取色器泄漏一个 VC（delegate 是静态单例，不释放）。 */
+    JBSend0(picker, "release");
+    JBBridgeLog("color picker presented hex=%s", hex);
+}
+
+/* 取色器入口行：色块 + 标题/副标题 + 当前 hex + 箭头，整行可点。 */
+static void JBBuildDuoColorPicker(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+
+    CGRect card = CGRectMake(16.0, 8.0, size.width - 32.0, size.height - 16.0);
+    id bg = JBViewNew("UIView", card);
+    if (bg) {
+        JBSendV1(bg, "setBackgroundColor:", JBColorWhite(0.955, 1.0));
+        JBSendD(JBSend0(bg, "layer"), "setCornerRadius:", 12.0);
+        JBSendV1(content, "addSubview:", bg);
+    }
+
+    char hex[16];
+    JBBridgeReadString("DuoCustomColor", hex, sizeof(hex), "#FFFFFF");
+    double rgb[3];
+    UIColor *cur = JBColorRGBA(1.0, 1.0, 1.0, 1.0);
+    if (JBDuoParseHex(hex, rgb)) cur = JBColorRGBA(rgb[0], rgb[1], rgb[2], 1.0);
+
+    CGFloat sw = 30.0;
+    CGRect swatchFrame = CGRectMake(card.origin.x + 14.0,
+                                    card.origin.y + (card.size.height - sw) * 0.5, sw, sw);
+    id swatch = JBViewNew("UIView", swatchFrame);
+    if (swatch) {
+        JBSendV1(swatch, "setBackgroundColor:", cur);
+        JBSendD(JBSend0(swatch, "layer"), "setCornerRadius:", 8.0);
+        JBSendD(JBSend0(swatch, "layer"), "setBorderWidth:", 1.0);
+        CGColorRef border = ((CGColorRef (*)(id, SEL))objc_msgSend)(
+            JBColorWhite(0.80, 1.0), sel_registerName("CGColor"));
+        if (border)
+            ((void (*)(id, SEL, CGColorRef))objc_msgSend)(
+                JBSend0(swatch, "layer"), sel_registerName("setBorderColor:"), border);
+        JBSendV1(content, "addSubview:", swatch);
+    }
+
+    id title = JBLabel("取色器", 15.0, JBColorWhite(0.12, 1.0), YES, 0);
+    if (title) {
+        JBSetFrame(title, CGRectMake(card.origin.x + 54.0, card.origin.y + 9.0,
+                                     card.size.width - 170.0, 18.0));
+        JBSendV1(content, "addSubview:", title);
+    }
+    id sub = JBLabel("点按打开系统调色板，选色即生效", 11.0, JBColorWhite(0.50, 1.0), NO, 0);
+    if (sub) {
+        JBSetFrame(sub, CGRectMake(card.origin.x + 54.0, card.origin.y + 29.0,
+                                   card.size.width - 170.0, 15.0));
+        JBSendV1(content, "addSubview:", sub);
+    }
+    id hexLab = JBLabel(hex, 13.0, JBColorWhite(0.35, 1.0), NO, 2);
+    if (hexLab) {
+        JBSetFrame(hexLab, CGRectMake(card.origin.x + card.size.width - 120.0,
+                                      card.origin.y + card.size.height * 0.5 - 9.0,
+                                      84.0, 18.0));
+        JBSendV1(content, "addSubview:", hexLab);
+    }
+    id chev = JBLabel("›", 22.0, JBAccentBlue(), NO, 1);
+    if (chev) {
+        JBSetFrame(chev, CGRectMake(card.origin.x + card.size.width - 30.0,
+                                    card.origin.y + card.size.height * 0.5 - 13.0,
+                                    24.0, 26.0));
+        JBSendV1(content, "addSubview:", chev);
+    }
+}
+
 /* ---------------- Duo 外观预览（Prefs 进程用示例状态渲染，形态随偏好实时变） ---------------- */
 
 /* 预览卡内单个状态缩略图：圆角底 + Duo 渲染图 + 底部小标签。
@@ -2134,10 +2325,25 @@ static void JBTapAtPoint(id cell, CGPoint p) {
             if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 4), -4, -8), p)) continue;
             JBBridgeWriteInt("DuoColorMode", i);
             JBBridgeLog("duo colormode -> %d", i);
-            JBBridgeCommit();
-            JBRebuild(cell);
+            if (i == 3) {
+                /* 1.0.44：选「自定义」直接弹原生取色器，选色即直写 hex（不再依赖
+                 * PSEditTextCell 的 endEditing 提交时机）。先通知 SB 切模式并重建
+                 * pill 选中态，取色器 Done 时再 JBBridgeCommit 同步整表。 */
+                notify_post("local.jibo.batteryicon/changed");
+                JBRebuild(cell);
+                JBOpenColorPicker();
+            } else {
+                JBBridgeCommit();
+                JBRebuild(cell);
+            }
             return;
         }
+        return;
+    }
+
+    /* 1.0.44：取色器入口行整行可点 */
+    if (JBEq(kind, "duoColorPicker")) {
+        JBOpenColorPicker();
         return;
     }
 
@@ -2210,6 +2416,7 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
     else if (JBEq(kind, "duoNumPos")) JBBuildDuoNumPos(cell);
     else if (JBEq(kind, "duoColorMode")) JBBuildDuoColorMode(cell);
+    else if (JBEq(kind, "duoColorPicker")) JBBuildDuoColorPicker(cell);
     else if (JBEq(kind, "duoPreview")) JBBuildDuoPreview(cell);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
              JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||

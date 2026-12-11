@@ -257,6 +257,11 @@ static void JBSWriteString(const char *key,const char *value) {
  JBSLog("write %s=%s",key,value?value:"");
 }
 
+/* 1.0.44：对外桥接（JBGridCells.m 取色器选色后直写 hex）。 */
+void JBBridgeWriteString(const char *key,const char *value) {
+ JBSWriteString(key,value);
+}
+
 /* 1.0.43#38：Duo 分组「恢复默认」——只重置 Duo 外观/增强/位置/颜色，保留 DuoEnabled
  * 总开关（与主页「恢复默认外观与位置」不碰总开关的策略一致）。 */
 static void JBSDuoResetAction(id target,SEL command,id sender) {

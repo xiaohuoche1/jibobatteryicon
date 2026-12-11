@@ -1,19 +1,24 @@
 /*
  * JBDuoBarView.m — iPhone Duo 三合一聚合视图管理器（SpringBoard 侧）
  *
- * 见 JBDuoBarView.h 的职责说明。本文件含两个类：
- *   JBDuoBarView  —— 单个状态栏容器上的聚合视图（imageView + 定位 + 隐藏 + 重绘）；
- *   JBDuoManager   —— 单例，管理所有容器的 bar、全局偏好与一个 1s 刷新定时器。
+ * 见 JBDuoBarView.h 的职责说明。本文件含三个类/模块：
+ *   JBDuoDrawView —— 1.0.44 起直接在 drawRect: 里用 CoreGraphics 自绘的视图
+ *                    （竞品 DuoBar 同款方案，替代旧 UIImageView+imageWithCGImage）；
+ *   JBDuoBarView  —— 单个状态栏容器上的聚合视图（定位 + 隐藏 + 重绘）；
+ *   JBDuoManager  —— 单例，管理所有容器的 bar、全局偏好与一个 1s 刷新定时器。
  *
- * 1.0.43#35 真机反馈修复：
- *   - 关闭 Duo 后右上角原生图标全空白、必须 respring：隐藏 glyph 从 layer.hidden
- *     改回 UIView.hidden，并在关联对象里记录【隐藏前的原始 hidden】，恢复时精确
- *     还原原值（不再用 sub.hidden——Duo 运行期间系统可能改写它，导致恢复后仍隐藏）；
- *   - 删除「单击展开，3 秒自动收缩」整套交互（JBDuoTapImageView / peek / tapExpand）；
- *   - 数据采集改由 JBTweak.m 的 STStatusBarData 权威模型负责，本文件只负责显示与隐藏。
+ * 1.0.44 真机反馈修复：
+ *   - 图标变小：旧 UIImageView 用 imageWithCGImage（UIImage.scale=1.0，位图却按
+ *     screenScale 生成），且 JBDuoDraw 内部又乘了一次 DuoScale（双重缩放），
+ *     真机环只剩约一半大。改为 drawRect 自绘：bounds 即绘制 rect、尺寸完全由 frame
+ *     决定，无 intrinsicContentSize / Auto Layout 干扰；scale 只在 frame 应用一次。
+ *   - 飞行模式原生飞机残留：除递归隐藏 glyph 外，新增对
+ *     STUIStatusBarIndicatorAirplaneModeItem 的 imageForUpdate:/
+ *     systemImageNameForUpdate: 手动 swizzle（本工程不用 %hook），Duo 启用时
+ *     权威返回 nil，系统重建/刷新飞行 glyph 也不会再显示。
  *
  * 规范：主 dylib 禁 CFString 字面量与 block；本文件所有 NSString/SEL 运行时构造，
- *       NSTimer 用 target-action，递归用普通 ObjC 方法。
+ *       NSTimer 用 target-action，递归用普通 ObjC 方法，swizzle 用 C 函数 IMP。
  */
 #import "JBDuoBarView.h"
 #import <objc/runtime.h>
@@ -22,6 +27,7 @@
 #import <stdarg.h>
 #import <time.h>
 #import <string.h>
+#import <math.h>
 
 /* 运行时选择器（与 JBTweak.m 的 JBSel 同规范，本文件独立；类名/日志均用 C 串） */
 static SEL JBDSel(const char *name) {
@@ -51,7 +57,7 @@ static const char JBDuoBarKey = 0;
 static const char JBDuoHiddenKey = 0;
 
 /* 判定一个视图类是否为原生电池/WiFi/信号/蜂窝/飞行模式 glyph（C 字符串匹配，
- * 不产生 CFString 字面量）。DuoBar 同款类名策略。 */
+ * 不产生 CFString 字面量）。DuoBar 同款类名策略，1.0.44 放宽飞行相关命名。 */
 static BOOL JBDuoIsGlyphClass(Class cls) {
     if (!cls) return NO;
     const char *name = class_getName(cls);
@@ -61,7 +67,124 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
            (strstr(name, "WiFi") != NULL) ||
            (strstr(name, "Cellular") != NULL) ||
            (strstr(name, "Signal") != NULL) ||
-           (strstr(name, "Airplane") != NULL); /* 覆盖 AirplaneMode/AirplaneView 等飞行 glyph */
+           (strstr(name, "Airplane") != NULL) ||   /* AirplaneMode/AirplaneView 等 */
+           (strstr(name, "Plane") != NULL) ||       /* 兜底：AirplanePlane 等 */
+           (strstr(name, "Flight") != NULL) ||
+           (strstr(name, "AirMode") != NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.0.44：drawRect 自绘视图（替代 UIImageView + CGImage）             */
+/* ------------------------------------------------------------------ */
+@interface JBDuoDrawView : UIView
+@property (nonatomic, assign) JBDuoPrefs duoPrefs;
+@property (nonatomic, assign) JBDuoState duoState;
+- (void)duoRefresh;
+@end
+
+@implementation JBDuoDrawView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+        /* Duo 圆图不接收触摸（单击展开功能已删除），避免拦截状态栏手势 */
+        self.userInteractionEnabled = NO;
+        /* 纯手动 frame 布局，禁止系统按 intrinsicContentSize / 自动布局改写尺寸 */
+        self.autoresizingMask = UIViewAutoresizingNone;
+        /* frame/bounds 变化时按新尺寸重绘（默认 ScaleToFill 会拉伸旧位图，导致改尺寸不刷新） */
+        self.contentMode = UIViewContentModeRedraw;
+        CGFloat sc = [UIScreen mainScreen].scale;
+        if (sc > 0.0 && isfinite((double)sc)) self.contentScaleFactor = sc;
+        _duoPrefs = JBDuoDefaultPrefs();
+    }
+    return self;
+}
+
+- (void)duoRefresh {
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    JBDuoPrefs p = _duoPrefs;
+    p.expanded = 0;   /* 视图层不使用展开态（该字段仅命令行自检器使用） */
+    JBDuoState s = _duoState;
+    /* 必须用完整 self.bounds 而非 drawRect 的脏 rect 参数：部分刷新时脏 rect 可能只是
+     * 子区域，JBDuoDraw 会按传入 rect 等比居中，传脏 rect 会导致圆环错位/缩小。
+     * 系统已按 contentScaleFactor 建好位图上下文，bounds 即 point 坐标。 */
+    CGRect bounds = self.bounds;
+    JBDuoDraw(ctx, bounds, &s, &p);
+}
+
+@end
+
+/* ------------------------------------------------------------------ */
+/* 飞行模式 item 权威 hook（手动 swizzle，不用 %hook / 不用 block）      */
+/* ------------------------------------------------------------------ */
+static BOOL JBDuoAirplaneEnabled = NO;
+static BOOL JBDuoAirplaneHookDone = NO;
+static IMP JBDuoOrigAirplaneImage = NULL;
+static IMP JBDuoOrigAirplaneName = NULL;
+
+static id JBDuoAirplaneImageReplacement(id self, SEL _cmd, id update) {
+    (void)_cmd; (void)update;
+    /* Duo 启用时让系统拿不到飞行 glyph 图片，从数据源杜绝双飞机 */
+    if (JBDuoAirplaneEnabled) return nil;
+    if (JBDuoOrigAirplaneImage)
+        return ((id (*)(id, SEL, id))JBDuoOrigAirplaneImage)(self, _cmd, update);
+    return nil;
+}
+
+static id JBDuoAirplaneNameReplacement(id self, SEL _cmd, id update) {
+    (void)_cmd; (void)update;
+    if (JBDuoAirplaneEnabled) return nil;
+    if (JBDuoOrigAirplaneName)
+        return ((id (*)(id, SEL, id))JBDuoOrigAirplaneName)(self, _cmd, update);
+    return nil;
+}
+
+/* 安全替换实例方法：若方法继承自父类，先在本类 add 覆盖，避免 method_setImplementation
+ * 误改父类 Method（否则会波及所有 indicator 子类，如电池/WiFi item）。outOrig 存原 IMP，
+ * 关闭 Duo 时 replacement 转发回原实现。 */
+static void JBDuoHookMethod(Class cls, SEL sel, IMP replacement, IMP *outOrig) {
+    if (!cls || !sel || !replacement) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    BOOL added = class_addMethod(cls, sel, replacement, method_getTypeEncoding(m));
+    if (added) {
+        /* 本类原本没有该方法（继承自父类）：m 仍指向父类 Method，其 IMP 即原始实现 */
+        if (outOrig) *outOrig = method_getImplementation(m);
+    } else {
+        /* 本类已有实现：直接替换并取回原 IMP */
+        if (outOrig) *outOrig = method_setImplementation(m, replacement);
+    }
+}
+
+/* 兼容 iOS15/16/17 各版本飞行 indicator item 类名；类未加载时由 managerTick 重试。 */
+static void JBDuoInstallAirplaneHook(void) {
+    if (JBDuoAirplaneHookDone) return;
+    static const char *names[] = {
+        "STUIStatusBarIndicatorAirplaneModeItem",
+        "STUIStatusBarIndicatorAirplaneItem",
+        "_UIStatusBarIndicatorAirplaneItem",
+        "UIStatusBarIndicatorAirplaneItem"
+    };
+    Class cls = Nil;
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        Class c = objc_getClass(names[i]);
+        if (c) { cls = c; break; }
+    }
+    if (!cls) return; /* 状态栏类尚未加载，稍后重试 */
+
+    JBDuoHookMethod(cls, sel_registerName("imageForUpdate:"),
+                    (IMP)JBDuoAirplaneImageReplacement, &JBDuoOrigAirplaneImage);
+    JBDuoHookMethod(cls, sel_registerName("systemImageNameForUpdate:"),
+                    (IMP)JBDuoAirplaneNameReplacement, &JBDuoOrigAirplaneName);
+    JBDuoAirplaneHookDone = YES;
+    JBDuoLog("duo airplane hook installed cls=%s img=%d name=%d",
+             class_getName(cls), JBDuoOrigAirplaneImage != NULL, JBDuoOrigAirplaneName != NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -73,9 +196,11 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     NSUInteger _glyphHitCount;
     char _glyphNames[640];
     size_t _glyphNamesLen;
+    /* 1.0.44 尺寸诊断节流：上次记录的 diameter */
+    CGFloat _lastLoggedDiameter;
 }
 
-@property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, strong) JBDuoDrawView *drawView;
 @property (nonatomic, weak) UIView *container;
 @property (nonatomic, weak) UIView *anchor;
 @property (nonatomic, assign) CGRect unionFrame;
@@ -84,7 +209,7 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 @property (nonatomic, assign) BOOL enabled;
 
 - (instancetype)initWithContainer:(UIView *)container;
-- (void)installImageView;
+- (void)installDrawView;
 - (void)attach;
 - (void)layoutImage;
 - (void)refreshImage;
@@ -101,19 +226,16 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         _container = container;
         _unionFrame = CGRectNull;
         _prefs = JBDuoDefaultPrefs();
+        _lastLoggedDiameter = -1.0;
     }
     return self;
 }
 
-- (void)installImageView {
-    if (self.imageView) return;
-    UIImageView *view = [[UIImageView alloc] initWithFrame:CGRectZero];
-    view.contentMode = UIViewContentModeScaleAspectFit;
-    view.backgroundColor = UIColor.clearColor;
-    /* Duo 圆图不接收触摸（单击展开功能已删除），避免拦截状态栏手势 */
-    view.userInteractionEnabled = NO;
+- (void)installDrawView {
+    if (self.drawView) return;
+    JBDuoDrawView *view = [[JBDuoDrawView alloc] initWithFrame:CGRectZero];
     view.layer.zPosition = 1000;
-    self.imageView = view;
+    self.drawView = view;
 }
 
 /* 从 anchor 沿 superview 链找最近的含 "StatusBar" 的容器（通常是
@@ -125,7 +247,7 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
      * STUIStatusBarStaticBatteryView / STUIStatusBarBatteryView /
      * STUIStatusBarWifiSignalView / STUIStatusBarCellularSignalView 等 glyph，
      * 类名前缀就含 "STUIStatusBar"；旧实现“从 anchor 起第一个类名含 StatusBar
-     * 即返回”会把 glyph 自身误当成状态栏容器，导致 imageView 被加进电池视图内部、
+     * 即返回”会把 glyph 自身误当成状态栏容器，导致 drawView 被加进电池视图内部、
      * walk 只遍历电池子树（信号/WiFi 原生图标隐藏不到）、unionFrame 只剩电池框
      * （圆环中心偏到电池上）。改为：优先取沿 superview 链最近的、响应 currentData
      * 的状态栏根（STUIStatusBar，与 JBTweak.m JBDuoDataBarOf 同判据，其下承载全部
@@ -226,8 +348,10 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         return;
     }
     _enabled = on;
+    JBDuoAirplaneEnabled = on;
     if (on) {
-        self.imageView.hidden = NO;
+        JBDuoInstallAirplaneHook();
+        self.drawView.hidden = NO;
         [self attach];
     } else {
         [self teardown];
@@ -237,21 +361,21 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 /* 关闭 / 总开关关闭：恢复全部原生 glyph、移除聚合视图、清空定位。 */
 - (void)teardown {
     [self restoreGlyphs];
-    if (self.imageView) {
-        [self.imageView removeFromSuperview];
-        self.imageView.hidden = YES;
+    if (self.drawView) {
+        [self.drawView removeFromSuperview];
+        self.drawView.hidden = YES;
     }
     self.unionFrame = CGRectNull;
 }
 
 - (void)attach {
     if (!self.enabled || !self.container) return;
-    [self installImageView];
-    if (self.imageView.superview != self.container) {
-        [self.imageView removeFromSuperview];
-        [self.container addSubview:self.imageView];
+    [self installDrawView];
+    if (self.drawView.superview != self.container) {
+        [self.drawView removeFromSuperview];
+        [self.container addSubview:self.drawView];
     }
-    [self.container bringSubviewToFront:self.imageView];
+    [self.container bringSubviewToFront:self.drawView];
     self.unionFrame = CGRectNull;
     self->_glyphHitCount = 0;
     self->_glyphNames[0] = '\0';
@@ -280,50 +404,77 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 
 - (void)layoutImage {
     UIView *container = self.container;
-    if (!container || !self.imageView) return;
-    CGFloat diameter = 44.0 * (CGFloat)self.prefs.scale;
+    if (!container || !self.drawView) return;
+
+    /* 1.0.44 尺寸：以原生电池 glyph 高度为锚（竞品 DuoBar 验证），取不到用 13.5pt。
+     * 设计基准 44pt（环外径约 37pt，与设置页预览 / GHA 44pt@3x 自检一致）；
+     * 仅当电池 glyph 明显更高（大屏 / 辅助功能放大）时按 2.9 倍锚定放大，封顶 48。 */
+    CGFloat anchorH = 0.0;
+    if (self.anchor) anchorH = self.anchor.bounds.size.height;
+    if (!(anchorH > 4.0) || !isfinite((double)anchorH)) {
+        if (!CGRectIsNull(self.unionFrame) && self.unionFrame.size.height > 4.0)
+            anchorH = self.unionFrame.size.height;
+    }
+    if (!(anchorH > 4.0) || !isfinite((double)anchorH)) anchorH = 13.5;
+
+    CGFloat base = 44.0;
+    CGFloat anchored = anchorH * 2.9;
+    if (anchored > base) base = anchored;
+    if (base < 30.0) base = 30.0;
+    if (base > 48.0) base = 48.0;
+
+    /* scale 只在这里乘一次（绘制层不再乘），并做脏数据 clamp */
+    CGFloat diameter = base * (CGFloat)self.prefs.scale;
     if (!(diameter > 0.0) || !isfinite((double)diameter)) diameter = 44.0;
-    if (diameter < 24.0) diameter = 24.0;
-    if (diameter > 72.0) diameter = 72.0;
+    if (diameter < 20.0) diameter = 20.0;
+    if (diameter > 64.0) diameter = 64.0;
 
     CGRect cluster = self.unionFrame;
     if (CGRectIsNull(cluster) || cluster.size.width <= 0.0 || cluster.size.height <= 0.0) {
         if (self.anchor) cluster = [container convertRect:self.anchor.bounds fromView:self.anchor];
         else return;
     }
-    /* 整体偏移 offX/offY 作用于 imageView 屏幕位置（绘制层内部不再重复偏移） */
+    /* 整体偏移 offX/offY 作用于 drawView 屏幕位置（绘制层内部不再重复偏移） */
     CGFloat centerX = CGRectGetMidX(cluster) + (CGFloat)self.prefs.offX;
     CGFloat centerY = CGRectGetMidY(cluster) + (CGFloat)self.prefs.offY;
-    self.imageView.frame = CGRectMake(centerX - diameter / 2.0,
-                                       centerY - diameter / 2.0,
-                                       diameter, diameter);
-    self.imageView.hidden = NO;
+    CGRect frame = CGRectMake(round(centerX - diameter / 2.0),
+                              round(centerY - diameter / 2.0),
+                              round(diameter), round(diameter));
+    self.drawView.frame = frame;
+    self.drawView.hidden = NO;
+
+    /* 诊断：尺寸/帧/锚点/scale，真机若仍偏小可凭日志一锤定音（节流：变化>0.5 或 5s） */
+    static time_t sLastLayoutLog = 0;
+    time_t nowT = time(NULL);
+    if (fabs((double)diameter - (double)self->_lastLoggedDiameter) > 0.5 ||
+        nowT - sLastLayoutLog >= 5) {
+        sLastLayoutLog = nowT;
+        self->_lastLoggedDiameter = diameter;
+        JBDuoLog("duo layout frame=(%.1f,%.1f,%.1f,%.1f) bounds=(%.1f,%.1f) anchorH=%.1f base=%.1f scale=%.2f cluster=(%.1f,%.1f,%.1f,%.1f)",
+                 frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+                 self.drawView.bounds.size.width, self.drawView.bounds.size.height,
+                 anchorH, base, self.prefs.scale,
+                 cluster.origin.x, cluster.origin.y, cluster.size.width, cluster.size.height);
+    }
 }
 
 - (void)refreshImage {
-    if (!self.imageView) return;
+    if (!self.drawView) return;
     JBDuoState state = JBDuoStateGet();
     self.lastDrawn = state;
     JBDuoPrefs prefs = self.prefs;
     prefs.expanded = 0;   /* 视图层不使用展开态（该字段仅命令行自检器使用） */
-    CGFloat diameter = 44.0 * (CGFloat)prefs.scale;
-    if (!(diameter > 0.0) || !isfinite((double)diameter)) diameter = 44.0;
-    CGFloat scale = [UIScreen mainScreen].scale;
-    if (!(scale > 0.0) || !isfinite((double)scale)) scale = 3.0;
-    CGImageRef image = JBDuoCreateImage(diameter, diameter, scale, &state, &prefs);
-    if (image) {
-        UIImage *uiImage = [UIImage imageWithCGImage:image];
-        self.imageView.image = uiImage;
-        CGImageRelease(image);
-    }
+    self.drawView.duoPrefs = prefs;
+    self.drawView.duoState = state;
+    [self.drawView duoRefresh];
 }
 
 - (void)tick {
     if (!self.enabled) return;
 
-    /* 自愈：容器重建 / imageView 被系统移除时重新挂载 */
+    /* 自愈：容器重建 / drawView 被系统移除时重新挂载 */
     if (self.anchor.window &&
-        (!self.imageView.superview || self.container.window == nil)) {
+        (!self.drawView.superview || self.container.window == nil)) {
         [self attach];
         return;
     }
@@ -336,9 +487,9 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         self->_glyphNames[0] = '\0';
         [self walkGlyphsIn:self.container container:self.container hide:YES];
         [self layoutImage];
-        [self.container bringSubviewToFront:self.imageView];
+        [self.container bringSubviewToFront:self.drawView];
     }
-    /* 仅在状态快照变化时重绘位图，省电（ObjC property 不能直接取地址，先拷到局部） */
+    /* 仅在状态快照变化时重绘，省电（ObjC property 不能直接取地址，先拷到局部） */
     JBDuoState current = JBDuoStateGet();
     JBDuoState lastDrawn = self.lastDrawn;
     if (memcmp(&current, &lastDrawn, sizeof(current)) != 0) {
@@ -385,7 +536,7 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
      * STUIStatusBarStaticBatteryView / STUIStatusBarBatteryView /
      * STUIStatusBarWifiSignalView / STUIStatusBarCellularSignalView 等 glyph，
      * 类名前缀就含 "STUIStatusBar"；旧实现“从 anchor 起第一个类名含 StatusBar
-     * 即返回”会把 glyph 自身误当成状态栏容器，导致 imageView 被加进电池视图内部、
+     * 即返回”会把 glyph 自身误当成状态栏容器，导致 drawView 被加进电池视图内部、
      * walk 只遍历电池子树（信号/WiFi 原生图标隐藏不到）、unionFrame 只剩电池框
      * （圆环中心偏到电池上）。改为：优先取沿 superview 链最近的、响应 currentData
      * 的状态栏根（STUIStatusBar，与 JBTweak.m JBDuoDataBarOf 同判据，其下承载全部
@@ -417,6 +568,8 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 
 - (void)managerTick:(NSTimer *)timer {
     (void)timer;
+    /* 飞行 item 类可能在首次 reload 时还没加载，每秒重试直到装上（幂等） */
+    JBDuoInstallAirplaneHook();
     /* 先轮询采集最新状态（glyph 被隐藏后 Apply 可能不再触发），再刷新各 bar */
     if (self.enabled) JBDuoPollCollect();
     for (JBDuoBarView *bar in self.bars.allObjects) {
@@ -429,7 +582,9 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     /* 不再因 self.enabled==on 早退：关闭路径必须遍历所有 bar 执行 teardown，
      * 否则会出现"开关已关但 Duo 图标仍在、原生图标未恢复"。 */
     self.enabled = on;
+    JBDuoAirplaneEnabled = on;
     if (on) {
+        JBDuoInstallAirplaneHook();
         [self ensureTimer];
         for (JBDuoBarView *bar in self.bars.allObjects) [bar setEnabled:YES];
         JBDuoLog("manager enabled, bars=%lu", (unsigned long)self.bars.count);

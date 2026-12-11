@@ -139,7 +139,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.43 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.44 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -3429,6 +3429,11 @@ static void JBStringPref(const char *key,char *out,size_t outSize,const char *fa
 }
 static void JBReload(void) {
  JBKeysInit();JBDomainInit();
+ /* 1.0.44：每次收到 changed 通知重载前，强制从 cfprefsd/磁盘同步本域。
+  * 否则 SB 进程内 CFPreferences 可能返回旧缓存（设置页取色器/步进器刚写入的
+  * DuoCustomColor/DuoColorMode/DuoScale 读不到，表现为颜色不变、尺寸停在旧值）。
+  * 与 Prefs 侧 JBBridgeSync 同一跨进程缓存问题。 */
+ if(JBDomain) CFPreferencesAppSynchronize(JBDomain);
  CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr("Enabled"),JBDomain);
  JBEnabled=YES;
  if(value) {if(CFGetTypeID(value)==CFBooleanGetTypeID()) JBEnabled=CFBooleanGetValue(value); CFRelease(value);}
@@ -3747,7 +3752,7 @@ static void JBLogRotateIfNeeded(void) {
 __attribute__((constructor)) static void JBLoad(void) {
  @autoreleasepool {
   JBLogRotateIfNeeded();
-  JBLog("==== constructor entered pid=%d ver=1.0.43 ====",(int)getpid());
+  JBLog("==== constructor entered pid=%d ver=1.0.44 ====",(int)getpid());
   if(!objc_getClass("UIApplication")) {JBLog("UIApplication not ready, skip");return;}
   dispatch_async_f(dispatch_get_main_queue(),NULL,JBLoadMainAdapter);
  }

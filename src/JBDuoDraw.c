@@ -533,8 +533,12 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     p.customB    = duoClampD(p.customB, 0.0, 1.0);
     p.airplane   = p.airplane ? 1 : 0;
 
-    /* 540 方形窗等比 fit 到 rect 并居中 */
-    double s = fmin(rect.size.width / DUO_BOX, rect.size.height / DUO_BOX) * p.scale;
+    /* 540 方形窗等比 fit 到 rect 并居中。
+     * 1.0.44：scale 只由视图层通过 rect 尺寸（imageView/drawView 的 frame 已乘
+     * DuoScale）应用一次，绘制层不再乘 p.scale——旧实现 frame 乘一次、这里又乘一次，
+     * 当 DuoScale≠1 时环在屏上被二次缩小（真机表现为图标只有约一半大）。
+     * 设置页预览 / 命令行自检器都以 scale=1.0 调用，行为不变。 */
+    double s = fmin(rect.size.width / DUO_BOX, rect.size.height / DUO_BOX);
     if (!isfinite(s) || s <= 0.0) s = 1.0;
     double dw = DUO_BOX * s;
     double dh = DUO_BOX * s;
