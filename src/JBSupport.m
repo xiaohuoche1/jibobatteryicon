@@ -242,7 +242,7 @@ static void JBSWriteBool(const char *key,int value) {
  JBSLog("write %s=%s",key,value?"true":"false");
 }
 
-/* 1.0.43#38：写字符串偏好（DuoCustomColor hex）。 */
+/* 写字符串偏好（通用桥接，供设置页文本类偏好使用）。 */
 static void JBSWriteString(const char *key,const char *value) {
  CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8);
  CFStringRef domain=CFStringCreateWithCString(NULL,JBSDomain,kCFStringEncodingUTF8);
@@ -257,7 +257,7 @@ static void JBSWriteString(const char *key,const char *value) {
  JBSLog("write %s=%s",key,value?value:"");
 }
 
-/* 1.0.44：对外桥接（JBGridCells.m 取色器选色后直写 hex）。 */
+/* 对外桥接：JBGridCells.m 写字符串偏好。 */
 void JBBridgeWriteString(const char *key,const char *value) {
  JBSWriteString(key,value);
 }
@@ -278,7 +278,6 @@ static void JBSDuoResetAction(id target,SEL command,id sender) {
  JBSWriteBool("DuoNetType",0);
  JBSWriteBool("DuoAirplane",1);
  JBSWriteInt("DuoColorMode",0);
- JBSWriteString("DuoCustomColor","#FFFFFF");
  JBSWriteBool("DuoAdaptiveColor",1);
  notify_post(JBSChangedNote);
  JBSLog("duo reset to defaults");
@@ -341,11 +340,14 @@ static int JBSRelaunchViaUIApp(void) {
  return 0;
 }
 
-/* 延迟 0.4s 执行：给 endEditing 触发的偏好写盘 + Darwin 通知留时间 */
+/* 延迟 0.4s 执行：给 endEditing 触发的偏好写盘 + Darwin 通知留时间。
+ * 1.0.44#41：各通路不再「成功即 return」——SBS/UIApp 在 Preferences 进程可能只是
+ * no-op，若提前返回会跳过 killall 硬兜底，表现为按钮无反应。这里依次尝试全部手段，
+ * 最后用 killall -9 SpringBoard 兜底（SB 侧收到 Darwin 通知也会自行 SIGKILL）。 */
 static void JBSRespringDo(void *context) {
  (void)context;
- if(JBSRelaunchViaSBS()==0) return;
- if(JBSRelaunchViaUIApp()==0) return;
+ JBSRelaunchViaSBS();
+ JBSRelaunchViaUIApp();
  int ok=0;
  static const char *sbreloadPaths[]={"/var/jb/usr/bin/sbreload","/usr/bin/sbreload",
                                      "/var/jb/usr/local/bin/sbreload",NULL};
@@ -708,8 +710,7 @@ double JBBridgeReadNumber(const char *key, double fallback) {
  return JBSReadNumber(key,fallback);
 }
 
-/* 读字符串偏好（DuoCustomColor hex）。调用方提供 out 缓冲，无堆分配；
- * 缺失/类型不符时先填 fallback。 */
+/* 读字符串偏好。调用方提供 out 缓冲，无堆分配；缺失/类型不符时先填 fallback。 */
 void JBBridgeReadString(const char *key,char *out,size_t outSize,const char *fallback) {
  if(!out || outSize==0) return;
  out[0]='\0';

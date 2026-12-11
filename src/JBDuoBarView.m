@@ -607,6 +607,14 @@ static void JBDuoInstallAirplaneHook(void) {
     }
 }
 
+- (void)refreshAllBars {
+    /* 1.0.44#41：切颜色模式 / 自适应后，poll 已更新全局状态快照，这里让所有
+     * 已挂载且启用的 bar 立即用最新 state+prefs 重绘，不等下一秒 managerTick。 */
+    for (JBDuoBarView *bar in self.bars.allObjects) {
+        if (bar.enabled) [bar refreshImage];
+    }
+}
+
 - (void)attachWithAnchor:(UIView *)anchor {
     if (!self.enabled || !anchor || !anchor.window) return;
     UIView *container = [self findStatusBarContainer:anchor];

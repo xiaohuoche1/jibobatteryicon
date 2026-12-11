@@ -69,10 +69,7 @@ typedef struct {
     int netType;        /* 1=无 WiFi 时显示制式（默认 0） */
     int expanded;       /* 预留：强制居中大数字布局（命令行自检器使用）；SB 视图层恒置 0 */
     int adaptive;       /* 旧字段：1=跟随深浅自适应（保留兼容迁移）；0=固定近黑 */
-    int colorMode;      /* 1.0.43#38 颜色模式：0=自适应(跟随 dark) 1=固定白 2=固定黑 3=自定义色 */
-    double customR;     /* colorMode=3 自定义色 RGB（0..1，由 DuoCustomColor hex 解析） */
-    double customG;
-    double customB;
+    int colorMode;      /* 颜色模式：0=自适应(跟随 dark) 1=固定白 2=固定黑 */
     int airplane;       /* 1=飞行模式时环心显示飞机剪影（默认 1） */
 } JBDuoPrefs;
 
@@ -93,9 +90,6 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
  * 返回的 CGImage 由调用方 CGImageRelease。 */
 CGImageRef JBDuoCreateImage(double wPt, double hPt, double scale,
                              const JBDuoState *st, const JBDuoPrefs *pf);
-
-/* 解析 #RRGGBB / RRGGBB / #RRGGBBAA（忽略末尾 alpha）为 0..1 RGB；成功返回 1。 */
-int JBDuoParseHex(const char *hex, double rgb[3]);
 
 #ifdef __cplusplus
 }

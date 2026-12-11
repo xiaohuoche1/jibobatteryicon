@@ -14,8 +14,7 @@ void JBBridgeReadString(const char *key, char *out, size_t outSize, const char *
 void JBBridgeWriteInt(const char *key, int value);
 void JBBridgeWriteBool(const char *key, int value);
 void JBBridgeWriteNumber(const char *key, double value);
-/* 1.0.44：写字符串偏好（DuoCustomColor hex），供取色器选色后直写，绕开
- * PSEditTextCell 仅在 endEditing 时提交的时机问题。 */
+/* 写字符串偏好（通用桥接，供设置页文本类偏好使用）。 */
 void JBBridgeWriteString(const char *key, const char *value);
 void JBBridgeCommit(void);
 void JBBridgeSync(void);

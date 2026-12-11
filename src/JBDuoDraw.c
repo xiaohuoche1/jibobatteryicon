@@ -87,8 +87,7 @@ JBDuoPrefs JBDuoDefaultPrefs(void) {
     p.netType = 0;               /* 默认不显示制式 */
     p.expanded = 0;
     p.adaptive = 1;              /* 1.0.43#37 默认跟随系统前景色自适应黑白 */
-    p.colorMode = 0;             /* 1.0.43#38 默认自适应（与 adaptive=1 一致） */
-    p.customR = 1.0; p.customG = 1.0; p.customB = 1.0; /* 自定义色默认白 */
+    p.colorMode = 0;             /* 默认自适应（与 adaptive=1 一致） */
     p.airplane = 1;             /* 飞行模式默认显示飞机剪影 */
     return p;
 }
@@ -130,51 +129,18 @@ static DuoCol duoActiveColor(const JBDuoState *st, const JBDuoPrefs *pf, DuoCol 
     return ink;
 }
 
-/* 1.0.43#38 颜色模式：0=自适应（跟随 st->dark；旧 adaptive=0 时固定近黑）、
- * 1=固定白、2=固定近黑、3=自定义 hex。 */
+/* 颜色模式：0=自适应（跟随 st->dark，深底白 / 浅底黑）、1=固定白、2=固定近黑。 */
 static DuoCol duoInkFor(const JBDuoState *st, const JBDuoPrefs *pf) {
     switch (pf->colorMode) {
         case 1: return duoCol(1.0, 1.0, 1.0);
         case 2: return duoCol(20.0/255.0, 20.0/255.0, 22.0/255.0);
-        case 3: {
-            double r = duoClampD(pf->customR, 0.0, 1.0);
-            double g = duoClampD(pf->customG, 0.0, 1.0);
-            double b = duoClampD(pf->customB, 0.0, 1.0);
-            return duoCol(r, g, b);
-        }
         case 0:
         default:
             /* 自适应：无条件跟随采集侧 st->dark（深底白 / 浅底黑）。旧 pf.adaptive
-             * 字段仅保留兼容，不再参与判定，避免新四段选了「自适应」却被盘上残留的
-             * 旧 DuoAdaptiveColor=0 拉回固定黑。 */
+             * 字段仅保留兼容，不再参与判定，避免盘上残留的旧 DuoAdaptiveColor=0
+             * 把「自适应」拉回固定黑。 */
             return duoInk(st->dark);
     }
-}
-
-/* 1.0.43#38 解析 #RRGGBB / RRGGBB / #RRGGBBAA（只取前 6 位，末尾 alpha 忽略）
- * 为 0..1 RGB；非法输入返回 0 且 rgb 置白，避免脏值产生异常颜色。 */
-int JBDuoParseHex(const char *hex, double rgb[3]) {
-    if (rgb) { rgb[0] = 1.0; rgb[1] = 1.0; rgb[2] = 1.0; }
-    if (!hex || !rgb) return 0;
-    while (*hex == ' ' || *hex == '\t') hex++;
-    if (*hex == '#') hex++;
-    unsigned int v = 0;
-    int n = 0;
-    for (int i = 0; i < 6 && hex[i]; i++) {
-        char ch = hex[i];
-        int d = -1;
-        if (ch >= '0' && ch <= '9') d = ch - '0';
-        else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
-        else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
-        else break;
-        v = (v << 4) | (unsigned)d;
-        n++;
-    }
-    if (n < 6) return 0;
-    rgb[0] = (double)((v >> 16) & 0xFF) / 255.0;
-    rgb[1] = (double)((v >> 8) & 0xFF) / 255.0;
-    rgb[2] = (double)(v & 0xFF) / 255.0;
-    return 1;
 }
 
 /* ---------------- 图元 ---------------- */
@@ -527,10 +493,7 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     p.netType    = p.netType ? 1 : 0;
     p.expanded   = p.expanded ? 1 : 0;
     p.adaptive   = p.adaptive ? 1 : 0;
-    p.colorMode  = duoClampI(p.colorMode, 0, 3);
-    p.customR    = duoClampD(p.customR, 0.0, 1.0);
-    p.customG    = duoClampD(p.customG, 0.0, 1.0);
-    p.customB    = duoClampD(p.customB, 0.0, 1.0);
+    p.colorMode  = duoClampI(p.colorMode, 0, 2);
     p.airplane   = p.airplane ? 1 : 0;
 
     /* 540 方形窗等比 fit 到 rect 并居中。

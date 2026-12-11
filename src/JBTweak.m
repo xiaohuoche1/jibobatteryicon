@@ -53,9 +53,8 @@ static BOOL JBDuoBolt=NO;
 static BOOL JBDuoStateColor=NO;
 static BOOL JBDuoNetType=NO;
 static BOOL JBDuoAdaptiveColor=YES;   /* 1.0.43#37 自适应黑白，默认开：深底白图标/浅底黑图标 */
-/* 1.0.43#38 颜色四段 + 飞行模式 */
-static int JBDuoColorMode=0;          /* 0自适应 1白 2黑 3自定义（缺省由 DuoAdaptiveColor 迁移） */
-static char JBDuoCustomColor[16]="#FFFFFF"; /* 自定义 hex，默认白 */
+/* 颜色三段（自适应/白/黑）+ 飞行模式 */
+static int JBDuoColorMode=0;          /* 0自适应 1白 2黑（缺省由 DuoAdaptiveColor 迁移；旧值3自定义归并到0） */
 static BOOL JBDuoAirplane=YES;        /* 飞行模式环心显示飞机，默认开 */
 /* 前向声明：采集/下发实现位于 JBWifInstall 之后（依赖 JBIsCharging /
  * JBSigReadBars / JBCellReadText 等后定义的 static 函数），但四个 Apply
@@ -3307,11 +3306,8 @@ static void JBDuoApplyPrefs(void) {
  pf.stateColor=JBDuoStateColor?1:0;
  pf.netType=JBDuoNetType?1:0;
  pf.adaptive=JBDuoAdaptiveColor?1:0;
- /* 1.0.43#38 颜色四段 + 飞行模式 */
+ /* 颜色三段（自适应/白/黑）+ 飞行模式 */
  pf.colorMode=JBDuoColorMode;
- double cr=1,cg=1,cb=1;
- if(!JBDuoParseHex(JBDuoCustomColor,&cr)) { cr=1;cg=1;cb=1; }
- pf.customR=cr; pf.customG=cg; pf.customB=cb;
  pf.airplane=JBDuoAirplane?1:0;
  BOOL active=JBDuoActive();
  [JBDuoManager.shared applyPrefs:&pf];
@@ -3320,11 +3316,14 @@ static void JBDuoApplyPrefs(void) {
   for(UIView *h in JBHosts.allObjects) JBDuoOnBatteryLayout(h);
   /* 立即轮询一次，避免等 1 秒定时器才拿到 WiFi/制式/双卡 */
   JBDuoPollCollect();
+  /* 1.0.44#41：poll 可能刚更新 dark/状态快照，用最新快照对所有已挂载 bar 再刷一次，
+   * 保证设置页切「自适应/白/黑」后圆环立即变色，不等下一秒 tick。 */
+  [JBDuoManager.shared refreshAllBars];
  }
- JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d mode=%d hex=%s air=%d",
+ JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d mode=%d air=%d",
   (int)active,(int)JBDuoEnabled,(int)JBEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
   JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoAdaptiveColor,
-  JBDuoColorMode,JBDuoCustomColor,(int)JBDuoAirplane);
+  JBDuoColorMode,(int)JBDuoAirplane);
 }
 
 static void JBInstall(void) {
@@ -3414,24 +3413,11 @@ static BOOL JBKeyPresent(const char *key) {
  if(value){CFRelease(value);return YES;}
  return NO;
 }
-/* 1.0.43#38：读字符串偏好（DuoCustomColor hex），缺失/类型不符时用 fallback。 */
-static void JBStringPref(const char *key,char *out,size_t outSize,const char *fallback) {
- if(!out || outSize==0) return;
- if(fallback){ strncpy(out,fallback,outSize-1); out[outSize-1]=0; } else out[0]=0;
- CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr(key),JBDomain);
- if(value && CFGetTypeID(value)==CFStringGetTypeID()) {
-  char buf[32]={0};
-  if(CFStringGetCString((CFStringRef)value,buf,sizeof(buf),kCFStringEncodingUTF8) && buf[0]) {
-   strncpy(out,buf,outSize-1); out[outSize-1]=0;
-  }
- }
- if(value) CFRelease(value);
-}
 static void JBReload(void) {
  JBKeysInit();JBDomainInit();
  /* 1.0.44：每次收到 changed 通知重载前，强制从 cfprefsd/磁盘同步本域。
-  * 否则 SB 进程内 CFPreferences 可能返回旧缓存（设置页取色器/步进器刚写入的
-  * DuoCustomColor/DuoColorMode/DuoScale 读不到，表现为颜色不变、尺寸停在旧值）。
+  * 否则 SB 进程内 CFPreferences 可能返回旧缓存（设置页颜色段/步进器刚写入的
+  * DuoColorMode/DuoScale 读不到，表现为颜色不变、尺寸停在旧值）。
   * 与 Prefs 侧 JBBridgeSync 同一跨进程缓存问题。 */
  if(JBDomain) CFPreferencesAppSynchronize(JBDomain);
  CFPropertyListRef value=CFPreferencesCopyAppValue(JBCFStr("Enabled"),JBDomain);
@@ -3565,13 +3551,13 @@ static void JBReload(void) {
  JBDuoStateColor=JBBoolPref("DuoStateColor",NO);
  JBDuoNetType=JBBoolPref("DuoNetType",NO);
  JBDuoAdaptiveColor=JBBoolPref("DuoAdaptiveColor",YES);
- /* 1.0.43#38 颜色四段：DuoColorMode 存在则用它；否则从旧 DuoAdaptiveColor 迁移
-  * （旧开关开=自适应 0；关=固定黑 2，保持 #37 之前的固定近黑行为）。 */
+ /* 颜色三段（自适应 0 / 白 1 / 黑 2）：DuoColorMode 存在则用它；否则从旧
+  * DuoAdaptiveColor 迁移（旧开关开=自适应 0；关=固定黑 2）。旧版「自定义」值 3
+  * 已下线，统一归并到 0 自适应，避免读到悬空模式。 */
  int cm=JBIntPref("DuoColorMode",-1);
  if(cm<0) cm=JBDuoAdaptiveColor?0:2;
- if(cm<0) cm=0; if(cm>3) cm=3;
+ if(cm<0) cm=0; if(cm>2) cm=0;
  JBDuoColorMode=cm;
- JBStringPref("DuoCustomColor",JBDuoCustomColor,sizeof(JBDuoCustomColor),"#FFFFFF");
  JBDuoAirplane=JBBoolPref("DuoAirplane",YES);
  JBDuoApplyPrefs();
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d waterfill=%d gloss=%d spinwhen=%d spinsec=%.2f spinaxis=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
@@ -3701,12 +3687,17 @@ static void JBPreferencesChanged(CFNotificationCenterRef center,void *observer,C
  * launchd/backboardd 会自动拉起 SpringBoard（等同 respring）。 */
 static void JBRespringDo(void *context) {
  (void)context;
+ /* 1.0.44#41：SBSRelaunchSpringBoard 存在就先调（多数机型会同步触发重启、不返回）；
+  * 但不能因它返回就跳过硬兜底——部分 iOS 版本该符号在 SB 进程内仅发异步请求甚至 no-op，
+  * 会表现为「点了注销没反应」。因此无论 SBS 是否返回，最后都 SIGKILL 自身，
+  * launchd/backboardd 会自动拉起 SpringBoard（等同 respring）；若 SBS 已在重启，
+  * 本进程通常已退出，下面的 kill 不会产生额外影响。 */
  void *h=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
                 RTLD_NOW|RTLD_GLOBAL);
  if(h){
   typedef void (*JBSVoidFn)(void);
   JBSVoidFn fn=(JBSVoidFn)dlsym(h,"SBSRelaunchSpringBoard");
-  if(fn){ JBLog("duo respring note -> SBSRelaunchSpringBoard"); fn(); return; }
+  if(fn){ JBLog("duo respring note -> SBSRelaunchSpringBoard"); fn(); }
  }
  JBLog("duo respring note -> kill self SIGKILL");
  kill(getpid(),SIGKILL);

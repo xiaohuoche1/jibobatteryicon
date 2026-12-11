@@ -39,6 +39,10 @@ void JBDuoPollCollect(void);
 /* 偏好变化（JBReload）：更新绘制偏好，并立即重绘一次。 */
 - (void)applyPrefs:(const JBDuoPrefs *)pf;
 
+/* 用当前全局状态快照对所有已挂载且启用的 bar 立即重绘一次（不等 1s tick）。
+ * 用于切颜色模式 / 自适应背景深浅变化后即时刷新。 */
+- (void)refreshAllBars;
+
 /* 电池视图 layout 时调用：以 anchor 为锚点查找容器、定位、隐藏 glyph、重绘。
  * 内部幂等，可在每次电池 layoutSubviews 重复调用。 */
 - (void)attachWithAnchor:(UIView *)anchor;
