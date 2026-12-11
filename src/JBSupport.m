@@ -298,8 +298,8 @@ static int JBSRespringSpawn(const char *path,char *const argv[]) {
 /* 1.0.43#42：旧实现只靠外部 sbreload/killall，rootless/隐根若未装这些命令行工具，
  * posix_spawn 直接 ENOENT，按钮点了无反应（真机反馈"注销按钮不生效"）。
  * 新增不依赖外部二进制的通路：SpringBoardServices 私有 SBSRelaunchSpringBoard、
- * UIApplication _relaunchSpringBoard；并先 endEditing 提交 PSEditTextCell 文本
- * （自定义 hex 未收键盘时不会写盘，导致选了自定义色仍读到默认白）。 */
+ * UIApplication _relaunchSpringBoard；并先 endEditing 收起可能残留的键盘、促发偏好写盘。
+ * 1.0.44#41 起 Duo 自定义 hex 输入已移除，endEditing 作为通用收键盘步骤保留。 */
 static void JBSEndEditing(void) {
  Class appCls=objc_getClass("UIApplication");
  if(!appCls) return;
@@ -493,22 +493,22 @@ void JBSEnsureFiltered(void *controllerPtr) {
  int page=JBSCurrentPage;
  SEL pk=sel_registerName("propertyForKey:");
  BOOL mismatch=NO;
- int pc[5]={0,0,0,0,0};
+ int pc[6]={0,0,0,0,0,0};
  for(id spec in cur) {
   if(![spec respondsToSelector:pk]) continue;
   id v=((id(*)(id,SEL,id))objc_msgSend)(spec,pk,[NSString stringWithUTF8String:"jbPage"]);
   if([v isKindOfClass:[NSNumber class]]) {
    int pg=[(NSNumber *)v intValue];
-   if(pg>=0 && pg<5) pc[pg]++;
+   if(pg>=0 && pg<6) pc[pg]++;
    if(pg!=page) mismatch=YES;
   }
  }
  if(!mismatch || JBSEnsureScheduled) return;
  JBSController=controller;
  JBSEnsureScheduled=YES;
- JBSLog("ensure mismatch page=%d cur=%lu cls=%s pages={0:%d,1:%d,2:%d,3:%d,4:%d} -> schedule reapply",
+ JBSLog("ensure mismatch page=%d cur=%lu cls=%s pages={0:%d,1:%d,2:%d,3:%d,4:%d,5:%d} -> schedule reapply",
         page,(unsigned long)cur.count,class_getName(object_getClass(controller)),
-        pc[0],pc[1],pc[2],pc[3],pc[4]);
+        pc[0],pc[1],pc[2],pc[3],pc[4],pc[5]);
  dispatch_async_f(dispatch_get_main_queue(),NULL,JBSEnsureApply);
 }
 static void JBSWillAppear(id self,SEL command,BOOL animated) {

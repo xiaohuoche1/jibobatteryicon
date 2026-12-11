@@ -1711,7 +1711,7 @@ static void JBBuildDuoNumPos(id cell) {
     }
 }
 
-/* ---------------- Duo 颜色模式四选一（自适应 / 白 / 黑 / 自定义） ---------------- */
+/* ---------------- Duo 颜色模式三选一（自适应 / 白 / 黑） ---------------- */
 
 static void JBBuildDuoColorMode(id cell) {
     CGSize size = JBContentSize(cell);
