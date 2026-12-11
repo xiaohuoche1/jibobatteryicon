@@ -67,6 +67,7 @@ typedef struct {
     int stateColor;     /* 1=环/闪电按状态着色（绿/黄/红，默认 0=统一前景色） */
     int netType;        /* 1=无 WiFi 时显示制式（默认 0） */
     int expanded;       /* 预留：强制居中大数字布局（命令行自检器使用）；SB 视图层恒置 0 */
+    int adaptive;       /* 1=跟随状态栏深浅自适应黑白（深底白图标/浅底黑图标，默认 1）；0=固定近黑 */
 } JBDuoPrefs;
 
 /* 全局状态快照（JBTweak 写，绘制读）。 */

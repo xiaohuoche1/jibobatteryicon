@@ -85,6 +85,7 @@ JBDuoPrefs JBDuoDefaultPrefs(void) {
     p.stateColor = 0;            /* 默认统一前景色，不做状态配色 */
     p.netType = 0;               /* 默认不显示制式 */
     p.expanded = 0;
+    p.adaptive = 1;              /* 1.0.43#37 默认跟随系统前景色自适应黑白 */
     return p;
 }
 
@@ -279,7 +280,9 @@ static void duoText(CGContextRef c, const char *utf8,
 /* ---------------- 主绘制（CTM 已进入 1080 坐标、y 向下） ---------------- */
 static void duoDrawContent(CGContextRef c, const JBDuoState *st,
                            const JBDuoPrefs *pf, double s) {
-    DuoCol ink = duoInk(st->dark);
+    /* 1.0.43#37 自适应黑白：adaptive=1 时按采集侧写入的 st->dark 取白/黑；
+     * 关闭时固定近黑（保持原装极简外观，与旧版一致）。 */
+    DuoCol ink = duoInk(pf->adaptive ? st->dark : 0);
     DuoCol active = duoActiveColor(st, pf, ink);
 
     int pct = duoClampI(st->batteryPct, 0, 100);
@@ -418,6 +421,7 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     p.stateColor = p.stateColor ? 1 : 0;
     p.netType    = p.netType ? 1 : 0;
     p.expanded   = p.expanded ? 1 : 0;
+    p.adaptive   = p.adaptive ? 1 : 0;
 
     /* 540 方形窗等比 fit 到 rect 并居中 */
     double s = fmin(rect.size.width / DUO_BOX, rect.size.height / DUO_BOX) * p.scale;

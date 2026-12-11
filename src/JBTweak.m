@@ -51,6 +51,7 @@ static double JBDuoFontScale=1.0;
 static BOOL JBDuoBolt=NO;
 static BOOL JBDuoStateColor=NO;
 static BOOL JBDuoNetType=NO;
+static BOOL JBDuoAdaptiveColor=YES;   /* 1.0.43#37 自适应黑白，默认开：深底白图标/浅底黑图标 */
 /* 前向声明：采集/下发实现位于 JBWifInstall 之后（依赖 JBIsCharging /
  * JBSigReadBars / JBCellReadText 等后定义的 static 函数），但四个 Apply
  * 在更靠前的位置就要调用，故在此先声明。 */
@@ -2966,6 +2967,50 @@ static NSString *JBDuoFindNetTextInBar(UIView *bar) {
  return fallback;
 }
 
+/* 1.0.43#37 自适应黑白：在活跃状态栏子树内读取系统前景色（时间/运营商文字的
+ * textColor，电池/信号 glyph 的 bodyColor/foregroundColor/tintColor），判断当前
+ * 背景深浅。复用 JBIconOutlineForRGB 的中性色判定（充电绿/蓝 tint 等彩色会被
+ * 过滤，避免误判）。返回 Duo 语义：1=深底（Duo 用白），0=浅底（Duo 用黑），
+ * -1=无法判断（调用方保留上次值）。stack 迭代、无 block；Duo 自身 UIImageView
+ * 不响应 textColor/bodyColor 且 tintColor 为 nil，不会污染结果。 */
+static int JBDuoDetectDark(UIView *bar) {
+ if(!bar) return -1;
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
+ int guard=0,bestChoice=-1,bestPri=-1;
+ while(stack.count && guard<2000) {
+  guard++;
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  if(!v) continue;
+  int choice=-1,pri=0;
+  /* 优先级 3：可见文字视图 textColor（时间/运营商，随壁纸黑白，最可靠）。
+   * 必须可见：被 Duo/系统隐藏的旧 label 颜色可能与当前前景不一致，跳过，
+   * 避免遍历先命中隐藏 label 而误判；彩色文字会被 JBOutlineForUIColor 过滤。 */
+  if(!v.hidden && v.alpha>=0.1 && [v respondsToSelector:@selector(textColor)]) {
+   UIColor *tc=((UIColor*(*)(id,SEL))objc_msgSend)(v,@selector(textColor));
+   int ch=JBOutlineForUIColor(tc,v.traitCollection);
+   if(ch>=0){choice=ch;pri=3;}
+  }
+  /* 优先级 2：电池/信号 glyph 私有前景色 bodyColor/foregroundColor */
+  if(choice<0) {
+   for(NSString *name in @[JBStr("bodyColor"),JBStr("foregroundColor")]) {
+    int ch=JBOutlineForUIColor(JBObjectGetter(v,name),v.traitCollection);
+    if(ch>=0){choice=ch;pri=2;break;}
+   }
+  }
+  /* 优先级 1：tintColor（仅中性黑白/灰会被接受，彩色被 JBIconOutlineForRGB 过滤） */
+  if(choice<0) {
+   int ch=JBOutlineForUIColor(v.tintColor,v.traitCollection);
+   if(ch>=0){choice=ch;pri=1;}
+  }
+  if(choice>=0 && pri>bestPri){bestPri=pri;bestChoice=choice;}
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ if(bestChoice<0) return -1;
+ /* JBOutlineForUIColor：1=深色前景（浅底）→ Duo 黑 dark=0；0=浅色前景（深底）→ Duo 白 dark=1 */
+ return bestChoice==0 ? 1 : 0;
+}
+
 /* 读 STStatusBarData 权威模型并写全局快照。成功返回 YES（调用方据此跳过不可靠的
  * host 合并）；无活跃 bar / 无 data 返回 NO，由调用方走 host 兜底。 */
 static BOOL JBDuoCollectFromDataModel(void) {
@@ -3066,6 +3111,7 @@ void JBDuoPollCollect(void) {
  BOOL cLive=NO,cHidden=NO,cGot=NO;
  JBDuoState now;
  static int s_lastWifi=-1,s_lastBars=-1,s_lastDual=-1,s_lastDualSim=-1;
+ static int s_lastDark=-1;
  static char s_lastNet[16]={0};
  if(!JBDuoActive()) return;
 
@@ -3086,6 +3132,20 @@ void JBDuoPollCollect(void) {
  /* 权威数据模型：成功则跳过不可靠的 host 合并，避免隐藏实例 / 自己隐藏自己
   * 导致的 WiFi 反相、5G/WiFi 抖动、双卡 8 点丢失。 */
  BOOL modelOK=JBDuoCollectFromDataModel();
+
+ /* 1.0.43#37 自适应黑白：无论数据模型成功与否，都从活跃状态栏子树读系统前景
+  * 深浅并写回全局 dark（绘制层按 DuoAdaptiveColor 决定是否采用）。仅在结果变化
+  * 时更新快照并打一条日志；bar tick 的 memcmp 检测到 dark 变化即自动重绘。 */
+ {
+  UIView *darkBar=JBDuoFindActiveDataBar();
+  int dc=JBDuoDetectDark(darkBar);
+  if(dc>=0 && dc!=s_lastDark) {
+   JBDuoState ds=JBDuoStateGet();
+   if(ds.dark!=dc) { ds.dark=dc; JBDuoStateUpdate(&ds); }
+   JBLog("duo dark=%d bar=%s",dc,darkBar?object_getClassName(darkBar):"(nil)");
+   s_lastDark=dc;
+  }
+ }
 
  if(!modelOK) {
   /* ---- 兜底：data model 不可用（旧系统 / 字段缺失 / 无活跃 bar）时走 host ---- */
@@ -3188,6 +3248,7 @@ static void JBDuoApplyPrefs(void) {
  pf.bolt=JBDuoBolt?1:0;
  pf.stateColor=JBDuoStateColor?1:0;
  pf.netType=JBDuoNetType?1:0;
+ pf.adaptive=JBDuoAdaptiveColor?1:0;
  BOOL active=JBDuoActive();
  [JBDuoManager.shared applyPrefs:&pf];
  [JBDuoManager.shared setDuoEnabled:active];
@@ -3196,9 +3257,9 @@ static void JBDuoApplyPrefs(void) {
   /* 立即轮询一次，避免等 1 秒定时器才拿到 WiFi/制式/双卡 */
   JBDuoPollCollect();
  }
- JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d",
+ JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d",
   (int)active,(int)JBDuoEnabled,(int)JBEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
-  JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType);
+  JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoAdaptiveColor);
 }
 
 static void JBInstall(void) {
@@ -3420,6 +3481,7 @@ static void JBReload(void) {
  JBDuoBolt=JBBoolPref("DuoBolt",NO);
  JBDuoStateColor=JBBoolPref("DuoStateColor",NO);
  JBDuoNetType=JBBoolPref("DuoNetType",NO);
+ JBDuoAdaptiveColor=JBBoolPref("DuoAdaptiveColor",YES);
  JBDuoApplyPrefs();
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d waterfill=%d gloss=%d spinwhen=%d spinsec=%.2f spinaxis=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}
