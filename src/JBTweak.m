@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <notify.h>
@@ -102,10 +103,12 @@ static CFStringRef JBCFStr(const char *text) {
 
 static CFStringRef JBDomain;
 static CFStringRef JBChanged;
+static CFStringRef JBRespringNote;
 static void JBDomainInit(void) {
  if(JBDomain) return;
  JBDomain=JBCFStr("local.jibo.batteryicon");
  JBChanged=JBCFStr("local.jibo.batteryicon/changed");
+ JBRespringNote=JBCFStr("local.jibo.batteryicon/respring");
 }
 static BOOL JBShouldLog(NSString *key,NSInteger limit) {
  static NSMutableDictionary *counts;
@@ -3687,6 +3690,28 @@ static void JBPreferencesChanged(CFNotificationCenterRef center,void *observer,C
  (void)center;(void)observer;(void)name;(void)object;(void)info;
  dispatch_async_f(dispatch_get_main_queue(),NULL,JBReloadAdapter);
 }
+
+/* 1.0.43#42：设置页「立即注销」经 Darwin 通知让 SpringBoard 侧兜底重启。
+ * SB 进程内重启最可靠：优先私有 SBSRelaunchSpringBoard，不可用则 SIGKILL 自己，
+ * launchd/backboardd 会自动拉起 SpringBoard（等同 respring）。 */
+static void JBRespringDo(void *context) {
+ (void)context;
+ void *h=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+                RTLD_NOW|RTLD_GLOBAL);
+ if(h){
+  typedef void (*JBSVoidFn)(void);
+  JBSVoidFn fn=(JBSVoidFn)dlsym(h,"SBSRelaunchSpringBoard");
+  if(fn){ JBLog("duo respring note -> SBSRelaunchSpringBoard"); fn(); return; }
+ }
+ JBLog("duo respring note -> kill self SIGKILL");
+ kill(getpid(),SIGKILL);
+}
+static void JBRespringNoteCallback(CFNotificationCenterRef center,void *observer,CFStringRef name,const void *object,CFDictionaryRef info) {
+ (void)center;(void)observer;(void)name;(void)object;(void)info;
+ JBLog("duo respring note received");
+ dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),
+                  dispatch_get_main_queue(),NULL,JBRespringDo);
+}
 static void JBLoadMain(void) {
  JBLog("==== load pid=%d",(int)getpid());
  JBKeysInit();JBDomainInit();
@@ -3702,6 +3727,7 @@ static void JBLoadMain(void) {
  CFPropertyListRef diag=CFPreferencesCopyAppValue(JBCFStr("DiagBanner"),JBDomain);
  if(diag) {BOOL on=(CFGetTypeID(diag)==CFBooleanGetTypeID())&&CFBooleanGetValue(diag);CFRelease(diag);if(on) JBRunProbe();}
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,JBPreferencesChanged,JBChanged,NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
+ CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,JBRespringNoteCallback,JBRespringNote,NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
  const double delays[]={1.0,4.0,10.0};
  for(unsigned i=0;i<sizeof(delays)/sizeof(delays[0]);i++)
   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delays[i]*NSEC_PER_SEC)),dispatch_get_main_queue(),NULL,JBInstallAdapter);

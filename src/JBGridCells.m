@@ -2121,6 +2121,15 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "duoColorMode")) {
+        /* 1.0.43#42：点颜色段先收起键盘，让 PSEditTextCell 的 hex 文本结束编辑并写盘，
+         * 否则自定义色停在输入框里、SB 仍读旧 hex（表现为"自定义颜色不生效"）。 */
+        Class jbAppCls = JBC("UIApplication");
+        if (jbAppCls) {
+            id jbApp = ((id (*)(id, SEL))objc_msgSend)(jbAppCls, sel_registerName("sharedApplication"));
+            if (jbApp) ((void (*)(id, SEL, SEL, id, id, id))objc_msgSend)(jbApp,
+                sel_registerName("sendAction:to:from:forEvent:"),
+                sel_registerName("resignFirstResponder"), nil, nil, nil);
+        }
         for (int i = 0; i < 4; i++) {
             if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 4), -4, -8), p)) continue;
             JBBridgeWriteInt("DuoColorMode", i);

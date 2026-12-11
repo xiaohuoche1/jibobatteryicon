@@ -1,6 +1,7 @@
 #import "JBBridge.h"
 #include <stdlib.h>
 #include <spawn.h>
+#include <dlfcn.h>
 
 /* 运行时建自定义格子类（类数据不能落进 arm64e 旧 ABI 镜像，否则 readClass SIGBUS） */
 extern int JBCellsInstall(void);
@@ -32,6 +33,7 @@ static const char JBSLogPath[]="/var/mobile/Library/Logs/JiboBatteryIcon.log";
 static const char JBSQQNote[]="local.jibo.batteryicon/qq";
 static const char JBSSponsorNote[]="local.jibo.batteryicon/sponsor";
 static const char JBSChangedNote[]="local.jibo.batteryicon/changed";
+static const char JBSRespringNote[]="local.jibo.batteryicon/respring";
 static const char JBSDomain[]="local.jibo.batteryicon";
 
 static void JBSLog(const char *format,...) {
@@ -289,23 +291,82 @@ static int JBSRespringSpawn(const char *path,char *const argv[]) {
  return rc;
 }
 
-static void JBSDuoRespringAction(id target,SEL command,id sender) {
- (void)target;(void)command;(void)sender;
- JBSLog("duo respring requested");
+/* 1.0.43#42：旧实现只靠外部 sbreload/killall，rootless/隐根若未装这些命令行工具，
+ * posix_spawn 直接 ENOENT，按钮点了无反应（真机反馈"注销按钮不生效"）。
+ * 新增不依赖外部二进制的通路：SpringBoardServices 私有 SBSRelaunchSpringBoard、
+ * UIApplication _relaunchSpringBoard；并先 endEditing 提交 PSEditTextCell 文本
+ * （自定义 hex 未收键盘时不会写盘，导致选了自定义色仍读到默认白）。 */
+static void JBSEndEditing(void) {
+ Class appCls=objc_getClass("UIApplication");
+ if(!appCls) return;
+ id app=((id(*)(id,SEL))objc_msgSend)(appCls,sel_registerName("sharedApplication"));
+ if(!app) return;
+ SEL send=sel_registerName("sendAction:to:from:forEvent:");
+ if(!((BOOL(*)(id,SEL,SEL))objc_msgSend)(app,sel_registerName("respondsToSelector:"),send)) return;
+ ((void(*)(id,SEL,SEL,id,id,id))objc_msgSend)(app,send,
+   sel_registerName("resignFirstResponder"),nil,nil,nil);
+}
+
+static int JBSRelaunchViaSBS(void) {
+ void *h=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+                RTLD_NOW|RTLD_GLOBAL);
+ if(!h) h=dlopen("SpringBoardServices",RTLD_NOW|RTLD_GLOBAL);
+ if(!h){
+  const char *err=dlerror();
+  JBSLog("duo respring sbs dlopen failed: %s",err?err:"?");
+  return -1;
+ }
+ typedef void (*JBSVoidFn)(void);
+ JBSVoidFn fn=(JBSVoidFn)dlsym(h,"SBSRelaunchSpringBoard");
+ if(!fn){ JBSLog("duo respring sbs symbol missing"); return -2; }
+ fn();
+ JBSLog("duo respring via SBSRelaunchSpringBoard");
+ return 0;
+}
+
+static int JBSRelaunchViaUIApp(void) {
+ Class appCls=objc_getClass("UIApplication");
+ if(!appCls) return -1;
+ id app=((id(*)(id,SEL))objc_msgSend)(appCls,sel_registerName("sharedApplication"));
+ if(!app) return -2;
+ SEL rel=sel_registerName("_relaunchSpringBoard");
+ if(!((BOOL(*)(id,SEL,SEL))objc_msgSend)(app,sel_registerName("respondsToSelector:"),rel)) return -3;
+ ((void(*)(id,SEL))objc_msgSend)(app,rel);
+ JBSLog("duo respring via UIApplication _relaunchSpringBoard");
+ return 0;
+}
+
+/* 延迟 0.4s 执行：给 endEditing 触发的偏好写盘 + Darwin 通知留时间 */
+static void JBSRespringDo(void *context) {
+ (void)context;
+ if(JBSRelaunchViaSBS()==0) return;
+ if(JBSRelaunchViaUIApp()==0) return;
  int ok=0;
- static const char *sbreloadPaths[]={"/var/jb/usr/bin/sbreload","/usr/bin/sbreload",NULL};
+ static const char *sbreloadPaths[]={"/var/jb/usr/bin/sbreload","/usr/bin/sbreload",
+                                     "/var/jb/usr/local/bin/sbreload",NULL};
  char *sbreloadArgv[]={(char*)"sbreload",NULL};
  for(int i=0;sbreloadPaths[i];i++){
   if(JBSRespringSpawn(sbreloadPaths[i],sbreloadArgv)==0){ok=1;break;}
  }
  if(!ok){
-  static const char *killallPaths[]={"/var/jb/usr/bin/killall","/usr/bin/killall",NULL};
+  static const char *killallPaths[]={"/var/jb/usr/bin/killall","/usr/bin/killall",
+                                    "/var/jb/usr/local/bin/killall",NULL};
   char *killallArgv[]={(char*)"killall",(char*)"-9",(char*)"SpringBoard",NULL};
   for(int i=0;killallPaths[i];i++){
    if(JBSRespringSpawn(killallPaths[i],killallArgv)==0){ok=1;break;}
   }
  }
- JBSLog("duo respring spawned=%d",ok);
+ JBSLog("duo respring spawn fallback ok=%d",ok);
+}
+
+static void JBSDuoRespringAction(id target,SEL command,id sender) {
+ (void)target;(void)command;(void)sender;
+ JBSLog("duo respring requested");
+ JBSEndEditing();
+ /* 通知 SpringBoard 侧兜底重启（SB 进程内重启最可靠，见 JBTweak.m 注册） */
+ notify_post(JBSRespringNote);
+ dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.4*NSEC_PER_SEC)),
+                  dispatch_get_main_queue(),NULL,JBSRespringDo);
 }
 
 /* 选项子页（PSListItemsController）写完值不一定发通知，这里在「我们自己的页面」
