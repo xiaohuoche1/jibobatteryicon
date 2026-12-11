@@ -288,39 +288,48 @@ static BOOL JBScalarGetter(id object,SEL sel,long long *value) {
 }
 /* 1.0.43#38 稳定性：SpringBoard 内不要用 UIDevice.batteryMonitoringEnabled
  * （竞品 DuoBar 实测会 re-enter SBBacklightController 引发间歇注销），改用
- * IOKit 电源源纯 C 读取。GHA Xcode 完整 SDK 有 IOPowerSources.h；本地 theos
- * 精简 SDK 缺 ps/ 头时用手动 extern 声明，符号由 -framework IOKit 提供。 */
-#if __has_include(<IOKit/ps/IOPowerSources.h>)
-#import <IOKit/ps/IOPowerSources.h>
-#else
+ * IOKit 电源源纯 C 读取。IOPSCopyPowerSourcesInfo / IOPSCopyPowerSourcesList /
+ * IOPSGetPowerSourceDescription 三个函数由 -framework IOKit 导出（GHA 链接已
+ * 验证可解析）；但 iOS IOKit 存根不导出 kIOPS 系列全局 CFString 常量——
+ * iPhoneOS18.5.sdk 把它们声明为 extern 变量，链接期报 undefined symbol。
+ * 因此这里不引用这些标识符，改用 Apple IOPSKeys.h 的公开稳定键名在运行时
+ * 构造 CFString（字典按字符串内容匹配，不要求常量指针相同）：
+ *   kIOPSIsChargingKey        = "Is Charging"
+ *   kIOPSPowerSourceStateKey  = "Power Source State"
+ *   kIOPSACPowerValue         = "AC Power"
+ * 另：SB 注入侧不使用 CFSTR 或 Objective-C 字符串字面量，统一用
+ * CFStringCreateWithCString 运行时构造。 */
 extern CFTypeRef IOPSCopyPowerSourcesInfo(void);
 extern CFArrayRef IOPSCopyPowerSourcesList(CFTypeRef blob);
 extern CFDictionaryRef IOPSGetPowerSourceDescription(CFTypeRef blob, CFTypeRef source);
-extern const CFStringRef kIOPSIsChargingKey;
-extern const CFStringRef kIOPSPowerSourceStateKey;
-extern const CFStringRef kIOPSACPowerValue;
-#endif
 
 /* IOKit 电源源：充电中或接 AC 电源即视为充电（纯 C，SB 安全）。 */
 static BOOL JBIOIsCharging(void) {
- CFTypeRef blob=IOPSCopyPowerSourcesInfo();
- if(!blob) return NO;
+ CFStringRef kCharging=CFStringCreateWithCString(NULL,"Is Charging",kCFStringEncodingUTF8);
+ CFStringRef kState=CFStringCreateWithCString(NULL,"Power Source State",kCFStringEncodingUTF8);
+ CFStringRef kAC=CFStringCreateWithCString(NULL,"AC Power",kCFStringEncodingUTF8);
  BOOL charging=NO;
- CFArrayRef list=IOPSCopyPowerSourcesList(blob);
- if(list) {
-  CFIndex n=CFArrayGetCount(list);
-  for(CFIndex i=0;i<n;i++) {
-   CFDictionaryRef d=IOPSGetPowerSourceDescription(blob,CFArrayGetValueAtIndex(list,i));
-   if(!d) continue;
-   CFBooleanRef chg=(CFBooleanRef)CFDictionaryGetValue(d,kIOPSIsChargingKey);
-   if(chg && CFBooleanGetValue(chg)) charging=YES;
-   CFStringRef state=(CFStringRef)CFDictionaryGetValue(d,kIOPSPowerSourceStateKey);
-   if(state && CFEqual(state,kIOPSACPowerValue)) charging=YES;
-   break; /* 只取第一个电源源（电池），与竞品 DuoBar 一致 */
+ CFTypeRef blob=IOPSCopyPowerSourcesInfo();
+ if(blob) {
+  CFArrayRef list=IOPSCopyPowerSourcesList(blob);
+  if(list) {
+   CFIndex n=CFArrayGetCount(list);
+   for(CFIndex i=0;i<n;i++) {
+    CFDictionaryRef d=IOPSGetPowerSourceDescription(blob,CFArrayGetValueAtIndex(list,i));
+    if(!d) continue;
+    CFBooleanRef chg=(CFBooleanRef)CFDictionaryGetValue(d,kCharging);
+    if(chg && CFBooleanGetValue(chg)) charging=YES;
+    CFStringRef state=(CFStringRef)CFDictionaryGetValue(d,kState);
+    if(state && CFEqual(state,kAC)) charging=YES;
+    break; /* 只取第一个电源源（电池），与竞品 DuoBar 一致 */
+   }
+   CFRelease(list);
   }
-  CFRelease(list);
+  CFRelease(blob);
  }
- CFRelease(blob);
+ if(kCharging) CFRelease(kCharging);
+ if(kState) CFRelease(kState);
+ if(kAC) CFRelease(kAC);
  return charging;
 }
 
