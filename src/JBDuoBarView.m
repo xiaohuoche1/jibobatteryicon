@@ -61,13 +61,19 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
            (strstr(name, "WiFi") != NULL) ||
            (strstr(name, "Cellular") != NULL) ||
            (strstr(name, "Signal") != NULL) ||
-           (strstr(name, "AirplaneMode") != NULL);
+           (strstr(name, "Airplane") != NULL); /* 覆盖 AirplaneMode/AirplaneView 等飞行 glyph */
 }
 
 /* ------------------------------------------------------------------ */
 /* 单个状态栏容器上的 Duo 聚合视图                                      */
 /* ------------------------------------------------------------------ */
-@interface JBDuoBarView : NSObject
+@interface JBDuoBarView : NSObject {
+@private
+    /* 1.0.43#39 attach 诊断：最近一次 walk 命中的原生 glyph 数与类名摘要 */
+    NSUInteger _glyphHitCount;
+    char _glyphNames[640];
+    size_t _glyphNamesLen;
+}
 
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, weak) UIView *container;
@@ -113,13 +119,31 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 /* 从 anchor 沿 superview 链找最近的含 "StatusBar" 的容器（通常是
  * STUIStatusBarForegroundView / _UIStatusBar 等直接承载 glyph 的视图）。 */
 - (UIView *)findStatusBarContainer:(UIView *)anchor {
+    if (!anchor) return nil;
+    /* 1.0.43#39 真机修复（15pm iOS17.1 ST 体系，现象：开 Duo 后原生信号/WiFi/电池
+     * 不消失、与圆环重复，圆环偏右套在电池上）：anchor 本身常是
+     * STUIStatusBarStaticBatteryView / STUIStatusBarBatteryView /
+     * STUIStatusBarWifiSignalView / STUIStatusBarCellularSignalView 等 glyph，
+     * 类名前缀就含 "STUIStatusBar"；旧实现“从 anchor 起第一个类名含 StatusBar
+     * 即返回”会把 glyph 自身误当成状态栏容器，导致 imageView 被加进电池视图内部、
+     * walk 只遍历电池子树（信号/WiFi 原生图标隐藏不到）、unionFrame 只剩电池框
+     * （圆环中心偏到电池上）。改为：优先取沿 superview 链最近的、响应 currentData
+     * 的状态栏根（STUIStatusBar，与 JBTweak.m JBDuoDataBarOf 同判据，其下承载全部
+     * glyph）；找不到则取链上最顶层的 StatusBar 祖先（兼容旧 _UIStatusBar /
+     * UIStatusBar 体系），而不是第一个命中的 glyph。 */
+    UIView *dataBar = nil;
+    UIView *topBar = nil;
     UIView *v = anchor;
-    while (v) {
+    for (int i = 0; v && i < 24; i++, v = v.superview) {
         const char *name = class_getName(v.class);
-        if (name && strstr(name, "StatusBar")) return v;
-        v = v.superview;
+        if (name && strstr(name, "StatusBar")) {
+            topBar = v; /* 持续覆盖，保留最顶层（状态栏根/其外层容器） */
+            if (!dataBar && [v respondsToSelector:JBDSel("currentData")]) {
+                dataBar = v; /* 最近的 currentData 响应者，通常即 STUIStatusBar */
+            }
+        }
     }
-    return nil;
+    return dataBar ? dataBar : topBar;
 }
 
 /* 递归遍历 container 子树：收集所有 glyph 在 container 坐标系的联合 frame，
@@ -128,6 +152,22 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     if (!root) return;
     for (UIView *sub in root.subviews) {
         if (JBDuoIsGlyphClass(sub.class)) {
+            /* 1.0.43#39 诊断：累计命中数与类名摘要（attach 时打一条） */
+            self->_glyphHitCount++;
+            const char *cn = class_getName(sub.class);
+            if (cn && self->_glyphNamesLen < sizeof(self->_glyphNames) - 1) {
+                size_t cap = sizeof(self->_glyphNames);
+                int n = snprintf(self->_glyphNames + self->_glyphNamesLen,
+                                 cap - self->_glyphNamesLen,
+                                 "%s%s", self->_glyphNamesLen ? "," : "", cn);
+                if (n > 0) {
+                    size_t add = (size_t)n;
+                    size_t room = cap - 1 - self->_glyphNamesLen;
+                    if (add > room) add = room;
+                    self->_glyphNamesLen += add;
+                    self->_glyphNames[self->_glyphNamesLen] = '\0';
+                }
+            }
             CGRect frame = [container convertRect:sub.bounds fromView:sub];
             if (CGRectIsNull(self.unionFrame)) self.unionFrame = frame;
             else self.unionFrame = CGRectUnion(self.unionFrame, frame);
@@ -213,7 +253,27 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     }
     [self.container bringSubviewToFront:self.imageView];
     self.unionFrame = CGRectNull;
+    self->_glyphHitCount = 0;
+    self->_glyphNames[0] = '\0';
+    self->_glyphNamesLen = 0;
     [self walkGlyphsIn:self.container container:self.container hide:YES];
+    /* 1.0.43#39 诊断：确认容器已升到状态栏根、walk 命中并隐藏了哪些原生 glyph。
+     * 仅 attach（首次/重挂载）打一条；tick 周期 walk 不打，避免每秒刷屏。 */
+    char frameBuf[96];
+    if (CGRectIsNull(self.unionFrame)) {
+        snprintf(frameBuf, sizeof(frameBuf), "null");
+    } else {
+        snprintf(frameBuf, sizeof(frameBuf), "(%.1f,%.1f,%.1f,%.1f)",
+                 self.unionFrame.origin.x, self.unionFrame.origin.y,
+                 self.unionFrame.size.width, self.unionFrame.size.height);
+    }
+    JBDuoLog("duo attach anchor=%s container=%s win=%d glyphs=%lu names=[%s] frame=%s",
+             self.anchor ? class_getName(self.anchor.class) : "(nil)",
+             class_getName(self.container.class),
+             self.container.window ? 1 : 0,
+             (unsigned long)self->_glyphHitCount,
+             self->_glyphNames,
+             frameBuf);
     [self layoutImage];
     [self refreshImage];
 }
@@ -271,6 +331,9 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
      * （旋转 / 控制中心 / App 切换导致的布局变化）。状态栏子树很小，每秒一次。 */
     if (self.container) {
         self.unionFrame = CGRectNull;
+        self->_glyphHitCount = 0;
+        self->_glyphNamesLen = 0;
+        self->_glyphNames[0] = '\0';
         [self walkGlyphsIn:self.container container:self.container hide:YES];
         [self layoutImage];
         [self.container bringSubviewToFront:self.imageView];
@@ -316,13 +379,31 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 }
 
 - (UIView *)findStatusBarContainer:(UIView *)anchor {
+    if (!anchor) return nil;
+    /* 1.0.43#39 真机修复（15pm iOS17.1 ST 体系，现象：开 Duo 后原生信号/WiFi/电池
+     * 不消失、与圆环重复，圆环偏右套在电池上）：anchor 本身常是
+     * STUIStatusBarStaticBatteryView / STUIStatusBarBatteryView /
+     * STUIStatusBarWifiSignalView / STUIStatusBarCellularSignalView 等 glyph，
+     * 类名前缀就含 "STUIStatusBar"；旧实现“从 anchor 起第一个类名含 StatusBar
+     * 即返回”会把 glyph 自身误当成状态栏容器，导致 imageView 被加进电池视图内部、
+     * walk 只遍历电池子树（信号/WiFi 原生图标隐藏不到）、unionFrame 只剩电池框
+     * （圆环中心偏到电池上）。改为：优先取沿 superview 链最近的、响应 currentData
+     * 的状态栏根（STUIStatusBar，与 JBTweak.m JBDuoDataBarOf 同判据，其下承载全部
+     * glyph）；找不到则取链上最顶层的 StatusBar 祖先（兼容旧 _UIStatusBar /
+     * UIStatusBar 体系），而不是第一个命中的 glyph。 */
+    UIView *dataBar = nil;
+    UIView *topBar = nil;
     UIView *v = anchor;
-    while (v) {
+    for (int i = 0; v && i < 24; i++, v = v.superview) {
         const char *name = class_getName(v.class);
-        if (name && strstr(name, "StatusBar")) return v;
-        v = v.superview;
+        if (name && strstr(name, "StatusBar")) {
+            topBar = v; /* 持续覆盖，保留最顶层（状态栏根/其外层容器） */
+            if (!dataBar && [v respondsToSelector:JBDSel("currentData")]) {
+                dataBar = v; /* 最近的 currentData 响应者，通常即 STUIStatusBar */
+            }
+        }
     }
-    return nil;
+    return dataBar ? dataBar : topBar;
 }
 
 - (void)ensureTimer {
