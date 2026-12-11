@@ -1698,14 +1698,15 @@ static void JBBuildDuoColorMode(id cell) {
     CGSize size = JBContentSize(cell);
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
-    const int count = 4;
-    /* 与 SB 侧一致的迁移：DuoColorMode 缺省(-1)时从旧 DuoAdaptiveColor 推断 */
+    const int count = 3;
+    /* 与 SB 侧一致的迁移：DuoColorMode 缺省(-1)时从旧 DuoAdaptiveColor 推断；
+     * 旧版「自定义」值 3 已下线，归并到 0 自适应。 */
     int current = JBBridgeReadInt("DuoColorMode", -1);
     if (current < 0) current = JBBridgeReadInt("DuoAdaptiveColor", 1) ? 0 : 2;
     if (current < 0) current = 0;
-    if (current > count - 1) current = count - 1;
+    if (current > count - 1) current = 0;
     UIColor *blue = JBAccentBlue();
-    const char *names[4] = {"自适应", "白色", "黑色", "自定义"};
+    const char *names[3] = {"自适应", "白色", "黑色"};
     for (int i = 0; i < count; i++) {
         CGRect frame = JBPillRect(size, i, count);
         BOOL on = (i == current);
@@ -1787,10 +1788,29 @@ static void JBDuoAddThumb(id card, double scale, CGFloat cx, CGFloat y, CGFloat 
     }
 }
 
+/* Duo 预览卡 cell 弱表：颜色段切换后重建预览，实现设置页即时联动 */
+static NSHashTable *JBDuoPreviewCellTable(void) {
+    static NSHashTable *table = nil;
+    if (!table) {
+        id t = JBSend0((id)JBC("NSHashTable"), "weakObjectsHashTable");
+        if (t) {
+            JBSend0(t, "retain");   /* MRC 下静态单例持有一次，进程生命周期不释放 */
+            table = (NSHashTable *)t;
+        }
+    }
+    return table;
+}
+
+static void JBDuoPreviewCellRegister(id cell) {
+    if (!cell) return;
+    JBSendV1(JBDuoPreviewCellTable(), "addObject:", cell);
+}
+
 static void JBBuildDuoPreview(id cell) {
     CGSize size = JBContentSize(cell);
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
+    JBDuoPreviewCellRegister(cell);
 
     CGFloat pad = 14.0;
     CGRect box = CGRectMake(pad, 10.0, size.width - pad * 2.0, size.height - 20.0);
@@ -1813,9 +1833,7 @@ static void JBBuildDuoPreview(id cell) {
     int mode = JBBridgeReadInt("DuoColorMode", -1);
     if (mode < 0) mode = JBBridgeReadInt("DuoAdaptiveColor", 1) ? 0 : 2;
     if (mode < 0) mode = 0;
-    if (mode > 3) mode = 3;
-    char hex[24];
-    JBBridgeReadString("DuoCustomColor", hex, sizeof(hex), "#FFFFFF");
+    if (mode > 2) mode = 0;
 
     /* 主预览状态优先级：飞行模式 > 无 WiFi 显制式 > 常规 WiFi；开闪电则模拟充电 */
     JBDuoState st;
@@ -1848,25 +1866,15 @@ static void JBBuildDuoPreview(id cell) {
     pf.airplane = airOn;
     pf.colorMode = mode;
     pf.adaptive = (mode == 0) ? 1 : 0;
-    double rgb[3];
-    if (JBDuoParseHex(hex, rgb)) {
-        pf.customR = rgb[0]; pf.customG = rgb[1]; pf.customB = rgb[2];
-    }
     /* 预览固定默认 scale/offset/center：整体大小与位置在真机状态栏微调 */
 
-    /* 主图衬底：固定白图标用深底、固定黑/自适应（浅底示例）用浅底；
-     * 自定义色按亮度选衬底，保证任何颜色下图标都清晰。 */
+    /* 主图衬底：固定白图标用深底、固定黑/自适应（浅底示例）用浅底。 */
     CGFloat mainBox = 128.0;
     CGFloat mainY = 4.0;
     id mainBg = JBViewNew("UIView",
                            CGRectMake((box.size.width - mainBox) * 0.5, mainY, mainBox, mainBox));
     if (mainBg) {
-        int darkBg = 0;
-        if (mode == 1) darkBg = 1;
-        else if (mode == 3) {
-            double lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
-            darkBg = (lum > 0.55) ? 1 : 0;
-        }
+        int darkBg = (mode == 1) ? 1 : 0;
         JBSendV1(mainBg, "setBackgroundColor:",
                  darkBg ? JBColorWhite(0.13, 1.0) : JBColorWhite(0.955, 1.0));
         JBSendD(JBSend0(mainBg, "layer"), "setCornerRadius:", 16.0);
@@ -1913,6 +1921,7 @@ static void JBBuildDuoPreview(id cell) {
 }
 
 static void JBRebuild(id cell);
+static void JBRebuildDuoPreview(void);
 static void JBRebuildAllSignalCells(void);
 static void JBRebuildAllCellularCells(void);
 static void JBRebuildAllWifiCells(void);
@@ -2121,21 +2130,13 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "duoColorMode")) {
-        /* 1.0.43#42：点颜色段先收起键盘，让 PSEditTextCell 的 hex 文本结束编辑并写盘，
-         * 否则自定义色停在输入框里、SB 仍读旧 hex（表现为"自定义颜色不生效"）。 */
-        Class jbAppCls = JBC("UIApplication");
-        if (jbAppCls) {
-            id jbApp = ((id (*)(id, SEL))objc_msgSend)(jbAppCls, sel_registerName("sharedApplication"));
-            if (jbApp) ((void (*)(id, SEL, SEL, id, id, id))objc_msgSend)(jbApp,
-                sel_registerName("sendAction:to:from:forEvent:"),
-                sel_registerName("resignFirstResponder"), nil, nil, nil);
-        }
-        for (int i = 0; i < 4; i++) {
-            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 4), -4, -8), p)) continue;
+        for (int i = 0; i < 3; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 3), -4, -8), p)) continue;
             JBBridgeWriteInt("DuoColorMode", i);
             JBBridgeLog("duo colormode -> %d", i);
             JBBridgeCommit();
             JBRebuild(cell);
+            JBRebuildDuoPreview();
             return;
         }
         return;
@@ -2252,6 +2253,19 @@ static void JBRebuildAllCellularCells(void) {
 /* 重建已注册的主题 wifi cell（选 WiFi 主题后刷新蓝勾与缩略图） */
 static void JBRebuildAllWifiCells(void) {
     id table = JBWifiCellTable();
+    if (!table) return;
+    id arr = JBSend0(table, "allObjects");
+    if (!arr) return;
+    NSUInteger n = ((NSUInteger (*)(id, SEL))objc_msgSend)(arr, sel_registerName("count"));
+    for (NSUInteger i = 0; i < n; i++) {
+        id cell = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(arr, sel_registerName("objectAtIndex:"), i);
+        if (cell) JBRebuild(cell);
+    }
+}
+
+/* 重建已注册的 Duo 预览卡 cell（颜色段切换后即时刷新预览，不等整表 reloadData） */
+static void JBRebuildDuoPreview(void) {
+    id table = JBDuoPreviewCellTable();
     if (!table) return;
     id arr = JBSend0(table, "allObjects");
     if (!arr) return;

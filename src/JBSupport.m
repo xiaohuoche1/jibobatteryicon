@@ -242,21 +242,6 @@ static void JBSWriteBool(const char *key,int value) {
  JBSLog("write %s=%s",key,value?"true":"false");
 }
 
-/* 1.0.43#38：写字符串偏好（DuoCustomColor hex）。 */
-static void JBSWriteString(const char *key,const char *value) {
- CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8);
- CFStringRef domain=CFStringCreateWithCString(NULL,JBSDomain,kCFStringEncodingUTF8);
- CFStringRef v=CFStringCreateWithCString(NULL,value?value:"",kCFStringEncodingUTF8);
- if(k && domain && v) {
-  CFPreferencesSetAppValue(k,v,domain);
-  CFPreferencesAppSynchronize(domain);
- }
- if(v) CFRelease(v);
- if(k) CFRelease(k);
- if(domain) CFRelease(domain);
- JBSLog("write %s=%s",key,value?value:"");
-}
-
 /* 1.0.43#38：Duo 分组「恢复默认」——只重置 Duo 外观/增强/位置/颜色，保留 DuoEnabled
  * 总开关（与主页「恢复默认外观与位置」不碰总开关的策略一致）。 */
 static void JBSDuoResetAction(id target,SEL command,id sender) {
@@ -273,7 +258,6 @@ static void JBSDuoResetAction(id target,SEL command,id sender) {
  JBSWriteBool("DuoNetType",0);
  JBSWriteBool("DuoAirplane",1);
  JBSWriteInt("DuoColorMode",0);
- JBSWriteString("DuoCustomColor","#FFFFFF");
  JBSWriteBool("DuoAdaptiveColor",1);
  notify_post(JBSChangedNote);
  JBSLog("duo reset to defaults");
@@ -703,8 +687,7 @@ double JBBridgeReadNumber(const char *key, double fallback) {
  return JBSReadNumber(key,fallback);
 }
 
-/* 读字符串偏好（DuoCustomColor hex）。调用方提供 out 缓冲，无堆分配；
- * 缺失/类型不符时先填 fallback。 */
+/* 读字符串偏好。调用方提供 out 缓冲，无堆分配；缺失/类型不符时先填 fallback。 */
 void JBBridgeReadString(const char *key,char *out,size_t outSize,const char *fallback) {
  if(!out || outSize==0) return;
  out[0]='\0';
