@@ -24,6 +24,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
+        # 2026-12-11：brew 自动 update 偶发卡 git fetch/索引（#34 曾卡约16分钟、
+        # #36 卡 9 分钟+ 仍未进入编译），跳过 auto-update/cleanup/analytics，只装 bottle。
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
         run: brew install ldid dpkg
 
       - name: 编译 rootless + roothide 双引擎包
