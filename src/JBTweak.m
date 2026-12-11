@@ -3685,12 +3685,16 @@ static void JBPreferencesChanged(CFNotificationCenterRef center,void *observer,C
  * launchd/backboardd 会自动拉起 SpringBoard（等同 respring）。 */
 static void JBRespringDo(void *context) {
  (void)context;
+ /* SBSRelaunchSpringBoard 存在就先调（多数机型会同步触发重启、不返回）；但不能因它
+  * 返回就跳过硬兜底——部分 iOS 版本该符号在 SB 进程内仅发异步请求甚至 no-op，会表现为
+  * 「点了注销没反应」。无论 SBS 是否返回，最后都 SIGKILL 自身，launchd/backboardd 会
+  * 自动拉起 SpringBoard（等同 respring）；若 SBS 已在重启，本进程通常已退出，kill 无额外影响。 */
  void *h=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
                 RTLD_NOW|RTLD_GLOBAL);
  if(h){
   typedef void (*JBSVoidFn)(void);
   JBSVoidFn fn=(JBSVoidFn)dlsym(h,"SBSRelaunchSpringBoard");
-  if(fn){ JBLog("duo respring note -> SBSRelaunchSpringBoard"); fn(); return; }
+  if(fn){ JBLog("duo respring note -> SBSRelaunchSpringBoard"); fn(); }
  }
  JBLog("duo respring note -> kill self SIGKILL");
  kill(getpid(),SIGKILL);

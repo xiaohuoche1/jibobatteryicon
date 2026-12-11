@@ -323,8 +323,11 @@ static int JBSRelaunchViaUIApp(void) {
 /* 延迟 0.4s 执行：给 endEditing 触发的偏好写盘 + Darwin 通知留时间 */
 static void JBSRespringDo(void *context) {
  (void)context;
- if(JBSRelaunchViaSBS()==0) return;
- if(JBSRelaunchViaUIApp()==0) return;
+ /* 各通路不再「成功即 return」：SBS/UIApp 在 Preferences 进程可能只是 no-op，
+  * 提前返回会跳过 killall 硬兜底，表现为点注销无反应。依次尝试全部手段，
+  * 最后用 killall -9 SpringBoard 兜底（SB 侧收到 Darwin 通知也会自行 SIGKILL）。 */
+ JBSRelaunchViaSBS();
+ JBSRelaunchViaUIApp();
  int ok=0;
  static const char *sbreloadPaths[]={"/var/jb/usr/bin/sbreload","/usr/bin/sbreload",
                                      "/var/jb/usr/local/bin/sbreload",NULL};
