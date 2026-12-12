@@ -315,7 +315,8 @@ static void duoWifi(CGContextRef c, int bars, DuoCol ink,
 /* 1.0.46 第三方 WiFi 图标快照绘制：把系统 WiFi glyph 隐藏前捕获的 CGImage 当作
  * alpha 蒙版，用 Duo 当前主题色 ink（自适应黑白 / VPN 蓝 / 固定色）染色填充，
  * 形状完全跟随第三方图标插件（替换 image / layer.contents / drawRect / 子视图
- * 均生效）。锚点取内置 WiFi 的视觉中心 (DUO_WX, 272)，按快照宽高比 fit 进
+ * 均生效）。锚点与 duoWifi 严格同源：视觉中心 y = DUO_WY + dy - 63.81*scale
+ * （63.81 是内置三弧+水滴视觉中心相对弧圆心的偏移），按快照宽高比 fit 进
  * 200×150 设计盒再乘 scale，dx/dy 与 duoWifi 同语义（center 模式 dy=-96 上移）。
  * 外层 CTM 已 y 翻转，这里再做一次局部翻转 + ClipToMask，保证位图正向、不颠倒。 */
 static void duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
@@ -334,8 +335,12 @@ static void duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
     if (h > baseH * scale) { h = baseH * scale; w = h * aspect; }
     if (w < 1.0 || h < 1.0 || !isfinite(w) || !isfinite(h)) return;
 
+    /* 锚点必须与 duoWifi 严格一致：矢量弧圆心在 (DUO_WX,DUO_WY)=(540,343.43)，
+     * 三弧+水滴的视觉中心在 y≈279.6（相对圆心 -63.81，含线宽包围盒中心）。
+     * 缩放 scale 时该偏移同步缩放、再叠加 dy；旧公式 cy=272+dy 不随 scale 缩放，
+     * scale=0.6 时快照比矢量高约 33 单位，充电上下布局会与闪电重叠。 */
     double cx = DUO_WX + dx;
-    double cy = 272.0 + dy;       /* 内置 WiFi 视觉中心（DUO_WY=343 是弧圆心，非视觉中心） */
+    double cy = DUO_WY + dy - 63.81 * scale;
     CGRect r = CGRectMake(cx - w * 0.5, cy - h * 0.5, w, h);
     if (!isfinite(r.origin.x) || !isfinite(r.origin.y)) return;
 
@@ -515,14 +520,25 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
         duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, active, 1.0);
         duoText(c, st->netType, DUO_CX, 345.0, 96.0 * fs, centerInk);
     } else if (showBolt) {
-        /* 充电：有 WiFi 则保留弧（center 模式缩小上移），中心叠闪电 */
-        if (st->wifiOn)
-            duoDrawWifi(c, wifiGlyph, wifiBars, centerInk,
-                         centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
-        if (centerMode)
-            duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, active, 1.0);
-        else
-            duoBolt(c, DUO_CX, 328.0, 72.0, 100.0, active, 1.0);
+        /* 充电 + WiFi（"充电+无WiFi+制式"已由上面 showBoltNet 处理）。
+         * 1.0.46 修复闪电与 WiFi 重合：
+         *  - CENTER 环内大数字模式：WiFi 缩小上移（与非充电时"WiFi 上 + 大数字下"
+         *    同位，切换不跳），大闪电置下 y344；
+         *  - RING/OFF 模式：小闪电在上 y205（与 showBoltNet 闪电同坐标，WiFi↔5G
+         *    切换闪电不跳），WiFi 缩小到 0.62 下移 dy=18 置下，两者垂直分离。
+         *    旧逻辑 WiFi 用原始尺寸居中、闪电叠在 y328，正好压在 WiFi 水滴/最内弧；
+         *  - 无 WiFi 且无制式（showNet=false）兜底：仅居中画闪电。 */
+        if (st->wifiOn) {
+            if (centerMode) {
+                duoDrawWifi(c, wifiGlyph, wifiBars, centerInk, 0.60, 0.0, -96.0);
+                duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, active, 1.0);
+            } else {
+                duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, active, 1.0);
+                duoDrawWifi(c, wifiGlyph, wifiBars, centerInk, 0.62, 0.0, 18.0);
+            }
+        } else {
+            duoBolt(c, DUO_CX, DUO_CONTENT_CY, 72.0, 100.0, active, 1.0);
+        }
     } else if (showNet) {
         /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE，对齐统一中心线 DUO_CONTENT_CY
          * （旧值 306 偏下约 38 单位，切换 WiFi↔5G 时上下跳）；VPN 时染系统蓝。 */
