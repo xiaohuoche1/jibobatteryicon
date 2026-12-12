@@ -214,6 +214,10 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     NSTimeInterval _peekAt;
     /* 1.0.45：touches 与 UITapGestureRecognizer 双路触发时的防抖时间戳 */
     NSTimeInterval _lastTapAt;
+    /* 1.0.46：attach 全量挂载节流（已挂载时短时间内重复 layout 回调不重复 walk/重绘） */
+    NSTimeInterval _lastFullAttachAt;
+    /* 1.0.46：第三方 WiFi glyph 快照捕获节流（避免每秒重复渲染视图层级） */
+    NSTimeInterval _lastWifiCaptureAt;
 }
 
 @property (nonatomic, strong) JBDuoTapImageView *imageView;
@@ -225,6 +229,9 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 @property (nonatomic, assign) BOOL enabled;
 /* 1.0.45：最近一次命中的系统 WiFi glyph（弱引用，仅诊断/下一轮快照兼容第三方图标） */
 @property (nonatomic, weak) UIView *wifiGlyphView;
+/* 1.0.46：系统 WiFi glyph 隐藏前的真实渲染快照（第三方图标插件兼容）。
+ * 由 walkGlyphsIn 在 hidden=YES 之前捕获，绘制层取其 alpha 作蒙版染色。 */
+@property (nonatomic, strong) UIImage *wifiGlyphImage;
 
 - (instancetype)initWithContainer:(UIView *)container;
 - (void)installImageView;
@@ -313,69 +320,136 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return dataBar ? dataBar : topBar;
 }
 
+/* 1.0.46 第三方 WiFi 图标兼容：在系统 WiFi glyph 被 Duo 隐藏【之前】捕获其真实
+ * 渲染快照。无论第三方插件是替换 UIImageView.image、layer.contents、自定义
+ * drawRect 还是加子视图，drawViewHierarchyInRect 都能拍到最终外观；绘制层再取
+ * 其 alpha 作蒙版、按 Duo 主题色染色，形状跟随第三方、颜色跟随自适应/VPN。
+ * 只在 glyph 仍可见时捕获（首次 attach 状态栏已就绪，第三方图标此时已是替换后
+ * 样式）；被 Duo 隐藏后无法直接渲染，保留首次快照。2s 节流，失败保留旧图。 */
+- (void)captureWifiGlyph:(UIView *)glyph cls:(const char *)cn {
+    if (!glyph) return;
+    if (glyph.hidden || glyph.alpha < 0.1) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (self.wifiGlyphImage && now - self->_lastWifiCaptureAt < 2.0) return;
+    self->_lastWifiCaptureAt = now;
+
+    UIImage *snapshot = nil;
+    @try {
+        CGRect b = glyph.bounds;
+        if (b.size.width > 1.0 && b.size.height > 1.0) {
+            /* opaque=NO 保留透明背景，alpha 通道即图标形状；scale=0 用主屏 scale 高清渲染 */
+            UIGraphicsBeginImageContextWithOptions(b.size, NO, 0.0);
+            CGContextRef ctx = UIGraphicsGetCurrentContext();
+            if (ctx) {
+                BOOL ok = [glyph drawViewHierarchyInRect:b afterScreenUpdates:NO];
+                if (!ok) [glyph.layer renderInContext:ctx];
+                snapshot = UIGraphicsGetImageFromCurrentImageContext();
+            }
+            UIGraphicsEndImageContext();
+        }
+    } @catch (NSException *e) {
+        JBDuoLog("duo wifi capture exception: %s", e.name.UTF8String ?: "?");
+        snapshot = nil;
+    }
+    if (!snapshot || !snapshot.CGImage) {
+        JBDuoLog("duo wifi snapshot empty cls=%s (fallback vector)", cn ? cn : "?");
+        return;
+    }
+
+    CGImageRef newRef = snapshot.CGImage;
+    CGImageRef oldRef = self.wifiGlyphImage.CGImage;
+    BOOL changed = (newRef != oldRef) ||
+                   (CGImageGetWidth(newRef) != CGImageGetWidth(oldRef)) ||
+                   (CGImageGetHeight(newRef) != CGImageGetHeight(oldRef));
+    self.wifiGlyphImage = snapshot;
+    if (changed) {
+        static int s_wifiCapLogged = 0;
+        if (s_wifiCapLogged < 12) {
+            s_wifiCapLogged++;
+            JBDuoLog("duo wifi snapshot cls=%s %lux%lu alpha=%d",
+                     cn ? cn : "?",
+                     (unsigned long)CGImageGetWidth(newRef),
+                     (unsigned long)CGImageGetHeight(newRef),
+                     (CGImageGetAlphaInfo(newRef) != kCGImageAlphaNone) ? 1 : 0);
+        }
+        /* 快照更新后立即重绘（refreshImage 只生成 Duo 位图，不触碰系统视图树，
+         * 与正在进行的 walk 遍历互不干扰）。 */
+        [self refreshImage];
+    }
+}
+
 /* 递归遍历 container 子树：收集所有 glyph 在 container 坐标系的联合 frame，
  * 并在 hide=YES 时用 UIView.hidden 隐藏（首次记录原始 hidden，供精确恢复）。 */
 - (void)walkGlyphsIn:(UIView *)root container:(UIView *)container hide:(BOOL)hide {
     if (!root) return;
-    /* 1.0.45：飞行模式/制式切换会触发 STUIStatusBar item 增删重建，快速枚举
-     * root.subviews 期间若子视图被释放/变异会 EXC_BAD_ACCESS（表现为反复开关飞行
-     * 模式后进安全模式/自动注销）。先 copy 快照再遍历，并用 @try 兜住 OC 异常。 */
-    @try {
-    NSArray *subs = [root.subviews copy];
-    for (UIView *sub in subs) {
-        if (JBDuoIsGlyphClass(sub.class)) {
-            /* 1.0.43#39 诊断：累计命中数与类名摘要（attach 时打一条） */
-            self->_glyphHitCount++;
-            const char *cn = class_getName(sub.class);
-            if (cn && self->_glyphNamesLen < sizeof(self->_glyphNames) - 1) {
-                size_t cap = sizeof(self->_glyphNames);
-                int n = snprintf(self->_glyphNames + self->_glyphNamesLen,
-                                 cap - self->_glyphNamesLen,
-                                 "%s%s", self->_glyphNamesLen ? "," : "", cn);
-                if (n > 0) {
-                    size_t add = (size_t)n;
-                    size_t room = cap - 1 - self->_glyphNamesLen;
-                    if (add > room) add = room;
-                    self->_glyphNamesLen += add;
-                    self->_glyphNames[self->_glyphNamesLen] = '\0';
-                }
-            }
-            /* 1.0.45 WiFi 第三方图标兼容诊断：记录系统 WiFi glyph 真实结构。
-             * 第三方图标插件通常替换 UIImageView.image 或 layer.contents；
-             * 下一轮据此决定"快照系统视图"还是"读取替换后的 image"。 */
-            if (cn && (strstr(cn, "Wifi") || strstr(cn, "WiFi"))) {
-                if (!self.wifiGlyphView) self.wifiGlyphView = sub;
-                static int s_wifiGlyphLogged = 0;
-                if (!s_wifiGlyphLogged) {
-                    s_wifiGlyphLogged = 1;
-                    BOOL hasImage = [sub isKindOfClass:UIImageView.class]
-                                    && ((UIImageView *)sub).image != nil;
-                    id contents = nil;
-                    @try { contents = sub.layer.contents; }
-                    @catch (__unused NSException *e) { contents = nil; }
-                    JBDuoLog("duo wifi glyph cls=%s image=%d contents=%d",
-                             cn, hasImage ? 1 : 0, contents ? 1 : 0);
-                }
-            }
-            CGRect frame = [container convertRect:sub.bounds fromView:sub];
-            if (CGRectIsNull(self.unionFrame)) self.unionFrame = frame;
-            else self.unionFrame = CGRectUnion(self.unionFrame, frame);
-            if (hide) {
-                /* 只在第一次隐藏时记录系统原始 hidden（可能本来就是 YES，
-                 * 如 WiFi 关闭时的 WiFi 视图）；每秒重复 walk 不覆盖，保证恢复值
-                 * 始终是 Duo 介入前的真实状态。 */
-                NSNumber *orig = objc_getAssociatedObject(sub, &JBDuoHiddenKey);
-                if (!orig) {
-                    objc_setAssociatedObject(sub, &JBDuoHiddenKey,
-                        @(sub.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                }
-                sub.hidden = YES;
-            }
-        }
-        [self walkGlyphsIn:sub container:container hide:hide];
+    /* 1.0.46：飞行模式/制式切换会触发 STUIStatusBar item 增删重建。先 copy 快照
+     * （retain 遍历期间的子视图，防枚举期释放野指针），再对【每个 sub 单独 @try】，
+     * 单个视图异常不影响其余 glyph 与递归。@try 挡不住 EXC_BAD_ACCESS，故另有
+     * 飞行模式静默窗口（tick/attach 跳过 walk）从源头避开重建竞态。 */
+    NSArray *subs = nil;
+    @try { subs = [root.subviews copy]; }
+    @catch (NSException *e) {
+        JBDuoLog("duo walk subviews copy exception: %s", e.name.UTF8String ?: "?");
+        return;
     }
-    } @catch (NSException *e) {
-        JBDuoLog("duo walk glyph exception: %s", e.name.UTF8String ?: "?");
+    for (UIView *sub in subs) {
+        @try {
+            if (!sub) continue;
+            if (JBDuoIsGlyphClass(sub.class)) {
+                /* 1.0.43#39 诊断：累计命中数与类名摘要（attach 时打一条） */
+                self->_glyphHitCount++;
+                const char *cn = class_getName(sub.class);
+                if (cn && self->_glyphNamesLen < sizeof(self->_glyphNames) - 1) {
+                    size_t cap = sizeof(self->_glyphNames);
+                    int n = snprintf(self->_glyphNames + self->_glyphNamesLen,
+                                     cap - self->_glyphNamesLen,
+                                     "%s%s", self->_glyphNamesLen ? "," : "", cn);
+                    if (n > 0) {
+                        size_t add = (size_t)n;
+                        size_t room = cap - 1 - self->_glyphNamesLen;
+                        if (add > room) add = room;
+                        self->_glyphNamesLen += add;
+                        self->_glyphNames[self->_glyphNamesLen] = '\0';
+                    }
+                }
+                /* 1.0.45 WiFi 第三方图标兼容诊断 + 1.0.46 快照捕获（必须在下方
+                 * sub.hidden=YES 之前；captureWifiGlyph 内部判可见性/节流）。 */
+                if (cn && (strstr(cn, "Wifi") || strstr(cn, "WiFi"))) {
+                    if (!self.wifiGlyphView) self.wifiGlyphView = sub;
+                    static int s_wifiGlyphLogged = 0;
+                    if (!s_wifiGlyphLogged) {
+                        s_wifiGlyphLogged = 1;
+                        BOOL hasImage = [sub isKindOfClass:UIImageView.class]
+                                        && ((UIImageView *)sub).image != nil;
+                        id contents = nil;
+                        @try { contents = sub.layer.contents; }
+                        @catch (__unused NSException *e) { contents = nil; }
+                        JBDuoLog("duo wifi glyph cls=%s image=%d contents=%d",
+                                 cn, hasImage ? 1 : 0, contents ? 1 : 0);
+                    }
+                    [self captureWifiGlyph:sub cls:cn];
+                }
+                CGRect frame = [container convertRect:sub.bounds fromView:sub];
+                if (CGRectIsNull(self.unionFrame)) self.unionFrame = frame;
+                else self.unionFrame = CGRectUnion(self.unionFrame, frame);
+                if (hide) {
+                    /* 只在第一次隐藏时记录系统原始 hidden（可能本来就是 YES，
+                     * 如 WiFi 关闭时的 WiFi 视图）；每秒重复 walk 不覆盖，保证恢复值
+                     * 始终是 Duo 介入前的真实状态。 */
+                    NSNumber *orig = objc_getAssociatedObject(sub, &JBDuoHiddenKey);
+                    if (!orig) {
+                        objc_setAssociatedObject(sub, &JBDuoHiddenKey,
+                            @(sub.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
+                    sub.hidden = YES;
+                }
+            }
+            [self walkGlyphsIn:sub container:container hide:hide];
+        } @catch (NSException *e) {
+            JBDuoLog("duo walk glyph exception cls=%s: %s",
+                     class_getName(sub.class) ? class_getName(sub.class) : "?",
+                     e.name.UTF8String ?: "?");
+        }
     }
 }
 
@@ -395,25 +469,34 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)restoreWalkIn:(UIView *)root {
     if (!root) return;
-    /* 1.0.45：快照 + @try，与 walkGlyphsIn 同理，防飞行模式切换重建期枚举变异。 */
-    @try {
-    NSArray *subs = [root.subviews copy];
-    for (UIView *sub in subs) {
-        NSNumber *orig = objc_getAssociatedObject(sub, &JBDuoHiddenKey);
-        if (orig) {
-            /* 精确还原到 Duo 介入前的 hidden，而不是 sub.hidden（Duo 运行期间
-             * 系统可能已改写它），也不是无条件 NO（会把系统本就隐藏的 glyph 显示出来）。 */
-            sub.hidden = orig.boolValue;
-            /* 同时清掉旧版（1.0.43#34 及以前）layer.hidden 方案可能残留的图层隐藏，
-             * 避免覆盖安装后未 respring 的极端情况下恢复仍空白。 */
-            sub.layer.hidden = NO;
-            objc_setAssociatedObject(sub, &JBDuoHiddenKey, nil,
-                                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        [self restoreWalkIn:sub];
+    /* 1.0.46：快照 + 单视图 @try，与 walkGlyphsIn 同理，防飞行模式切换重建期
+     * 枚举变异 / 单个视图异常中断整棵恢复。 */
+    NSArray *subs = nil;
+    @try { subs = [root.subviews copy]; }
+    @catch (NSException *e) {
+        JBDuoLog("duo restore subviews copy exception: %s", e.name.UTF8String ?: "?");
+        return;
     }
-    } @catch (NSException *e) {
-        JBDuoLog("duo restore walk exception: %s", e.name.UTF8String ?: "?");
+    for (UIView *sub in subs) {
+        @try {
+            if (!sub) continue;
+            NSNumber *orig = objc_getAssociatedObject(sub, &JBDuoHiddenKey);
+            if (orig) {
+                /* 精确还原到 Duo 介入前的 hidden，而不是 sub.hidden（Duo 运行期间
+                 * 系统可能已改写它），也不是无条件 NO（会把系统本就隐藏的 glyph 显示出来）。 */
+                sub.hidden = orig.boolValue;
+                /* 同时清掉旧版（1.0.43#34 及以前）layer.hidden 方案可能残留的图层隐藏，
+                 * 避免覆盖安装后未 respring 的极端情况下恢复仍空白。 */
+                sub.layer.hidden = NO;
+                objc_setAssociatedObject(sub, &JBDuoHiddenKey, nil,
+                                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            [self restoreWalkIn:sub];
+        } @catch (NSException *e) {
+            JBDuoLog("duo restore walk exception cls=%s: %s",
+                     class_getName(sub.class) ? class_getName(sub.class) : "?",
+                     e.name.UTF8String ?: "?");
+        }
     }
 }
 
@@ -567,28 +650,62 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [self.imageView removeFromSuperview];
         self.imageView.hidden = YES;
     }
+    /* 1.0.46：释放第三方 WiFi 快照与节流时间戳，CC 场景恢复 / 重挂载时重新捕获 */
+    self.wifiGlyphImage = nil;
+    self->_lastWifiCaptureAt = 0.0;
+    self->_lastFullAttachAt = 0.0;
     self.unionFrame = CGRectNull;
 }
 
 - (void)attach {
-    if (!self.enabled || !self.container) return;
+    if (!self.enabled) return;
+    /* 局部强引用 container：方法执行期间即使 weak 属性被系统释放也不会变成野指针 */
+    UIView *container = self.container;
+    if (!container) return;
     /* 1.0.43#44：只按"本 bar 视图链是否属于控制中心"精确拦截控制中心自己的独立
      * 状态栏实例；不再用全局 JBDuoControlCenterVisible()——它在控制中心关闭动画/window
      * 残留期间会延迟解除，把主屏 bar 的重新 attach 也挡住，导致关闭后先露原生、
      * 过约 1 秒才回 Duo 的闪烁。主屏 bar 视图链不含 CCUI，正常挂载。 */
-    if (JBDuoIsControlCenterView(self.container)) return;
-    [self installImageView];
-    if (self.imageView.superview != self.container) {
-        [self.imageView removeFromSuperview];
-        [self.container addSubview:self.imageView];
+    if (JBDuoIsControlCenterView(container)) return;
+
+    BOOL alreadyMounted = (self.imageView.superview == container);
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+
+    /* 1.0.46 高风险时段跳过全量挂载（walk 整棵系统状态栏树 + 改 hidden/关联对象）：
+     *  (a) 飞行模式切换静默窗口：air 0↔1 后 1.2s，系统重建 Airplane/WiFi/Cellular item；
+     *  (b) 控制中心可见期间：真机反馈"CC 下拉后快速点飞行模式数次自动注销/进安全模式"
+     *      的明确场景——CC 下拉时系统同时重建 CC 与主屏状态栏 item，电池 layoutSubviews
+     *      高频触发 attach，全树 walk 易与重建竞态触发 EXC_BAD_ACCESS/SIGABRT（@try 挡不住）。
+     *  已挂载时仅做轻量层级保持（bringToFront 不遍历系统 glyph）；未挂载则等窗口结束由
+     *  tick/poll 自愈。这里【不 teardown、不移除 imageView】，故 CC 关闭后 Duo 圆环始终在，
+     *  不会重现 #44"先露原生、过一会才回 Duo"的闪烁（全局 CC 检测仅用于跳过遍历，不用于拆 bar）。 */
+    if (JBDuoAirQuiet() || JBDuoControlCenterVisible()) {
+        if (alreadyMounted) [container bringSubviewToFront:self.imageView];
+        return;
     }
-    [self.container bringSubviewToFront:self.imageView];
+
+    /* 幂等节流：已挂载且 0.6s 内刚完整 attach 过（电池 layoutSubviews 高频回调会
+     * 反复触发 attachWithAnchor），只确保圆环在最前，跳过全树 walk 与位图重绘。
+     * 首次挂载 / 容器重建（superview 不符）不受节流，必须完整执行。 */
+    if (alreadyMounted && self->_lastFullAttachAt > 0.0 &&
+        now - self->_lastFullAttachAt < 0.6) {
+        [container bringSubviewToFront:self.imageView];
+        return;
+    }
+
+    [self installImageView];
+    if (self.imageView.superview != container) {
+        [self.imageView removeFromSuperview];
+        [container addSubview:self.imageView];
+    }
+    [container bringSubviewToFront:self.imageView];
     [self ensureTouchableChain];
     self.unionFrame = CGRectNull;
     self->_glyphHitCount = 0;
     self->_glyphNames[0] = '\0';
     self->_glyphNamesLen = 0;
-    [self walkGlyphsIn:self.container container:self.container hide:YES];
+    [self walkGlyphsIn:container container:container hide:YES];
+    self->_lastFullAttachAt = now;
     /* 1.0.43#39 诊断：确认容器已升到状态栏根、walk 命中并隐藏了哪些原生 glyph。
      * 仅 attach（首次/重挂载）打一条；tick 周期 walk 不打，避免每秒刷屏。 */
     char frameBuf[96];
@@ -601,8 +718,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     JBDuoLog("duo attach anchor=%s container=%s win=%d glyphs=%lu names=[%s] frame=%s",
              self.anchor ? class_getName(self.anchor.class) : "(nil)",
-             class_getName(self.container.class),
-             self.container.window ? 1 : 0,
+             class_getName(container.class),
+             container.window ? 1 : 0,
              (unsigned long)self->_glyphHitCount,
              self->_glyphNames,
              frameBuf);
@@ -642,7 +759,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!(diameter > 0.0) || !isfinite((double)diameter)) diameter = 44.0;
     CGFloat scale = [UIScreen mainScreen].scale;
     if (!(scale > 0.0) || !isfinite((double)scale)) scale = 3.0;
-    CGImageRef image = JBDuoCreateImage(diameter, diameter, scale, &state, &prefs);
+    /* 1.0.46：传入系统 WiFi glyph 快照（第三方图标兼容）；nil 时绘制层回退内置矢量 */
+    CGImageRef wifiGlyph = self.wifiGlyphImage ? self.wifiGlyphImage.CGImage : NULL;
+    CGImageRef image = JBDuoCreateImageWithWifi(diameter, diameter, scale,
+                                                &state, &prefs, wifiGlyph);
     if (image) {
         UIImage *uiImage = [UIImage imageWithCGImage:image];
         self.imageView.image = uiImage;
@@ -652,20 +772,22 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)tick {
     if (!self.enabled) return;
+    /* 局部强引用 container：tick 执行期间即使 weak 被系统释放也不野指针 */
+    UIView *container = self.container;
 
     /* 控制中心场景状态机（1.0.43#44 修正）：只对"视图链确实属于控制中心"的独立
      * 状态栏 bar 做临时拆除；主屏 bar 绝不能因全局控制中心窗口可见而 teardown，否则
      * 关闭控制中心后要等全局检测解除 + 下一次 tick 才重新挂载，露出原生状态栏，形成
      * "短暂回原生、过一会才变回 Duo"的闪烁。主屏 bar 在控制中心覆盖期间维持 Duo 不动
      * （本就被遮挡），关闭后立即仍是 Duo。 */
-    BOOL cc = JBDuoIsControlCenterView(self.container);
+    BOOL cc = JBDuoIsControlCenterView(container);
     if (cc) {
         if (!self->_sceneSuppressed) {
             self->_sceneSuppressed = YES;
             [self teardown];
             JBDuoLog("duo scene suppress control-center container=%s",
-                     self.container ? class_getName(self.container.class) : "(nil)");
-            JBDuoLogViewChain(self.container, "duo scene cc");
+                     container ? class_getName(container.class) : "(nil)");
+            JBDuoLogViewChain(container, "duo scene cc");
         }
         /* 控制中心显示期间不做自愈/walk/重绘，避免 teardown 后下一秒又被自愈逻辑挂回 */
         return;
@@ -673,7 +795,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (self->_sceneSuppressed) {
         self->_sceneSuppressed = NO;
         JBDuoLog("duo scene restore control-center container=%s",
-                 self.container ? class_getName(self.container.class) : "(nil)");
+                 container ? class_getName(container.class) : "(nil)");
         [self attach];
         return;
     }
@@ -687,24 +809,35 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     /* peek 期间原生 glyph 可见、Duo 圆图透明：不做 walkHide/layout/重绘，避免打断动画 */
     if (self->_peekNative) return;
 
-    /* 自愈：容器重建 / imageView 被系统移除时重新挂载 */
-    if (self.anchor.window &&
-        (!self.imageView.superview || self.container.window == nil)) {
-        [self attach];
-        return;
+    /* 1.0.46 高风险时段跳过自愈 attach 与周期 walk/layout（这些会遍历/隐藏/修改系统
+     * 视图树，是"CC 快速点飞行模式注销"的竞态源）：
+     *  (a) 飞行模式静默窗口（air 0↔1 后 1.2s，系统重建状态栏 item）；
+     *  (b) 控制中心可见期间（CC 下拉时系统同时重建 CC/主屏状态栏 item）。
+     *  只保留不触碰系统视图的位图重绘（memcmp 变化才 refreshImage）。窗口结束后下一次
+     *  tick（≤1s）自动 walk 隐藏新 glyph、自愈重新挂载；Duo imageView 全程不拆除，无闪烁。 */
+    BOOL skipTree = JBDuoAirQuiet() || JBDuoControlCenterVisible();
+    if (!skipTree) {
+        /* 自愈：容器重建 / imageView 被系统移除时重新挂载 */
+        if (self.anchor.window &&
+            (!self.imageView.superview || container.window == nil)) {
+            [self attach];
+            return;
+        }
+        /* 周期跟随：隐藏容器重建后新出现的原生 glyph、重算 cluster 定位
+         * （旋转 / 控制中心 / App 切换导致的布局变化）。状态栏子树很小，每秒一次。 */
+        if (container) {
+            self.unionFrame = CGRectNull;
+            self->_glyphHitCount = 0;
+            self->_glyphNamesLen = 0;
+            self->_glyphNames[0] = '\0';
+            [self walkGlyphsIn:container container:container hide:YES];
+            [self layoutImage];
+            [container bringSubviewToFront:self.imageView];
+        }
     }
-    /* 周期跟随：隐藏容器重建后新出现的原生 glyph、重算 cluster 定位
-     * （旋转 / 控制中心 / App 切换导致的布局变化）。状态栏子树很小，每秒一次。 */
-    if (self.container) {
-        self.unionFrame = CGRectNull;
-        self->_glyphHitCount = 0;
-        self->_glyphNamesLen = 0;
-        self->_glyphNames[0] = '\0';
-        [self walkGlyphsIn:self.container container:self.container hide:YES];
-        [self layoutImage];
-        [self.container bringSubviewToFront:self.imageView];
-    }
-    /* 仅在状态快照变化时重绘位图，省电（ObjC property 不能直接取地址，先拷到局部） */
+    /* 仅在状态快照变化时重绘位图，省电（ObjC property 不能直接取地址，先拷到局部）。
+     * 纯 CoreGraphics 位图生成 + 设置 Duo 自己的 imageView.image，不遍历系统视图树，
+     * 静默窗口内也安全，故放在静默判断之外。 */
     JBDuoState current = JBDuoStateGet();
     JBDuoState lastDrawn = self.lastDrawn;
     if (memcmp(&current, &lastDrawn, sizeof(current)) != 0) {

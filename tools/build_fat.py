@@ -193,7 +193,11 @@ def main():
         (deb_root / 'DEBIAN' / 'control').write_text('\n'.join(control) + '\n', encoding='utf-8')
         owner = ['--root-owner-group', '-Zgzip', '-z9']
         version = next(l.split(':', 1)[1].strip() for l in control if l.startswith('Version:'))
-        out = P / 'packages' / f'local.jibo.batteryicon_{version}_{arch}.deb'
+        # 2026-12-13 应作者要求，交付文件名改用英文友好命名（control 的 Package 字段
+        # 仍为 local.jibo.batteryicon，Sileo/安装器按 control 识别，文件名不影响升级）：
+        #   rootless -> JiboStatusBar-<ver>-test-rootless.deb  (Architecture iphoneos-arm64)
+        #   roothide -> JiboStatusBar-<ver>-test-roothide.deb  (Architecture iphoneos-arm64e)
+        out = P / 'packages' / f'JiboStatusBar-{version}-test-{scheme}.deb'
         out.parent.mkdir(exist_ok=True)
         run(['dpkg-deb'] + owner + ['-b', deb_root, out])
         print('   ->', out, out.stat().st_size)

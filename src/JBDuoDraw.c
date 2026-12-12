@@ -21,6 +21,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <CoreText/CoreText.h>
 
 #ifndef M_PI
@@ -68,6 +69,21 @@ static const double DUO_W_R[3] = { 32.2, 80.5, 133.2 }; /* 内 -> 外（点亮�
 
 /* ---------------- 全局状态 / 默认偏好 ---------------- */
 static JBDuoState g_duoState;
+
+/* 1.0.46 飞行模式切换静默窗口截止时间（CFAbsoluteTime 秒，0=未设置）。
+ * 仅主线程读写，无需锁。 */
+static double g_duoAirQuietUntil = 0.0;
+
+void JBDuoSetAirQuiet(double untilAbs) {
+    if (untilAbs > g_duoAirQuietUntil) g_duoAirQuietUntil = untilAbs;
+}
+int JBDuoAirQuiet(void) {
+    if (g_duoAirQuietUntil <= 0.0) return 0;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now < g_duoAirQuietUntil) return 1;
+    g_duoAirQuietUntil = 0.0; /* 过期自动清零 */
+    return 0;
+}
 
 void JBDuoStateUpdate(const JBDuoState *s) {
     if (s) g_duoState = *s;
@@ -296,6 +312,52 @@ static void duoWifi(CGContextRef c, int bars, DuoCol ink,
     CGContextRestoreGState(c);
 }
 
+/* 1.0.46 第三方 WiFi 图标快照绘制：把系统 WiFi glyph 隐藏前捕获的 CGImage 当作
+ * alpha 蒙版，用 Duo 当前主题色 ink（自适应黑白 / VPN 蓝 / 固定色）染色填充，
+ * 形状完全跟随第三方图标插件（替换 image / layer.contents / drawRect / 子视图
+ * 均生效）。锚点取内置 WiFi 的视觉中心 (DUO_WX, 272)，按快照宽高比 fit 进
+ * 200×150 设计盒再乘 scale，dx/dy 与 duoWifi 同语义（center 模式 dy=-96 上移）。
+ * 外层 CTM 已 y 翻转，这里再做一次局部翻转 + ClipToMask，保证位图正向、不颠倒。 */
+static void duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
+                         double scale, double dx, double dy) {
+    if (!c || !img || scale <= 0.0) return;
+    size_t iw = CGImageGetWidth(img);
+    size_t ih = CGImageGetHeight(img);
+    if (iw == 0 || ih == 0) return;
+
+    const double baseW = 200.0;   /* 内置 WiFi 三弧+水滴的视觉包围盒（1080 空间） */
+    const double baseH = 150.0;
+    double aspect = (double)iw / (double)ih;
+    if (!isfinite(aspect) || aspect <= 0.0) aspect = 1.33;
+    double w = baseW * scale;
+    double h = w / aspect;
+    if (h > baseH * scale) { h = baseH * scale; w = h * aspect; }
+    if (w < 1.0 || h < 1.0 || !isfinite(w) || !isfinite(h)) return;
+
+    double cx = DUO_WX + dx;
+    double cy = 272.0 + dy;       /* 内置 WiFi 视觉中心（DUO_WY=343 是弧圆心，非视觉中心） */
+    CGRect r = CGRectMake(cx - w * 0.5, cy - h * 0.5, w, h);
+    if (!isfinite(r.origin.x) || !isfinite(r.origin.y)) return;
+
+    CGContextSaveGState(c);
+    /* 移到矩形左下角（y 向下坐标系里 r.origin.y+h 为底边），再局部 y 翻转，
+     * 使 ClipToMask 的图像按标准 CG 坐标正向绘制。 */
+    CGContextTranslateCTM(c, r.origin.x, r.origin.y + r.size.height);
+    CGContextScaleCTM(c, 1.0, -1.0);
+    CGRect lr = CGRectMake(0.0, 0.0, r.size.width, r.size.height);
+    CGContextClipToMask(c, lr, img);
+    CGContextSetRGBFillColor(c, ink.r, ink.g, ink.b, 1.0);
+    CGContextFillRect(c, lr);
+    CGContextRestoreGState(c);
+}
+
+/* WiFi 统一入口：有第三方快照用快照染色，否则用内置矢量（按真实格数点亮）。 */
+static void duoDrawWifi(CGContextRef c, CGImageRef glyph, int bars, DuoCol ink,
+                        double scale, double dx, double dy) {
+    if (glyph) duoWifiGlyph(c, glyph, ink, scale, dx, dy);
+    else duoWifi(c, bars, ink, scale, dx, dy);
+}
+
 /* 纯色文字（CoreText）。在已整体翻转 y 的设计坐标系里，于 (cx,cy) 中心绘制；
  * 内部再做一次局部 y 翻转让 CoreText 正向。必须显式设前景色属性。 */
 static void duoText(CGContextRef c, const char *utf8,
@@ -351,7 +413,7 @@ static void duoText(CGContextRef c, const char *utf8,
 
 /* ---------------- 主绘制（CTM 已进入 1080 坐标、y 向下） ---------------- */
 static void duoDrawContent(CGContextRef c, const JBDuoState *st,
-                           const JBDuoPrefs *pf, double s) {
+                           const JBDuoPrefs *pf, double s, CGImageRef wifiGlyph) {
     /* 1.0.43#37 自适应黑白：adaptive=1 时按采集侧写入的 st->dark 取白/黑；
      * 关闭时固定近黑（保持原装极简外观，与旧版一致）。 */
     DuoCol ink = duoInkFor(st, pf);
@@ -439,19 +501,28 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     int showBolt = pf->bolt && st->charging;
     int showAirplane = pf->airplane && st->airplane;
     int showNet = pf->netType && !st->wifiOn && !st->airplane && st->netType[0] != '\0';
+    /* 1.0.46 修复"充电时 5G 消失"：充电且无 WiFi、但有蜂窝制式（5G/4G）时，
+     * 闪电与制式必须同显。旧逻辑 showBolt 分支只画闪电，把 5G 整个吞掉。 */
+    int showBoltNet = showBolt && showNet;
 
-    if (showBolt) {
+    if (showAirplane) {
+        /* 飞行模式：环心飞机剪影（不画 WiFi/制式/中心数字，避免拥挤） */
+        duoAirplane(c, ink, 1.0);
+    } else if (showBoltNet) {
+        /* 充电 + 无 WiFi + 5G/4G：小闪电在上、制式在下，上下组合不重叠。
+         * 闪电用状态色 active（充电绿，受状态配色开关控制），制式用 centerInk
+         * （自适应黑白 / VPN 蓝）。坐标为 1080 设计空间，整体中心对齐环心。 */
+        duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, active, 1.0);
+        duoText(c, st->netType, DUO_CX, 345.0, 96.0 * fs, centerInk);
+    } else if (showBolt) {
         /* 充电：有 WiFi 则保留弧（center 模式缩小上移），中心叠闪电 */
         if (st->wifiOn)
-            duoWifi(c, wifiBars, centerInk,
-                    centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
+            duoDrawWifi(c, wifiGlyph, wifiBars, centerInk,
+                         centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
         if (centerMode)
             duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, active, 1.0);
         else
             duoBolt(c, DUO_CX, 328.0, 72.0, 100.0, active, 1.0);
-    } else if (showAirplane) {
-        /* 飞行模式：环心飞机剪影（不画 WiFi/制式/中心数字，避免拥挤） */
-        duoAirplane(c, ink, 1.0);
     } else if (showNet) {
         /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE，对齐统一中心线 DUO_CONTENT_CY
          * （旧值 306 偏下约 38 单位，切换 WiFi↔5G 时上下跳）；VPN 时染系统蓝。 */
@@ -459,8 +530,8 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     } else {
         /* 常规：WiFi（center 模式缩小上移）+ 环内大数字 */
         if (st->wifiOn)
-            duoWifi(c, wifiBars, centerInk,
-                    centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
+            duoDrawWifi(c, wifiGlyph, wifiBars, centerInk,
+                         centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
         if (centerMode) {
             char buf[16];
             snprintf(buf, sizeof(buf), "%d", pct);
@@ -479,8 +550,9 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
 
 /* ---------------- 对外入口 ---------------- */
 
-void JBDuoDraw(CGContextRef ctx, CGRect rect,
-               const JBDuoState *st, const JBDuoPrefs *pf) {
+void JBDuoDrawWithWifi(CGContextRef ctx, CGRect rect,
+                       const JBDuoState *st, const JBDuoPrefs *pf,
+                       CGImageRef wifiGlyph) {
     if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
 
     JBDuoState localState;
@@ -528,13 +600,20 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     /* 进入 1080 权威坐标系：可视窗左边界 270 */
     CGContextTranslateCTM(ctx, -DUO_WIN_X0, 0.0);
 
-    duoDrawContent(ctx, st, &p, s);
+    duoDrawContent(ctx, st, &p, s, wifiGlyph);
 
     CGContextRestoreGState(ctx);
 }
 
-CGImageRef JBDuoCreateImage(double wPt, double hPt, double scale,
-                           const JBDuoState *st, const JBDuoPrefs *pf) {
+/* 旧入口（无第三方 WiFi 快照）：设置页预览 / 命令行自检器继续使用内置矢量 WiFi。 */
+void JBDuoDraw(CGContextRef ctx, CGRect rect,
+               const JBDuoState *st, const JBDuoPrefs *pf) {
+    JBDuoDrawWithWifi(ctx, rect, st, pf, NULL);
+}
+
+CGImageRef JBDuoCreateImageWithWifi(double wPt, double hPt, double scale,
+                                    const JBDuoState *st, const JBDuoPrefs *pf,
+                                    CGImageRef wifiGlyph) {
     if (wPt <= 0.0 || hPt <= 0.0) return NULL;
     if (scale <= 0.0) scale = 2.0;
     size_t wPx = (size_t)ceil(wPt * scale);
@@ -548,9 +627,14 @@ CGImageRef JBDuoCreateImage(double wPt, double hPt, double scale,
     if (!ctx) return NULL;
 
     CGContextScaleCTM(ctx, scale, scale); /* 之后用 pt 坐标 */
-    JBDuoDraw(ctx, CGRectMake(0.0, 0.0, wPt, hPt), st, pf);
+    JBDuoDrawWithWifi(ctx, CGRectMake(0.0, 0.0, wPt, hPt), st, pf, wifiGlyph);
 
     CGImageRef img = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     return img;
+}
+
+CGImageRef JBDuoCreateImage(double wPt, double hPt, double scale,
+                           const JBDuoState *st, const JBDuoPrefs *pf) {
+    return JBDuoCreateImageWithWifi(wPt, hPt, scale, st, pf, NULL);
 }

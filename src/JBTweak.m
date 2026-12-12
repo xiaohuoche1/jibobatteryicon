@@ -2772,7 +2772,15 @@ static void JBDuoCollectBattery(UIView *host) {
  JBDuoState st=JBDuoStateGet();
  st.valid=1;
  st.batteryPct=JBIconPercent(level);
- st.charging=(JBIsCharging(host)!=0);
+ BOOL chargingNow=(JBIsCharging(host)!=0);
+ /* 1.0.46 充电误判排查：charging 0↔1 变化落日志，定位"未插电却显示充电闪电 /
+  * 充电时 5G 消失"是否由 JBIsCharging 误判触发（正常充电时应稳定为 1）。 */
+ static int s_lastCharging=-1;
+ if(s_lastCharging!=chargingNow) {
+  JBLog("duo charging changed %d -> %d pct=%d",s_lastCharging,chargingNow,(int)st.batteryPct);
+  s_lastCharging=chargingNow;
+ }
+ st.charging=chargingNow;
  JBDuoStateUpdate(&st);
 }
 static void JBDuoOnBatteryLayout(UIView *host) {
@@ -3085,7 +3093,14 @@ static int JBDuoDetectDark(UIView *bar) {
  @try {
   NSMutableArray *textVotes=[NSMutableArray array];
   NSMutableArray *glyphVotes=[NSMutableArray array];
-  NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
+  /* 1.0.46：遍历根提升到状态栏 window。旧实现只遍历传入的 bar（JBDuoDataBarOf
+   * 找到的 currentData 容器，通常只是右侧 item 容器），不含左侧时间/运营商 label；
+   * 而右侧电池/WiFi/信号 glyph 又被 Duo 隐藏，1.0.45 跳过 hidden 子树后右侧样本为空，
+   * 只能回退 traitCollection 兜底——trait 只反映系统深色模式、不随前台 App 的
+   * statusBarStyle 变化，浅色设置页因此误判深底、画白图标。从 window 根遍历可覆盖
+   * 始终可见、不被 Duo 隐藏的左侧时间 label（其 textColor 即系统按当前背景选定的前景色）。 */
+  UIView *detectRoot=bar.window ? bar.window : bar;
+  NSMutableArray *stack=[NSMutableArray arrayWithObject:detectRoot];
   int guard=0;
   while(stack.count && guard<2000) {
    guard++;
@@ -3184,6 +3199,107 @@ static int JBDuoDetectDarkAggregated(void) {
  return (darkVotes*2 >= valid)?1:0;
 }
 
+/* 1.0.46 自适应权威检测（像素级）：直接截取状态栏 window 左上角【时间区域】的实际
+ * 渲染像素，判断系统当前把状态栏前景画成白色（深底）还是黑色（浅底）。
+ * 为什么需要它：Duo 运行时隐藏了右侧电池/WiFi/信号 glyph，1.0.45 跳过 hidden 子树后
+ * 右侧颜色样本为空；bar 又常只是右侧 item 容器、不含左侧时间 label；traitCollection
+ * 只反映系统深色模式、不随前台 App 的 statusBarStyle 变化——浅色设置页因此被误判深底、
+ * 画白图标。像素法不依赖任何私有视图结构 / 颜色属性，直接看屏幕当前帧，最可靠。
+ * 只取最左侧约 24% 宽（时间区，约 9:41 / 05:37 足够），Duo 圆环在右侧不会入镜。
+ * 透明状态栏下只统计文字像素（alpha 足够），白字=深底、黑字=浅底；若 window 不透明
+ * （有背景）则按背景平均亮度判断。返回 1=深底(白图标) 0=浅底(黑图标) -1=失败（回退视图投票）。 */
+static int JBDuoDetectDarkByPixels(void) {
+ @try {
+  UIWindow *win=nil;
+  UIView *bar=JBDuoFindActiveDataBar();
+  if(bar && bar.window) win=bar.window;
+  if(!win) {
+   for(UIWindow *w in UIApplication.sharedApplication.windows) {
+    if(w && !w.hidden && w.bounds.size.width>100.0 && w.bounds.size.height>20.0) { win=w; break; }
+   }
+  }
+  if(!win) return -1;
+  CGRect sb=win.bounds;
+  if(sb.size.width<120.0 || sb.size.height<20.0) return -1;
+
+  CGFloat rw=MIN(104.0, sb.size.width*0.24);   /* 左侧时间区宽（pt） */
+  CGFloat rh=MIN(54.0, sb.size.height);        /* 状态栏高度（pt） */
+  if(rw<40.0 || rh<16.0) return -1;
+  CGRect region=CGRectMake(0.0,0.0,rw,rh);
+
+  UIGraphicsBeginImageContextWithOptions(region.size, NO, 0.0);
+  CGContextRef ctx=UIGraphicsGetCurrentContext();
+  if(!ctx) { UIGraphicsEndImageContext(); return -1; }
+  BOOL rendered=NO;
+  @try {
+   /* 把整个 window 画进与时间区等大的 context，context 自动只保留左上角 region */
+   rendered=[win drawViewHierarchyInRect:CGRectMake(0,0,sb.size.width,sb.size.height)
+                       afterScreenUpdates:NO];
+  } @catch(__unused NSException *e) { rendered=NO; }
+  if(!rendered) {
+   @try { [win.layer renderInContext:ctx]; rendered=YES; }
+   @catch(__unused NSException *e) { rendered=NO; }
+  }
+  UIImage *shot=UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  if(!rendered || !shot || !shot.CGImage) return -1;
+
+  CGImageRef cg=shot.CGImage;
+  size_t pw=CGImageGetWidth(cg), ph=CGImageGetHeight(cg);
+  if(pw<8 || ph<8) return -1;
+
+  /* 统一转 RGBA8 读像素，屏蔽源 CGImage 像素格式 / 字节序差异 */
+  CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+  size_t bpr=pw*4;
+  unsigned char *buf=(unsigned char *)calloc(ph*bpr,1);
+  if(!buf) { CGColorSpaceRelease(cs); return -1; }
+  CGContextRef bc=CGBitmapContextCreate(buf,pw,ph,8,bpr,cs,kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(cs);
+  if(!bc) { free(buf); return -1; }
+  CGContextDrawImage(bc,CGRectMake(0,0,pw,ph),cg);
+  CGContextRelease(bc);
+
+  long sampled=0, opaque=0, bright=0;
+  double sumLum=0.0;
+  for(size_t y=0;y<ph;y+=2) {
+   for(size_t x=0;x<pw;x+=2) {
+    sampled++;
+    unsigned char *p=buf+y*bpr+x*4;
+    if(p[3]<40) continue;                 /* 透明背景跳过 */
+    opaque++;
+    double lum=(0.2126*p[0]+0.7152*p[1]+0.0722*p[2])/255.0;
+    sumLum+=lum;
+    if(lum>0.55) bright++;
+   }
+  }
+  free(buf);
+  if(opaque<8 || sampled<=0) return -1;   /* 几乎没采到内容，放弃 */
+
+  int dark;
+  double cover=(double)opaque/(double)sampled;
+  if(cover<0.5) {
+   /* 透明状态栏：非透明像素主要是时间文字，亮=白字=深底 */
+   double ratio=(double)bright/(double)opaque;
+   dark=(ratio>=0.35)?1:0;
+  } else {
+   /* 不透明背景：背景占主导，平均亮度决定深浅（亮背景=浅底=黑图标） */
+   double avg=sumLum/(double)opaque;
+   dark=(avg<0.5)?1:0;
+  }
+  static int s_lastPx=-99;
+  if(dark!=s_lastPx) {
+   JBLog("duo detect dark-pixel=%d bright=%ld/%ld cover=%.2f win=%s",
+         dark,bright,opaque,cover,object_getClassName(win));
+   s_lastPx=dark;
+  }
+  return dark;
+ }
+ @catch(NSException *e) {
+  JBLog("duo detect dark-pixel exception: %s", e.name.UTF8String ?: "?");
+  return -1;
+ }
+}
+
 /* 读 STStatusBarData 权威模型并写全局快照。成功返回 YES（调用方据此跳过不可靠的
  * host 合并）；无活跃 bar / 无 data 返回 NO，由调用方走 host 兜底。 */
 static BOOL JBDuoCollectFromDataModel(void) {
@@ -3219,6 +3335,12 @@ static BOOL JBDuoCollectFromDataModel(void) {
   if(s_lastAir!=airOn) {
    JBLog("duo airplane changed %d -> %d bar=%s",s_lastAir,airOn,object_getClassName(bar));
    s_lastAir=airOn;
+   /* 1.0.46：air 切换后系统重建 STUIStatusBar item，开 1.2s 静默窗口；各 bar 的
+    * tick/attach 在此期间跳过 walk 与全量挂载（只保留纯位图重绘），避开"控制中心
+    * 快速点飞行模式"时与系统视图树重建的竞态（自动注销/安全模式加固）。窗口结束后
+    * 下一次 tick（≤1s）自动 walk 自愈、重新隐藏新 glyph。 */
+   JBDuoSetAirQuiet(CFAbsoluteTimeGetCurrent()+1.2);
+   JBLog("duo air quiet on for 1.2s");
   }
   st.airplane=airOn;
  }
@@ -3332,16 +3454,19 @@ void JBDuoPollCollect(void) {
   * 深浅并写回全局 dark（绘制层按 DuoAdaptiveColor 决定是否采用）。仅在结果变化
   * 时更新快照并打一条日志；bar tick 的 memcmp 检测到 dark 变化即自动重绘。 */
  {
-  /* 1.0.45：改为遍历所有活跃 bar 聚合投票（旧实现只取 JBDuoFindActiveDataBar 一个，
-   * 异常/深色样式实例会带偏）。每次 poll 重新检测，仅当全局 dark 真正变化才写快照
-   * （bar tick 的 memcmp 据此重绘）；样本明细日志由 JBDuoDetectDark 去重。 */
-  int dc=JBDuoDetectDarkAggregated();
+  /* 1.0.46：优先像素级权威检测（直接截取状态栏时间区实际像素，根治浅色设置页被误判
+   * 深底画白标）；采样失败（截图 API 异常 / 无 window）回退多 bar 视图聚合投票
+   * （1.0.45，且本轮已把遍历根提升到 window 以覆盖左侧时间 label）。每次 poll 重新
+   * 检测，仅当全局 dark 真正变化才写快照（bar tick 的 memcmp 据此重绘）。 */
+  int dc=JBDuoDetectDarkByPixels();
+  const char *darkSrc="pixel";
+  if(dc<0) { dc=JBDuoDetectDarkAggregated(); darkSrc="aggregated"; }
   if(dc>=0) {
    JBDuoState ds=JBDuoStateGet();
    if(ds.dark!=dc) {
     ds.dark=dc;
     JBDuoStateUpdate(&ds);
-    JBLog("duo dark state -> %d (aggregated bars)",dc);
+    JBLog("duo dark state -> %d (%s)",dc,darkSrc);
    }
   }
  }

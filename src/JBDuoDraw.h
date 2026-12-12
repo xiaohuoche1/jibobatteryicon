@@ -78,6 +78,13 @@ typedef struct {
 void JBDuoStateUpdate(const JBDuoState *s);
 JBDuoState JBDuoStateGet(void);
 
+/* 1.0.46 飞行模式切换静默窗口：air 0↔1 变化时由采集层设置截止时间（CFAbsoluteTime
+ * 秒）。窗口内视图层暂停 walk/attach 等对系统状态栏视图树的遍历与修改，避开
+ * STUIStatusBar item（Airplane/WiFi/Cellular）增删重建的竞态——真机反馈"控制中心
+ * 快速点飞行模式数次会自动注销/进安全模式"的核心缓解。窗口外自动恢复。 */
+void JBDuoSetAirQuiet(double untilAbs);
+int  JBDuoAirQuiet(void);
+
 /* 一份默认偏好（原装极简：无数字/闪电/配色/制式，整体 100%）。 */
 JBDuoPrefs JBDuoDefaultPrefs(void);
 
@@ -91,6 +98,15 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
  * 返回的 CGImage 由调用方 CGImageRelease。 */
 CGImageRef JBDuoCreateImage(double wPt, double hPt, double scale,
                              const JBDuoState *st, const JBDuoPrefs *pf);
+
+/* 1.0.46：带第三方 WiFi 图标快照的渲染。wifiGlyph 为系统 WiFi glyph 在被隐藏前
+ * 捕获的快照 CGImage（取其 alpha 作蒙版），非 NULL 时环心 WiFi 用它按 Duo 主题色
+ * 染色绘制（形状跟随任意第三方 WiFi 图标插件：替换 image / layer.contents /
+ * drawRect / 子视图均生效）；NULL 时回退内置矢量 WiFi。调用方持有 CGImage，
+ * 本函数同步绘制期间有效，不做跨调用持有。 */
+CGImageRef JBDuoCreateImageWithWifi(double wPt, double hPt, double scale,
+                                    const JBDuoState *st, const JBDuoPrefs *pf,
+                                    CGImageRef wifiGlyph);
 
 #ifdef __cplusplus
 }
