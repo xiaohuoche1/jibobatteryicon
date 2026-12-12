@@ -3021,48 +3021,101 @@ static NSString *JBDuoFindNetTextInBar(UIView *bar) {
  return fallback;
 }
 
+/* VPN 兜底：在活跃状态栏子树找可见的 VPN 指示视图（类名含 VPN，如
+ * STUIStatusBarVPN.../_UIStatusBarVPN... 徽章）。仅当 STStatusBarData 没有
+ * vpnEntry 时使用；找到可见视图即认为 VPN 连接中。stack 迭代、无 block。 */
+static BOOL JBDuoFindVpnInBar(UIView *bar) {
+ if(!bar) return NO;
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
+ int guard=0;
+ while(stack.count && guard<1000) {
+  guard++;
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  if(!v) continue;
+  if(!v.hidden && v.alpha>=0.1) {
+   const char *cn=object_getClassName(v);
+   if(cn && strstr(cn,"VPN")!=NULL) return YES;
+  }
+  for(UIView *sub in v.subviews) [stack addObject:sub];
+ }
+ return NO;
+}
+
 /* 1.0.43#37 自适应黑白：在活跃状态栏子树内读取系统前景色（时间/运营商文字的
  * textColor，电池/信号 glyph 的 bodyColor/foregroundColor/tintColor），判断当前
  * 背景深浅。复用 JBIconOutlineForRGB 的中性色判定（充电绿/蓝 tint 等彩色会被
  * 过滤，避免误判）。返回 Duo 语义：1=深底（Duo 用白），0=浅底（Duo 用黑），
  * -1=无法判断（调用方保留上次值）。stack 迭代、无 block；Duo 自身 UIImageView
  * 不响应 textColor/bodyColor 且 tintColor 为 nil，不会污染结果。 */
+/* 用视图 trait 解析动态颜色；解析失败再用主屏幕 trait 兜底（部分状态栏视图的
+ * traitCollection 在布局瞬间可能未同步外观）。返回 JBOutlineForUIColor 的 0/1/-1。 */
+static int JBDuoColorChoice(UIColor *color,UITraitCollection *traits) {
+ if(!color) return -1;
+ int ch=JBOutlineForUIColor(color,traits);
+ if(ch<0 && traits) {
+  UITraitCollection *screen=[UIScreen mainScreen].traitCollection;
+  if(screen && screen!=traits) ch=JBOutlineForUIColor(color,screen);
+ }
+ return ch;
+}
+/* 1.0.43#44 自适应加固（真机反馈：浅色/白底多次切换后 Duo 仍是白图标）：
+ * 旧实现"最高优先级取第一个有效样本"，且 pri=2/1 不检查可见性，可能读到被 Duo
+ * 隐藏的白色 glyph 或某个异常视图，一旦误判又被 poll 的 s_lastDark 缓存锁死。
+ * 新实现：①只采【可见】视图（hidden/alpha 不足直接跳过）；②文字 textColor 为主
+ * 信号、glyph 私有前景色/tintColor 为辅助，各自收集后【多数投票】，不再取第一个；
+ * ③跳过 UIImageView（Duo 位图自身与图片视图不参与，避免 tint 污染）；
+ * ④结果/样本数变化时打一条诊断日志。返回 Duo 语义：1=深底(白图标) 0=浅底(黑图标) -1=未知。 */
 static int JBDuoDetectDark(UIView *bar) {
  if(!bar) return -1;
+ NSMutableArray *textVotes=[NSMutableArray array];
+ NSMutableArray *glyphVotes=[NSMutableArray array];
  NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
- int guard=0,bestChoice=-1,bestPri=-1;
+ int guard=0;
  while(stack.count && guard<2000) {
   guard++;
   UIView *v=stack.lastObject;
   [stack removeLastObject];
   if(!v) continue;
-  int choice=-1,pri=0;
-  /* 优先级 3：可见文字视图 textColor（时间/运营商，随壁纸黑白，最可靠）。
-   * 必须可见：被 Duo/系统隐藏的旧 label 颜色可能与当前前景不一致，跳过，
-   * 避免遍历先命中隐藏 label 而误判；彩色文字会被 JBOutlineForUIColor 过滤。 */
-  if(!v.hidden && v.alpha>=0.1 && [v respondsToSelector:@selector(textColor)]) {
+  /* 不可见视图（含被 Duo 隐藏的原生 glyph）的颜色是旧外观残留，绝不采样 */
+  if(v.hidden || v.alpha<0.1) {
+   for(UIView *sub in v.subviews) [stack addObject:sub];
+   continue;
+  }
+  UITraitCollection *tr=v.traitCollection;
+  BOOL isImage=[v isKindOfClass:UIImageView.class];
+  /* 主信号：可见文字视图 textColor（时间/运营商/制式，随壁纸黑白，最可靠） */
+  if(!isImage && [v respondsToSelector:@selector(textColor)]) {
    UIColor *tc=((UIColor*(*)(id,SEL))objc_msgSend)(v,@selector(textColor));
-   int ch=JBOutlineForUIColor(tc,v.traitCollection);
-   if(ch>=0){choice=ch;pri=3;}
+   int ch=JBDuoColorChoice(tc,tr);
+   if(ch>=0) [textVotes addObject:@(ch)];
   }
-  /* 优先级 2：电池/信号 glyph 私有前景色 bodyColor/foregroundColor */
-  if(choice<0) {
+  /* 辅助信号：电池/信号 glyph 私有前景色 bodyColor/foregroundColor（仅可见） */
+  if(!isImage) {
    for(NSString *name in @[JBStr("bodyColor"),JBStr("foregroundColor")]) {
-    int ch=JBOutlineForUIColor(JBObjectGetter(v,name),v.traitCollection);
-    if(ch>=0){choice=ch;pri=2;break;}
+    int ch=JBDuoColorChoice(JBObjectGetter(v,name),tr);
+    if(ch>=0){[glyphVotes addObject:@(ch)];break;}
    }
+   /* 最低优先级：tintColor（仅中性黑白/灰被接受，彩色被过滤） */
+   int ch=JBDuoColorChoice(v.tintColor,tr);
+   if(ch>=0) [glyphVotes addObject:@(ch)];
   }
-  /* 优先级 1：tintColor（仅中性黑白/灰会被接受，彩色被 JBIconOutlineForRGB 过滤） */
-  if(choice<0) {
-   int ch=JBOutlineForUIColor(v.tintColor,v.traitCollection);
-   if(ch>=0){choice=ch;pri=1;}
-  }
-  if(choice>=0 && pri>bestPri){bestPri=pri;bestChoice=choice;}
   for(UIView *sub in v.subviews) [stack addObject:sub];
  }
- if(bestChoice<0) return -1;
- /* JBOutlineForUIColor：1=深色前景（浅底）→ Duo 黑 dark=0；0=浅色前景（深底）→ Duo 白 dark=1 */
- return bestChoice==0 ? 1 : 0;
+ NSArray *votes=textVotes.count?textVotes:glyphVotes;
+ if(votes.count==0) return -1;
+ int light=0; /* choice==0 = 浅色前景 = 深底 */
+ for(NSNumber *n in votes) if(n.intValue==0) light++;
+ int dark=(light*2 >= (int)votes.count)?1:0;
+ static int s_lastDark=-99;
+ static NSUInteger s_lastText=0,s_lastGlyph=0;
+ if(dark!=s_lastDark || textVotes.count!=s_lastText || glyphVotes.count!=s_lastGlyph) {
+  JBLog("duo detect dark=%d text=%lu glyph=%lu light=%d/%lu bar=%s",
+        dark,(unsigned long)textVotes.count,(unsigned long)glyphVotes.count,
+        light,(unsigned long)votes.count,object_getClassName(bar));
+  s_lastDark=dark; s_lastText=textVotes.count; s_lastGlyph=glyphVotes.count;
+ }
+ return dark;
 }
 
 /* 读 STStatusBarData 权威模型并写全局快照。成功返回 YES（调用方据此跳过不可靠的
@@ -3093,6 +3146,13 @@ static BOOL JBDuoCollectFromDataModel(void) {
   * （dump 日志列出全部属性，真机若没有该 entry 再补 item hook 兜底）。 */
  id air=JBDuoDataEntry(data,"airplaneModeEntry");
  if(air) st.airplane=JBDuoEntryEnabled(air)?1:0;
+
+ /* VPN：优先 vpnEntry.isEnabled（STStatusBarData 权威模型，首次 dump 会列出属性名）；
+  * 该版本无此字段时，用活跃状态栏子树里可见的 VPN 指示视图兜底。每次成功采集都
+  * 明确写 0/1，避免上一次 VPN 状态残留。 */
+ id vpn=JBDuoDataEntry(data,"vpnEntry");
+ if(vpn) st.vpn=JBDuoEntryEnabled(vpn)?1:0;
+ else st.vpn=JBDuoFindVpnInBar(bar)?1:0;
 
  /* 主卡蜂窝：cellularEntry.displayValue=信号格数，isEnabled=是否启用 */
  id cell=JBDuoDataEntry(data,"cellularEntry");
@@ -3155,9 +3215,9 @@ static BOOL JBDuoCollectFromDataModel(void) {
 
  JBDuoStateUpdate(&st);
  JBDuoDumpDataModel(data,bar,cell,cell2);
- JBLog("duo model ok bar=%s wifi=%d/%d cell=%d/%d sec=%d/%d net='%s' secField=%s air=%d",
+ JBLog("duo model ok bar=%s wifi=%d/%d cell=%d/%d sec=%d/%d net='%s' secField=%s air=%d vpn=%d",
        object_getClassName(bar),st.wifiOn,st.wifiBars,st.cellBars,st.cellTotal,
-       st.cellBars2,st.dualSim,st.netType,secName,(int)st.airplane);
+       st.cellBars2,st.dualSim,st.netType,secName,(int)st.airplane,(int)st.vpn);
  return YES;
 }
 
@@ -3171,7 +3231,6 @@ void JBDuoPollCollect(void) {
  BOOL cLive=NO,cHidden=NO,cGot=NO;
  JBDuoState now;
  static int s_lastWifi=-1,s_lastBars=-1,s_lastDual=-1,s_lastDualSim=-1;
- static int s_lastDark=-1;
  static char s_lastNet[16]={0};
  if(!JBDuoActive()) return;
 
@@ -3197,13 +3256,18 @@ void JBDuoPollCollect(void) {
   * 深浅并写回全局 dark（绘制层按 DuoAdaptiveColor 决定是否采用）。仅在结果变化
   * 时更新快照并打一条日志；bar tick 的 memcmp 检测到 dark 变化即自动重绘。 */
  {
+  /* 1.0.43#44：不再用 s_lastDark 缓存闸门——旧逻辑在检测持续返回同一错误值时会
+   * 锁死，背景变浅后也无法纠正。每次 poll 都重新检测，仅当全局 dark 真正变化时
+   * 才写快照（bar tick 的 memcmp 会据此重绘）；样本明细日志由 JBDuoDetectDark 去重。 */
   UIView *darkBar=JBDuoFindActiveDataBar();
   int dc=JBDuoDetectDark(darkBar);
-  if(dc>=0 && dc!=s_lastDark) {
+  if(dc>=0) {
    JBDuoState ds=JBDuoStateGet();
-   if(ds.dark!=dc) { ds.dark=dc; JBDuoStateUpdate(&ds); }
-   JBLog("duo dark=%d bar=%s",dc,darkBar?object_getClassName(darkBar):"(nil)");
-   s_lastDark=dc;
+   if(ds.dark!=dc) {
+    ds.dark=dc;
+    JBDuoStateUpdate(&ds);
+    JBLog("duo dark state -> %d bar=%s",dc,darkBar?object_getClassName(darkBar):"(nil)");
+   }
   }
  }
 
@@ -3551,7 +3615,7 @@ static void JBReload(void) {
  if(JBDuoNumPos<0) JBDuoNumPos=0; if(JBDuoNumPos>2) JBDuoNumPos=2;
  JBDuoFontScale=JBDoublePref("DuoFontScale",1.0);
  if(!(JBDuoFontScale>0.0)||!isfinite(JBDuoFontScale)) JBDuoFontScale=1.0;
- if(JBDuoFontScale<0.7) JBDuoFontScale=0.7; if(JBDuoFontScale>1.5) JBDuoFontScale=1.5;
+ if(JBDuoFontScale<0.7) JBDuoFontScale=0.7; if(JBDuoFontScale>2.0) JBDuoFontScale=2.0;
  JBDuoBolt=JBBoolPref("DuoBolt",NO);
  JBDuoStateColor=JBBoolPref("DuoStateColor",NO);
  JBDuoNetType=JBBoolPref("DuoNetType",NO);

@@ -343,7 +343,7 @@ static void JBStepperApply(const char *kind, double value) {
         if (value > 20.0) value = 20.0;
     } else if (JBEq(kind, "duoFontScale")) {
         if (value < 0.70) value = 0.70;
-        if (value > 1.50) value = 1.50;
+        if (value > 2.00) value = 2.00;
     } else if (JBEq(kind, "duoSize")) {
         if (value < 0.50) value = 0.50;
         if (value > 1.50) value = 1.50;

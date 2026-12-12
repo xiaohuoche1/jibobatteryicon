@@ -46,9 +46,11 @@ static void JBDuoLog(const char *format, ...) {
     fclose(file);
 }
 
-/* 关联对象 key：container -> 对应 bar；glyph -> 被我们隐藏前的原始 hidden(NSNumber BOOL)。 */
+/* 关联对象 key：container -> 对应 bar；glyph -> 被我们隐藏前的原始 hidden(NSNumber BOOL)；
+ * 祖先视图 -> 被我们临时打开 userInteractionEnabled 前的原始值(NSNumber BOOL)。 */
 static const char JBDuoBarKey = 0;
 static const char JBDuoHiddenKey = 0;
+static const char JBDuoTouchOrigKey = 0;
 
 /* 判定一个视图类是否为原生电池/WiFi/信号/蜂窝/飞行模式 glyph（C 字符串匹配，
  * 不产生 CFString 字面量）。DuoBar 同款类名策略。 */
@@ -87,9 +89,10 @@ BOOL JBDuoIsControlCenterView(UIView *v) {
     return NO;
 }
 
-/* 当前是否存在可见的控制中心窗口。覆盖"控制中心复用主屏状态栏实例"的情况：
- * 此时主屏 bar 自身不在控制中心视图子树内，视图链检测不到，需全局窗口检测。
- * 仅在 bar tick（每秒）/attach 时调用，遍历窗口数量很少，开销可忽略。 */
+/* 当前是否存在可见的控制中心窗口（诊断/备用）。1.0.43#44 起主屏 bar 的生命周期
+ * 不再使用本函数：全局窗口检测在控制中心关闭动画/window 残留期间会延迟解除，误拆
+ * 主屏 bar，造成"先露原生、过约 1 秒才回 Duo"的闪烁；主屏/控制中心 bar 一律以
+ * JBDuoIsControlCenterView(视图链) 精确判定。本函数保留供日志与未来特殊机型兜底。 */
 BOOL JBDuoControlCenterVisible(void) {
     @try {
         UIApplication *app = [UIApplication sharedApplication];
@@ -145,6 +148,45 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 可点击的 Duo 图像视图：直接在 touchesEnded 判定 tap 并 target-action  */
+/* （不用 UITapGestureRecognizer，避免与状态栏系统手势竞争；移动<=10pt 才算点击） */
+/* ------------------------------------------------------------------ */
+@interface JBDuoTapImageView : UIImageView
+@property (nonatomic, weak) id tapTarget;
+@property (nonatomic) SEL tapAction;
+@property (nonatomic, assign) CGPoint jbStart;
+@end
+
+@implementation JBDuoTapImageView
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    UITouch *t = touches.anyObject;
+    if (t) self.jbStart = [t locationInView:self];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    UITouch *t = touches.anyObject;
+    if (!t || !self.tapTarget || !self.tapAction) return;
+    CGPoint end = [t locationInView:self];
+    CGFloat dx = end.x - self.jbStart.x;
+    CGFloat dy = end.y - self.jbStart.y;
+    if (dx * dx + dy * dy <= 100.0) {
+        if ([self.tapTarget respondsToSelector:self.tapAction]) {
+            ((void (*)(id, SEL))objc_msgSend)(self.tapTarget, self.tapAction);
+        }
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    self.jbStart = CGPointZero;
+}
+
+@end
+
+/* ------------------------------------------------------------------ */
 /* 单个状态栏容器上的 Duo 聚合视图                                      */
 /* ------------------------------------------------------------------ */
 @interface JBDuoBarView : NSObject {
@@ -156,9 +198,13 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     /* 控制中心场景临时抑制：YES=控制中心下拉中，已 teardown 恢复原生 glyph 并移除
      * 圆环；退出控制中心后由 tick 检测到 cc=NO 自动 attach 恢复。 */
     BOOL _sceneSuppressed;
+    /* 点击 peek：YES=用户点了圆环，当前临时露出原生状态栏，_peekAt 记录进入时间，
+     * tick 每秒检查超过 3 秒自动 collapsePeek 换回 Duo。 */
+    BOOL _peekNative;
+    NSTimeInterval _peekAt;
 }
 
-@property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, strong) JBDuoTapImageView *imageView;
 @property (nonatomic, weak) UIView *container;
 @property (nonatomic, weak) UIView *anchor;
 @property (nonatomic, assign) CGRect unionFrame;
@@ -190,11 +236,14 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 
 - (void)installImageView {
     if (self.imageView) return;
-    UIImageView *view = [[UIImageView alloc] initWithFrame:CGRectZero];
+    JBDuoTapImageView *view = [[JBDuoTapImageView alloc] initWithFrame:CGRectZero];
     view.contentMode = UIViewContentModeScaleAspectFit;
     view.backgroundColor = UIColor.clearColor;
-    /* Duo 圆图不接收触摸（单击展开功能已删除），避免拦截状态栏手势 */
-    view.userInteractionEnabled = NO;
+    /* 1.0.43#44 恢复点击交互：点圆环临时露出原生状态栏 3 秒（带淡出/淡入动画）。
+     * 仅圆环小区域接收触摸，不影响状态栏其他区域的下拉/控制中心/通知手势。 */
+    view.userInteractionEnabled = YES;
+    view.tapTarget = self;
+    view.tapAction = JBDSel("duoTapped");
     view.layer.zPosition = 1000;
     self.imageView = view;
 }
@@ -302,6 +351,119 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* 点击 peek：临时恢复原生状态栏 3 秒 + 淡出/淡入动画                    */
+/* ------------------------------------------------------------------ */
+
+/* UIKit hit-test 要求 window→imageView 路径上所有视图 userInteractionEnabled=YES，
+ * 否则圆环收不到触摸。状态栏某层容器可能默认 NO（纯展示），临时打开并把原值存入
+ * 关联对象，teardown 时恢复，避免污染系统视图状态。 */
+- (void)ensureTouchableChain {
+    UIView *v = self.container;
+    int patched = 0;
+    while (v) {
+        if (!v.userInteractionEnabled) {
+            if (!objc_getAssociatedObject(v, &JBDuoTouchOrigKey)) {
+                objc_setAssociatedObject(v, &JBDuoTouchOrigKey, @(NO),
+                                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            v.userInteractionEnabled = YES;
+            patched++;
+        }
+        v = v.superview;
+    }
+    if (patched > 0) JBDuoLog("touch chain patched %d ancestor(s) enabled=YES", patched);
+}
+
+- (void)restoreTouchChain {
+    UIView *v = self.container;
+    while (v) {
+        NSNumber *orig = objc_getAssociatedObject(v, &JBDuoTouchOrigKey);
+        if (orig) {
+            v.userInteractionEnabled = orig.boolValue;
+            objc_setAssociatedObject(v, &JBDuoTouchOrigKey, nil,
+                                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        v = v.superview;
+    }
+}
+
+/* 进入 peek：Duo 圆图淡出 + 缩小（forwards 保持终态透明），同时立即恢复原生 glyph。
+ * 不设 imageView.hidden，让淡出动画可见；model 的 opacity/transform 始终为 1/identity，
+ * 仅动画 presentation 变化，因此无需 completion block（SB 侧禁 block）。 */
+- (void)playPeekOutAnimation {
+    if (!self.imageView) return;
+    CALayer *layer = self.imageView.layer;
+    [layer removeAnimationForKey:@"jbPeekInFade"];
+    [layer removeAnimationForKey:@"jbPeekInScale"];
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @1;
+    fade.toValue = @0;
+    fade.duration = 0.28;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    fade.fillMode = kCAFillModeForwards;
+    fade.removedOnCompletion = NO;
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @1;
+    scale.toValue = @0.82;
+    scale.duration = 0.28;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    scale.fillMode = kCAFillModeForwards;
+    scale.removedOnCompletion = NO;
+    [layer addAnimation:fade forKey:@"jbPeekOutFade"];
+    [layer addAnimation:scale forKey:@"jbPeekOutScale"];
+}
+
+/* 退出 peek：清掉淡出保持态，Duo 从透明/0.82 淡入放大回 1。动画默认结束即移除，
+ * presentation 回到 model 值（opacity=1、scale=1），无跳变、无需回调。 */
+- (void)playPeekInAnimation {
+    if (!self.imageView) return;
+    CALayer *layer = self.imageView.layer;
+    [layer removeAllAnimations];
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0;
+    fade.toValue = @1;
+    fade.duration = 0.32;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @0.82;
+    scale.toValue = @1;
+    scale.duration = 0.32;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [layer addAnimation:fade forKey:@"jbPeekInFade"];
+    [layer addAnimation:scale forKey:@"jbPeekInScale"];
+}
+
+/* 点击圆环：在「显示 Duo」与「临时恢复原生状态栏」之间切换；peek 中再点立即收回。 */
+- (void)duoTapped {
+    if (!self.enabled || !self.imageView) return;
+    if (self->_peekNative) {
+        [self collapsePeek];
+        return;
+    }
+    self->_peekNative = YES;
+    self->_peekAt = [NSDate timeIntervalSinceReferenceDate];
+    [self restoreGlyphs];
+    [self playPeekOutAnimation];
+    JBDuoLog("tap peek open container=%s",
+             self.container ? class_getName(self.container.class) : "(nil)");
+}
+
+- (void)collapsePeek {
+    if (!self->_peekNative) return;
+    self->_peekNative = NO;
+    self->_peekAt = 0.0;
+    if (self.enabled && self.container && self.imageView) {
+        self.unionFrame = CGRectNull;
+        [self walkGlyphsIn:self.container container:self.container hide:YES];
+        [self layoutImage];
+        self.imageView.hidden = NO;
+        [self refreshImage];
+        [self playPeekInAnimation];
+    }
+    JBDuoLog("tap peek close");
+}
+
 - (void)setEnabled:(BOOL)on {
     if (_enabled == on) {
         /* 状态相同也要保证关闭路径幂等清理（manager 每次 reload 都会同步） */
@@ -310,6 +472,8 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     }
     _enabled = on;
     if (on) {
+        self->_peekNative = NO;
+        self->_peekAt = 0.0;
         self.imageView.hidden = NO;
         [self attach];
     } else {
@@ -319,8 +483,12 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 
 /* 关闭 / 总开关关闭：恢复全部原生 glyph、移除聚合视图、清空定位。 */
 - (void)teardown {
+    self->_peekNative = NO;
+    self->_peekAt = 0.0;
+    [self restoreTouchChain];
     [self restoreGlyphs];
     if (self.imageView) {
+        [self.imageView.layer removeAllAnimations];
         [self.imageView removeFromSuperview];
         self.imageView.hidden = YES;
     }
@@ -329,15 +497,18 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 
 - (void)attach {
     if (!self.enabled || !self.container) return;
-    /* 控制中心下拉时其独立状态栏也可见，绝不能注入：跳过本次挂载，由 tick 场景
-     * 状态机在控制中心关闭后重新 attach（attachWithAnchor 入口也有同样拦截）。 */
-    if (JBDuoIsControlCenterView(self.container) || JBDuoControlCenterVisible()) return;
+    /* 1.0.43#44：只按"本 bar 视图链是否属于控制中心"精确拦截控制中心自己的独立
+     * 状态栏实例；不再用全局 JBDuoControlCenterVisible()——它在控制中心关闭动画/window
+     * 残留期间会延迟解除，把主屏 bar 的重新 attach 也挡住，导致关闭后先露原生、
+     * 过约 1 秒才回 Duo 的闪烁。主屏 bar 视图链不含 CCUI，正常挂载。 */
+    if (JBDuoIsControlCenterView(self.container)) return;
     [self installImageView];
     if (self.imageView.superview != self.container) {
         [self.imageView removeFromSuperview];
         [self.container addSubview:self.imageView];
     }
     [self.container bringSubviewToFront:self.imageView];
+    [self ensureTouchableChain];
     self.unionFrame = CGRectNull;
     self->_glyphHitCount = 0;
     self->_glyphNames[0] = '\0';
@@ -407,10 +578,12 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 - (void)tick {
     if (!self.enabled) return;
 
-    /* 控制中心场景状态机：下拉控制中心时临时拆除 Duo（restoreGlyphs 精确恢复原生
-     * glyph、移除圆环），关闭后自动重新挂载。对"控制中心独立状态栏实例"（视图链命中）
-     * 与"复用主屏状态栏实例"（全局可见窗口命中）两种情况都生效。 */
-    BOOL cc = JBDuoIsControlCenterView(self.container) || JBDuoControlCenterVisible();
+    /* 控制中心场景状态机（1.0.43#44 修正）：只对"视图链确实属于控制中心"的独立
+     * 状态栏 bar 做临时拆除；主屏 bar 绝不能因全局控制中心窗口可见而 teardown，否则
+     * 关闭控制中心后要等全局检测解除 + 下一次 tick 才重新挂载，露出原生状态栏，形成
+     * "短暂回原生、过一会才变回 Duo"的闪烁。主屏 bar 在控制中心覆盖期间维持 Duo 不动
+     * （本就被遮挡），关闭后立即仍是 Duo。 */
+    BOOL cc = JBDuoIsControlCenterView(self.container);
     if (cc) {
         if (!self->_sceneSuppressed) {
             self->_sceneSuppressed = YES;
@@ -429,6 +602,15 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
         [self attach];
         return;
     }
+
+    /* 点击 peek：临时露出原生状态栏，满 3 秒自动收回（再点一次立即收回）。
+     * 超时判断放在每秒 tick，不引入 dispatch_after/block。 */
+    if (self->_peekNative && self->_peekAt > 0.0) {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - self->_peekAt > 3.0) [self collapsePeek];
+    }
+    /* peek 期间原生 glyph 可见、Duo 圆图透明：不做 walkHide/layout/重绘，避免打断动画 */
+    if (self->_peekNative) return;
 
     /* 自愈：容器重建 / imageView 被系统移除时重新挂载 */
     if (self.anchor.window &&
@@ -573,9 +755,9 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     if (!self.enabled || !anchor || !anchor.window) return;
     UIView *container = [self findStatusBarContainer:anchor];
     if (!container) return;
-    /* 控制中心场景：不为其独立状态栏建 bar、也不挂载；已存在的主屏 bar 由 tick
-     * 场景状态机统一抑制/恢复。 */
-    if (JBDuoIsControlCenterView(container) || JBDuoControlCenterVisible()) return;
+    /* 控制中心场景（1.0.43#44）：只按视图链精确排除控制中心自己的独立状态栏，
+     * 不再用全局窗口检测，避免控制中心关闭动画/window 残留期间误挡主屏 bar 重建挂载。 */
+    if (JBDuoIsControlCenterView(container)) return;
 
     JBDuoBarView *bar = objc_getAssociatedObject(container, &JBDuoBarKey);
     if (!bar) {

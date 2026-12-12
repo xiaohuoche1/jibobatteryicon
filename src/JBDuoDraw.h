@@ -52,6 +52,7 @@ typedef struct {
     char netType2[16];  /* 副卡制式（预留，首版不绘制） */
     int airplane;       /* 1=飞行模式（airplaneModeEntry 启用），环心画飞机剪影 */
     int dark;           /* 1=深色背景用白图标；0=浅色背景用黑图标 */
+    int vpn;            /* 1=VPN 连接中（vpnEntry 启用/状态栏 VPN 视图可见），WiFi 与 5G 染系统蓝 */
 } JBDuoState;
 
 /* 绘制偏好：由 JBTweak.m 读偏好域 local.jibo.batteryicon 后填充。

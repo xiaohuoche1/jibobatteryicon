@@ -51,6 +51,10 @@ static const double DUO_DOT_ANG8[8] = { 135.9, 123.0, 110.3, 97.4, 82.6, 69.7, 5
 #define DUO_WX        540.02   /* WiFi 圆心 */
 #define DUO_WY        343.43
 #define DUO_W_W       27.0     /* WiFi 弧线宽 */
+/* 环心内容统一垂直锚点：单独显示的 WiFi（包围盒中心≈272.5）与 5G/4G 文字都对齐
+ * 到这里，保证 WiFi↔5G 切换时中心线一致、不上下跳。几何环心 DUO_CY=266.38，
+ * 取 270 做轻微光学补偿（底部有信号点）。旧值 306 让 5G 偏下约 38 单位（≈7pt）。 */
+#define DUO_CONTENT_CY 270.0
 static const double DUO_W_R[3] = { 32.2, 80.5, 133.2 }; /* 内 -> 外（点亮顺序） */
 #define DUO_W_A0      229.7
 #define DUO_W_A1      310.7
@@ -352,6 +356,10 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
      * 关闭时固定近黑（保持原装极简外观，与旧版一致）。 */
     DuoCol ink = duoInkFor(st, pf);
     DuoCol active = duoActiveColor(st, pf, ink);
+    /* VPN 连接中：环心 WiFi 图标与 5G/4G 制式统一染系统蓝（#0A84FF，深浅底均清晰），
+     * 与 iOS/其他状态栏插件的 VPN 变色一致；仅作用于 WiFi/制式，不影响电量环与信号点。 */
+    DuoCol vpnCol = duoCol(10.0/255.0, 132.0/255.0, 1.0);
+    DuoCol centerInk = st->vpn ? vpnCol : ink;
 
     int pct = duoClampI(st->batteryPct, 0, 100);
     int cell = duoClampI(st->cellBars, 0, 4);
@@ -435,7 +443,7 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     if (showBolt) {
         /* 充电：有 WiFi 则保留弧（center 模式缩小上移），中心叠闪电 */
         if (st->wifiOn)
-            duoWifi(c, wifiBars, ink,
+            duoWifi(c, wifiBars, centerInk,
                     centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
         if (centerMode)
             duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, active, 1.0);
@@ -445,17 +453,18 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
         /* 飞行模式：环心飞机剪影（不画 WiFi/制式/中心数字，避免拥挤） */
         duoAirplane(c, ink, 1.0);
     } else if (showNet) {
-        /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE（垂直居中） */
-        duoText(c, st->netType, DUO_CX, 306.0, 104.0 * fs, ink);
+        /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE，对齐统一中心线 DUO_CONTENT_CY
+         * （旧值 306 偏下约 38 单位，切换 WiFi↔5G 时上下跳）；VPN 时染系统蓝。 */
+        duoText(c, st->netType, DUO_CX, DUO_CONTENT_CY, 104.0 * fs, centerInk);
     } else {
         /* 常规：WiFi（center 模式缩小上移）+ 环内大数字 */
         if (st->wifiOn)
-            duoWifi(c, wifiBars, ink,
+            duoWifi(c, wifiBars, centerInk,
                     centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
         if (centerMode) {
             char buf[16];
             snprintf(buf, sizeof(buf), "%d", pct);
-            duoText(c, buf, DUO_CX, 352.0, 108.0 * fs, ink);
+            duoText(c, buf, DUO_CX, 352.0, 118.0 * fs, ink);
         }
     }
     CGContextRestoreGState(c);
@@ -464,7 +473,7 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     if (numPos == JB_DUO_NUM_RING) {
         char buf[16];
         snprintf(buf, sizeof(buf), "%d", pct);
-        duoText(c, buf, DUO_CX, 76.0, 54.0 * fs, ink);
+        duoText(c, buf, DUO_CX, 76.0, 58.0 * fs, ink);
     }
 }
 
@@ -487,7 +496,7 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
     p.offY      = duoClampD(p.offY, -60.0, 60.0);
     p.centerX   = duoClampD(p.centerX, -30.0, 30.0);
     p.centerY   = duoClampD(p.centerY, -30.0, 30.0);
-    p.fontScale = duoClampD(p.fontScale, 0.7, 1.5);
+    p.fontScale = duoClampD(p.fontScale, 0.7, 2.0);
     p.numPos    = duoClampI(p.numPos, 0, 2);
     p.bolt       = p.bolt ? 1 : 0;
     p.stateColor = p.stateColor ? 1 : 0;
