@@ -28,6 +28,15 @@ NS_ASSUME_NONNULL_BEGIN
  * 仅靠 Apply 采集会停在旧值/空值，故由 JBDuoManager 定时器在启用时每秒调用。 */
 void JBDuoPollCollect(void);
 
+/* 控制中心场景识别（iOS15–17 由 SpringBoard 的 SBControlCenter 系列与 CCUI 系列
+ * 类承载，其顶部有独立状态栏实例）：
+ *   JBDuoIsControlCenterView —— 视图是否处于控制中心层级（沿 superview 链与 window）；
+ *   JBDuoControlCenterVisible —— 当前是否存在可见的控制中心窗口（覆盖控制中心复用
+ *                                 主屏状态栏实例的情况）。
+ * 控制中心下拉时 Duo 必须完全不注入并恢复原生 glyph，关闭后再自动恢复。 */
+BOOL JBDuoIsControlCenterView(UIView *v);
+BOOL JBDuoControlCenterVisible(void);
+
 @interface JBDuoManager : NSObject
 
 + (instancetype)shared;

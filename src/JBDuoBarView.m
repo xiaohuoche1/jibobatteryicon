@@ -64,6 +64,86 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
            (strstr(name, "Airplane") != NULL); /* 覆盖 AirplaneMode/AirplaneView 等飞行 glyph */
 }
 
+/* 控制中心类名识别：iOS15–17 控制中心由 SpringBoard 的 SBControlCenter 系列与
+ * CCUI 系列框架承载（SBControlCenterController/Window、CCUIControlCenter* 等），
+ * 类名均含驼峰关键词。用 C 串 strstr 匹配，不产生 CFString 字面量。 */
+static BOOL JBDuoNameIsControlCenter(const char *name) {
+    if (!name) return NO;
+    return (strstr(name, "ControlCenter") != NULL) ||
+           (strstr(name, "CCUI") != NULL);
+}
+
+/* 视图是否处于控制中心层级：沿 superview 链（含自身 window）找特征类名。
+ * 覆盖"控制中心使用独立状态栏实例"的情况（其 glyph/container 都在控制中心子树内）。 */
+BOOL JBDuoIsControlCenterView(UIView *v) {
+    if (!v) return NO;
+    UIView *cur = v;
+    for (int i = 0; cur && i < 32; i++, cur = cur.superview) {
+        const char *cn = class_getName(cur.class);
+        if (JBDuoNameIsControlCenter(cn)) return YES;
+        UIWindow *w = cur.window;
+        if (w && JBDuoNameIsControlCenter(class_getName(w.class))) return YES;
+    }
+    return NO;
+}
+
+/* 当前是否存在可见的控制中心窗口。覆盖"控制中心复用主屏状态栏实例"的情况：
+ * 此时主屏 bar 自身不在控制中心视图子树内，视图链检测不到，需全局窗口检测。
+ * 仅在 bar tick（每秒）/attach 时调用，遍历窗口数量很少，开销可忽略。 */
+BOOL JBDuoControlCenterVisible(void) {
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        if (!app) return NO;
+        CGRect screenBounds = [UIScreen mainScreen].bounds;
+        NSArray *windows = app.windows;
+        for (NSUInteger i = 0; i < windows.count; i++) {
+            UIWindow *w = windows[i];
+            if (!w || w.hidden || w.alpha < 0.05) continue;
+            BOOL nameHit = JBDuoNameIsControlCenter(class_getName(w.class));
+            UIViewController *rvc = w.rootViewController;
+            if (!nameHit && rvc) {
+                nameHit = JBDuoNameIsControlCenter(class_getName(rvc.class));
+            }
+            if (!nameHit) continue;
+            /* 必须真正在屏幕上呈现：rootView 可见且有尺寸、window frame 与屏幕相交。
+             * 避免控制中心关闭后 window 对象残留（hidden=NO、alpha=1 但 rootView 已
+             * 移除/无尺寸/移到屏外）被误判为仍在显示，导致 Duo 被永久抑制。 */
+            if (rvc && rvc.isViewLoaded) {
+                UIView *rv = rvc.view;
+                if (rv.hidden || rv.alpha < 0.05) continue;
+                if (rv.bounds.size.width <= 1.0 || rv.bounds.size.height <= 1.0) continue;
+            }
+            CGRect wf = w.frame;
+            if (CGRectIsEmpty(wf) || !CGRectIntersectsRect(wf, screenBounds)) continue;
+            return YES;
+        }
+    } @catch (NSException *e) {
+        /* 检测异常按"非控制中心"处理，避免误杀主屏 Duo */
+    }
+    return NO;
+}
+
+/* 诊断：打印 container 到 window 的类名链，供真机确认控制中心状态栏真实类名。
+ * 仅在新建 bar / 场景状态切换时打一次，不每秒刷屏。 */
+static void JBDuoLogViewChain(UIView *v, const char *tag) {
+    if (!v || !tag) return;
+    char buf[512];
+    size_t len = 0;
+    UIView *cur = v;
+    for (int i = 0; cur && i < 14; i++, cur = cur.superview) {
+        const char *cn = class_getName(cur.class);
+        if (!cn) cn = "?";
+        size_t remain = sizeof(buf) - len;
+        if (remain < 2) break;
+        int n = snprintf(buf + len, remain, "%s%s", len ? " <- " : "", cn);
+        if (n <= 0) break;
+        len += (size_t)n;
+        if (len >= sizeof(buf) - 1) break;
+    }
+    JBDuoLog("%s chain=%s win=%s", tag, buf,
+             v.window ? class_getName(v.window.class) : "(nil)");
+}
+
 /* ------------------------------------------------------------------ */
 /* 单个状态栏容器上的 Duo 聚合视图                                      */
 /* ------------------------------------------------------------------ */
@@ -73,6 +153,9 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     NSUInteger _glyphHitCount;
     char _glyphNames[640];
     size_t _glyphNamesLen;
+    /* 控制中心场景临时抑制：YES=控制中心下拉中，已 teardown 恢复原生 glyph 并移除
+     * 圆环；退出控制中心后由 tick 检测到 cc=NO 自动 attach 恢复。 */
+    BOOL _sceneSuppressed;
 }
 
 @property (nonatomic, strong) UIImageView *imageView;
@@ -246,6 +329,9 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 
 - (void)attach {
     if (!self.enabled || !self.container) return;
+    /* 控制中心下拉时其独立状态栏也可见，绝不能注入：跳过本次挂载，由 tick 场景
+     * 状态机在控制中心关闭后重新 attach（attachWithAnchor 入口也有同样拦截）。 */
+    if (JBDuoIsControlCenterView(self.container) || JBDuoControlCenterVisible()) return;
     [self installImageView];
     if (self.imageView.superview != self.container) {
         [self.imageView removeFromSuperview];
@@ -320,6 +406,29 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
 
 - (void)tick {
     if (!self.enabled) return;
+
+    /* 控制中心场景状态机：下拉控制中心时临时拆除 Duo（restoreGlyphs 精确恢复原生
+     * glyph、移除圆环），关闭后自动重新挂载。对"控制中心独立状态栏实例"（视图链命中）
+     * 与"复用主屏状态栏实例"（全局可见窗口命中）两种情况都生效。 */
+    BOOL cc = JBDuoIsControlCenterView(self.container) || JBDuoControlCenterVisible();
+    if (cc) {
+        if (!self->_sceneSuppressed) {
+            self->_sceneSuppressed = YES;
+            [self teardown];
+            JBDuoLog("duo scene suppress control-center container=%s",
+                     self.container ? class_getName(self.container.class) : "(nil)");
+            JBDuoLogViewChain(self.container, "duo scene cc");
+        }
+        /* 控制中心显示期间不做自愈/walk/重绘，避免 teardown 后下一秒又被自愈逻辑挂回 */
+        return;
+    }
+    if (self->_sceneSuppressed) {
+        self->_sceneSuppressed = NO;
+        JBDuoLog("duo scene restore control-center container=%s",
+                 self.container ? class_getName(self.container.class) : "(nil)");
+        [self attach];
+        return;
+    }
 
     /* 自愈：容器重建 / imageView 被系统移除时重新挂载 */
     if (self.anchor.window &&
@@ -464,6 +573,9 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
     if (!self.enabled || !anchor || !anchor.window) return;
     UIView *container = [self findStatusBarContainer:anchor];
     if (!container) return;
+    /* 控制中心场景：不为其独立状态栏建 bar、也不挂载；已存在的主屏 bar 由 tick
+     * 场景状态机统一抑制/恢复。 */
+    if (JBDuoIsControlCenterView(container) || JBDuoControlCenterVisible()) return;
 
     JBDuoBarView *bar = objc_getAssociatedObject(container, &JBDuoBarKey);
     if (!bar) {
@@ -477,6 +589,8 @@ static BOOL JBDuoIsGlyphClass(Class cls) {
         [self.bars addObject:bar];
         JBDuoLog("new bar container=%s bars=%lu",
                  class_getName(container.class), (unsigned long)self.bars.count);
+        /* 打印容器到 window 的类名链，真机若仍有漏网的控制中心实例可据此补关键词 */
+        JBDuoLogViewChain(container, "duo newbar");
     }
     bar.anchor = anchor;
     [bar attach];

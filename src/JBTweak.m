@@ -2751,6 +2751,10 @@ static UIView *JBDuoDataBarOf(UIView *h) {
  * 找不到数据容器（旧 _UIStatusBar 体系）时回退到 host 自身可见性 + 类名判断。 */
 static BOOL JBDuoHostLive(UIView *h) {
  if(!h || !h.window) return NO;
+ /* 控制中心下拉时其独立状态栏同样可见，必须排除：否则会被当成活跃主屏 host 采集
+  * 并挂载 Duo，导致控制中心顶部出现重复圆环（真机截图实证）。全局可见窗口检测只
+  * 用于显示层；采集层这里仅按视图链排除控制中心自身 host，主屏 host 仍正常采集。 */
+ if(JBDuoIsControlCenterView(h)) return NO;
  UIView *bar=JBDuoDataBarOf(h);
  if(bar) {
   if(!bar.window) return NO;
@@ -2934,6 +2938,8 @@ static UIView *JBDuoScanTableForBar(NSHashTable *tab) {
   if(![h isKindOfClass:UIView.class] || !h.window) continue;
   UIView *bar=JBDuoDataBarOf(h);
   if(!bar || !bar.window) continue;
+  /* 不采用控制中心状态栏做自适应深浅判断（其背景/前景与主屏不同，会误判黑白） */
+  if(JBDuoIsControlCenterView(bar)) continue;
   if(!bar.hidden && bar.alpha>=0.05) return bar;
  }
  return nil;
