@@ -148,8 +148,9 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 可点击的 Duo 图像视图：直接在 touchesEnded 判定 tap 并 target-action  */
-/* （不用 UITapGestureRecognizer，避免与状态栏系统手势竞争；移动<=10pt 才算点击） */
+/* 可点击的 Duo 图像视图：touchesEnded 判定 tap 走 target-action；       */
+/* 1.0.45 起 JBDuoBarView 另挂 UITapGestureRecognizer 兜底，双路都进     */
+/* duoTapped（内部 0.4s 防抖），避免系统手势吞掉自定义 touches。         */
 /* ------------------------------------------------------------------ */
 @interface JBDuoTapImageView : UIImageView
 @property (nonatomic, weak) id tapTarget;
@@ -162,13 +163,20 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
     UITouch *t = touches.anyObject;
-    if (t) self.jbStart = [t locationInView:self];
+    if (t) {
+        self.jbStart = [t locationInView:self];
+        JBDuoLog("tap touch began");
+    }
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesEnded:touches withEvent:event];
     UITouch *t = touches.anyObject;
-    if (!t || !self.tapTarget || !self.tapAction) return;
+    if (!t) return;
+    if (!self.tapTarget || !self.tapAction) {
+        JBDuoLog("tap touch ended but target/action missing");
+        return;
+    }
     CGPoint end = [t locationInView:self];
     CGFloat dx = end.x - self.jbStart.x;
     CGFloat dy = end.y - self.jbStart.y;
@@ -176,6 +184,8 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
         if ([self.tapTarget respondsToSelector:self.tapAction]) {
             ((void (*)(id, SEL))objc_msgSend)(self.tapTarget, self.tapAction);
         }
+    } else {
+        JBDuoLog("tap touch moved dx=%.1f dy=%.1f ignored", dx, dy);
     }
 }
 
@@ -189,7 +199,7 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 /* ------------------------------------------------------------------ */
 /* 单个状态栏容器上的 Duo 聚合视图                                      */
 /* ------------------------------------------------------------------ */
-@interface JBDuoBarView : NSObject {
+@interface JBDuoBarView : NSObject <UIGestureRecognizerDelegate> {
 @private
     /* 1.0.43#39 attach 诊断：最近一次 walk 命中的原生 glyph 数与类名摘要 */
     NSUInteger _glyphHitCount;
@@ -202,6 +212,8 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
      * tick 每秒检查超过 3 秒自动 collapsePeek 换回 Duo。 */
     BOOL _peekNative;
     NSTimeInterval _peekAt;
+    /* 1.0.45：touches 与 UITapGestureRecognizer 双路触发时的防抖时间戳 */
+    NSTimeInterval _lastTapAt;
 }
 
 @property (nonatomic, strong) JBDuoTapImageView *imageView;
@@ -211,6 +223,8 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 @property (nonatomic, assign) JBDuoPrefs prefs;
 @property (nonatomic, assign) JBDuoState lastDrawn;
 @property (nonatomic, assign) BOOL enabled;
+/* 1.0.45：最近一次命中的系统 WiFi glyph（弱引用，仅诊断/下一轮快照兼容第三方图标） */
+@property (nonatomic, weak) UIView *wifiGlyphView;
 
 - (instancetype)initWithContainer:(UIView *)container;
 - (void)installImageView;
@@ -245,7 +259,28 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     view.tapTarget = self;
     view.tapAction = JBDSel("duoTapped");
     view.layer.zPosition = 1000;
+    /* 1.0.45：UITapGestureRecognizer 兜底。部分机型/系统手势会吞掉自定义
+     * touchesBegan（表现为点圆环无任何反应），gesture 与 touches 双路并存，
+     * duoTapped 内用 _lastTapAt 防抖，保证一次点击只触发一次 peek。
+     * cancelsTouchesInView=NO 且允许与系统手势同时识别，不影响下拉控制中心。 */
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:JBDSel("duoTapped")];
+    tap.delegate = self;
+    tap.cancelsTouchesInView = NO;
+    tap.delaysTouchesBegan = NO;
+    tap.delaysTouchesEnded = NO;
+    [view addGestureRecognizer:tap];
     self.imageView = view;
+}
+
+/* 1.0.45：允许圆环 tap 与状态栏系统手势（下拉控制中心/通知）同时识别，
+ * 且不阻止其他手势；只有点在 44pt 圆环上才会进入本 gesture。 */
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
 }
 
 /* 从 anchor 沿 superview 链找最近的含 "StatusBar" 的容器（通常是
@@ -282,7 +317,12 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
  * 并在 hide=YES 时用 UIView.hidden 隐藏（首次记录原始 hidden，供精确恢复）。 */
 - (void)walkGlyphsIn:(UIView *)root container:(UIView *)container hide:(BOOL)hide {
     if (!root) return;
-    for (UIView *sub in root.subviews) {
+    /* 1.0.45：飞行模式/制式切换会触发 STUIStatusBar item 增删重建，快速枚举
+     * root.subviews 期间若子视图被释放/变异会 EXC_BAD_ACCESS（表现为反复开关飞行
+     * 模式后进安全模式/自动注销）。先 copy 快照再遍历，并用 @try 兜住 OC 异常。 */
+    @try {
+    NSArray *subs = [root.subviews copy];
+    for (UIView *sub in subs) {
         if (JBDuoIsGlyphClass(sub.class)) {
             /* 1.0.43#39 诊断：累计命中数与类名摘要（attach 时打一条） */
             self->_glyphHitCount++;
@@ -298,6 +338,23 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
                     if (add > room) add = room;
                     self->_glyphNamesLen += add;
                     self->_glyphNames[self->_glyphNamesLen] = '\0';
+                }
+            }
+            /* 1.0.45 WiFi 第三方图标兼容诊断：记录系统 WiFi glyph 真实结构。
+             * 第三方图标插件通常替换 UIImageView.image 或 layer.contents；
+             * 下一轮据此决定"快照系统视图"还是"读取替换后的 image"。 */
+            if (cn && (strstr(cn, "Wifi") || strstr(cn, "WiFi"))) {
+                if (!self.wifiGlyphView) self.wifiGlyphView = sub;
+                static int s_wifiGlyphLogged = 0;
+                if (!s_wifiGlyphLogged) {
+                    s_wifiGlyphLogged = 1;
+                    BOOL hasImage = [sub isKindOfClass:UIImageView.class]
+                                    && ((UIImageView *)sub).image != nil;
+                    id contents = nil;
+                    @try { contents = sub.layer.contents; }
+                    @catch (__unused NSException *e) { contents = nil; }
+                    JBDuoLog("duo wifi glyph cls=%s image=%d contents=%d",
+                             cn, hasImage ? 1 : 0, contents ? 1 : 0);
                 }
             }
             CGRect frame = [container convertRect:sub.bounds fromView:sub];
@@ -317,6 +374,9 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
         }
         [self walkGlyphsIn:sub container:container hide:hide];
     }
+    } @catch (NSException *e) {
+        JBDuoLog("duo walk glyph exception: %s", e.name.UTF8String ?: "?");
+    }
 }
 
 - (void)restoreGlyphs {
@@ -335,7 +395,10 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 
 - (void)restoreWalkIn:(UIView *)root {
     if (!root) return;
-    for (UIView *sub in root.subviews) {
+    /* 1.0.45：快照 + @try，与 walkGlyphsIn 同理，防飞行模式切换重建期枚举变异。 */
+    @try {
+    NSArray *subs = [root.subviews copy];
+    for (UIView *sub in subs) {
         NSNumber *orig = objc_getAssociatedObject(sub, &JBDuoHiddenKey);
         if (orig) {
             /* 精确还原到 Duo 介入前的 hidden，而不是 sub.hidden（Duo 运行期间
@@ -348,6 +411,9 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         [self restoreWalkIn:sub];
+    }
+    } @catch (NSException *e) {
+        JBDuoLog("duo restore walk exception: %s", e.name.UTF8String ?: "?");
     }
 }
 
@@ -437,12 +503,21 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 /* 点击圆环：在「显示 Duo」与「临时恢复原生状态栏」之间切换；peek 中再点立即收回。 */
 - (void)duoTapped {
     if (!self.enabled || !self.imageView) return;
+    /* 1.0.45：touchesEnded 与 UITapGestureRecognizer 会对同一次物理点击各回调一次，
+     * 必须在最前面防抖，否则第二次调用会因 _peekNative=YES 走 collapsePeek，表现为
+     * "点了没反应/闪一下"。0.4s 内的重复回调直接忽略；用户主动再点关闭间隔远大于此。 */
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (self->_lastTapAt > 0.0 && now - self->_lastTapAt < 0.4) {
+        JBDuoLog("tap peek duplicate ignored dt=%.3f", now - self->_lastTapAt);
+        return;
+    }
+    self->_lastTapAt = now;
     if (self->_peekNative) {
         [self collapsePeek];
         return;
     }
     self->_peekNative = YES;
-    self->_peekAt = [NSDate timeIntervalSinceReferenceDate];
+    self->_peekAt = now;
     [self restoreGlyphs];
     [self playPeekOutAnimation];
     JBDuoLog("tap peek open container=%s",

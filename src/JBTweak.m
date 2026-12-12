@@ -138,7 +138,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.43 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.45 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -1295,7 +1295,7 @@ static CGRect JBSigDualBars(UIView *dual,long long *topActive,long long *topTota
     }
    }
   }
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  for(UIView *sub in [v.subviews copy]) [stack addObject:sub];
  }
  if(topActive) *topActive=bestA;
  if(topTotal) *topTotal=bestT;
@@ -1313,7 +1313,7 @@ static void JBSigDumpNode(UIView *v,UIView *dual,int depth) {
  JBLog("dual tree d%d %s frame=(%.1f,%.1f %.1fx%.1f) hidden=%d alpha=%.2f bars=%s%lld/%lld",
        depth,class_getName(v.class),rf.origin.x,rf.origin.y,rf.size.width,rf.size.height,
        v.hidden?1:0,v.alpha,has?"":"-",has?a:0,has?t:0);
- for(UIView *sub in v.subviews) JBSigDumpNode(sub,dual,depth+1);
+ for(UIView *sub in [v.subviews copy]) JBSigDumpNode(sub,dual,depth+1);
 }
 
 /* 子树签名变化时 dump 一次，避免 layout 高频刷日志。
@@ -1337,7 +1337,7 @@ static void JBSigDumpDualTree(UIView *dual) {
   if(written>=remain) written=remain-1; /* 截断保护，off 不越界 */
   off+=written;
   if(off>=sizeof(sigBuf)-1) break;
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  for(UIView *sub in [v.subviews copy]) [stack addObject:sub];
  }
  NSString *sig=JBStr(sigBuf);
  NSString *last=objc_getAssociatedObject(dual,&JBSigDualDumpKey);
@@ -1955,7 +1955,7 @@ static NSString *JBCellReadText(UIView *host) {
     if([t isKindOfClass:[NSString class]] && [(NSString *)t length]>0) return (NSString *)t;
    }
   }
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  for(UIView *sub in [v.subviews copy]) [stack addObject:sub];
  }
  return nil;
 }
@@ -2085,7 +2085,7 @@ static void JBCellDumpNode(UIView *v,int depth) {
  JBLog("celldump d%d %s frame=(%.1f,%.1f %.1fx%.1f) hidden=%d alpha=%.2f text=%s",
        depth,class_getName(v.class),v.frame.origin.x,v.frame.origin.y,
        v.frame.size.width,v.frame.size.height,v.hidden?1:0,v.alpha,(t?:JBStr("-")).UTF8String);
- for(UIView *sub in v.subviews) JBCellDumpNode(sub,depth+1);
+ for(UIView *sub in [v.subviews copy]) JBCellDumpNode(sub,depth+1);
 }
 static void JBCellDumpTree(UIView *host) {
  char sigBuf[2048];
@@ -2104,7 +2104,7 @@ static void JBCellDumpTree(UIView *host) {
   if(written>=remain) written=remain-1;
   off+=written;
   if(off>=sizeof(sigBuf)-1) break;
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  for(UIView *sub in [v.subviews copy]) [stack addObject:sub];
  }
  NSString *sig=JBStr(sigBuf);
  NSString *last=objc_getAssociatedObject(host,&JBCellDumpKey);
@@ -2456,7 +2456,7 @@ static void JBWifDumpNode(UIView *v,int depth) {
        depth,class_getName(v.class),v.frame.origin.x,v.frame.origin.y,
        v.frame.size.width,v.frame.size.height,v.hidden?1:0,v.alpha,
        (unsigned long)l.sublayers.count,l.contents!=NULL);
- for(UIView *sub in v.subviews) JBWifDumpNode(sub,depth+1);
+ for(UIView *sub in [v.subviews copy]) JBWifDumpNode(sub,depth+1);
 }
 static void JBWifDumpTree(UIView *host) {
  char sigBuf[2048];
@@ -2474,7 +2474,7 @@ static void JBWifDumpTree(UIView *host) {
   if(written>=remain) written=remain-1;
   off+=written;
   if(off>=sizeof(sigBuf)-1) break;
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  for(UIView *sub in [v.subviews copy]) [stack addObject:sub];
  }
  NSString *sig=JBStr(sigBuf);
  NSString *last=objc_getAssociatedObject(host,&JBWifDumpKey);
@@ -2885,7 +2885,7 @@ static void JBDuoPollSignalDual(void) {
     }
    }
   }
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  for(UIView *sub in [v.subviews copy]) [stack addObject:sub];
  }
  NSUInteger n=frames.count;
  if(n>=2) {
@@ -3000,25 +3000,32 @@ static void JBDuoDumpDataModel(id data,UIView *bar,id cell,id cell2) {
  * 不依赖 JBCellHosts，故蜂窝皮肤开关关闭时 Duo 仍能读到制式。 */
 static NSString *JBDuoFindNetTextInBar(UIView *bar) {
  if(!bar) return nil;
- NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
- int guard=0;
- NSString *fallback=nil;
- while(stack.count && guard<2000) {
-  guard++;
-  UIView *v=stack.lastObject;
-  [stack removeLastObject];
-  const char *cn=object_getClassName(v);
-  if(cn && strstr(cn,"NetworkType")!=NULL) {
-   NSString *net=JBCellNormalize(JBCellReadText(v));
-   if(net.length) return net;
+ @try {
+  NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
+  int guard=0;
+  NSString *fallback=nil;
+  while(stack.count && guard<2000) {
+   guard++;
+   UIView *v=stack.lastObject;
+   [stack removeLastObject];
+   const char *cn=object_getClassName(v);
+   if(cn && strstr(cn,"NetworkType")!=NULL) {
+    NSString *net=JBCellNormalize(JBCellReadText(v));
+    if(net.length) return net;
+   }
+   if([v isKindOfClass:UILabel.class]) {
+    NSString *net=JBCellNormalize(((UILabel *)v).text);
+    if(net.length && !fallback) fallback=net;
+   }
+   /* 1.0.45：快照遍历，防飞行模式/制式切换重建子视图时枚举期变异 */
+   NSArray *subs=[v.subviews copy];
+   for(UIView *sub in subs) [stack addObject:sub];
   }
-  if([v isKindOfClass:UILabel.class]) {
-   NSString *net=JBCellNormalize(((UILabel *)v).text);
-   if(net.length && !fallback) fallback=net;
-  }
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  return fallback;
+ } @catch(NSException *e) {
+  JBLog("duo net text exception: %s", e.name.UTF8String ?: "?");
+  return nil;
  }
- return fallback;
 }
 
 /* VPN 兜底：在活跃状态栏子树找可见的 VPN 指示视图（类名含 VPN，如
@@ -3026,20 +3033,27 @@ static NSString *JBDuoFindNetTextInBar(UIView *bar) {
  * vpnEntry 时使用；找到可见视图即认为 VPN 连接中。stack 迭代、无 block。 */
 static BOOL JBDuoFindVpnInBar(UIView *bar) {
  if(!bar) return NO;
- NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
- int guard=0;
- while(stack.count && guard<1000) {
-  guard++;
-  UIView *v=stack.lastObject;
-  [stack removeLastObject];
-  if(!v) continue;
-  if(!v.hidden && v.alpha>=0.1) {
-   const char *cn=object_getClassName(v);
-   if(cn && strstr(cn,"VPN")!=NULL) return YES;
+ @try {
+  NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
+  int guard=0;
+  while(stack.count && guard<1000) {
+   guard++;
+   UIView *v=stack.lastObject;
+   [stack removeLastObject];
+   if(!v) continue;
+   if(!v.hidden && v.alpha>=0.1) {
+    const char *cn=object_getClassName(v);
+    if(cn && strstr(cn,"VPN")!=NULL) return YES;
+   }
+   /* 1.0.45：快照遍历，防状态栏重建时枚举期变异 */
+   NSArray *subs=[v.subviews copy];
+   for(UIView *sub in subs) [stack addObject:sub];
   }
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  return NO;
+ } @catch(NSException *e) {
+  JBLog("duo vpn find exception: %s", e.name.UTF8String ?: "?");
+  return NO;
  }
- return NO;
 }
 
 /* 1.0.43#37 自适应黑白：在活跃状态栏子树内读取系统前景色（时间/运营商文字的
@@ -3068,54 +3082,106 @@ static int JBDuoColorChoice(UIColor *color,UITraitCollection *traits) {
  * ④结果/样本数变化时打一条诊断日志。返回 Duo 语义：1=深底(白图标) 0=浅底(黑图标) -1=未知。 */
 static int JBDuoDetectDark(UIView *bar) {
  if(!bar) return -1;
- NSMutableArray *textVotes=[NSMutableArray array];
- NSMutableArray *glyphVotes=[NSMutableArray array];
- NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
- int guard=0;
- while(stack.count && guard<2000) {
-  guard++;
-  UIView *v=stack.lastObject;
-  [stack removeLastObject];
-  if(!v) continue;
-  /* 不可见视图（含被 Duo 隐藏的原生 glyph）的颜色是旧外观残留，绝不采样 */
-  if(v.hidden || v.alpha<0.1) {
-   for(UIView *sub in v.subviews) [stack addObject:sub];
-   continue;
-  }
-  UITraitCollection *tr=v.traitCollection;
-  BOOL isImage=[v isKindOfClass:UIImageView.class];
-  /* 主信号：可见文字视图 textColor（时间/运营商/制式，随壁纸黑白，最可靠） */
-  if(!isImage && [v respondsToSelector:@selector(textColor)]) {
-   UIColor *tc=((UIColor*(*)(id,SEL))objc_msgSend)(v,@selector(textColor));
-   int ch=JBDuoColorChoice(tc,tr);
-   if(ch>=0) [textVotes addObject:@(ch)];
-  }
-  /* 辅助信号：电池/信号 glyph 私有前景色 bodyColor/foregroundColor（仅可见） */
-  if(!isImage) {
-   for(NSString *name in @[JBStr("bodyColor"),JBStr("foregroundColor")]) {
-    int ch=JBDuoColorChoice(JBObjectGetter(v,name),tr);
-    if(ch>=0){[glyphVotes addObject:@(ch)];break;}
+ @try {
+  NSMutableArray *textVotes=[NSMutableArray array];
+  NSMutableArray *glyphVotes=[NSMutableArray array];
+  NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
+  int guard=0;
+  while(stack.count && guard<2000) {
+   guard++;
+   UIView *v=stack.lastObject;
+   [stack removeLastObject];
+   if(!v) continue;
+   /* 1.0.45：不可见节点【整棵子树】跳过。旧实现只跳过节点本身、仍把其子视图
+    * 压栈；父视图被 Duo 隐藏时子视图自身 hidden 常为 NO，会采样到旧外观残留白，
+    * 这是浅色设置页仍判深底画白图标的关键漏点之一。 */
+   if(v.hidden || v.alpha<0.1) continue;
+   UITraitCollection *tr=v.traitCollection;
+   BOOL isImage=[v isKindOfClass:UIImageView.class];
+   /* 主信号：可见文字视图 textColor（时间/运营商/制式，随壁纸黑白，最可靠） */
+   if(!isImage && [v respondsToSelector:@selector(textColor)]) {
+    UIColor *tc=((UIColor*(*)(id,SEL))objc_msgSend)(v,@selector(textColor));
+    int ch=JBDuoColorChoice(tc,tr);
+    if(ch>=0) [textVotes addObject:@(ch)];
    }
-   /* 最低优先级：tintColor（仅中性黑白/灰被接受，彩色被过滤） */
-   int ch=JBDuoColorChoice(v.tintColor,tr);
-   if(ch>=0) [glyphVotes addObject:@(ch)];
+   /* 辅助信号：电池/信号 glyph 私有前景色 bodyColor/foregroundColor（仅可见） */
+   if(!isImage) {
+    for(NSString *name in @[JBStr("bodyColor"),JBStr("foregroundColor")]) {
+     int ch=JBDuoColorChoice(JBObjectGetter(v,name),tr);
+     if(ch>=0){[glyphVotes addObject:@(ch)];break;}
+    }
+    /* 最低优先级：tintColor（仅中性黑白/灰被接受，彩色被过滤） */
+    int ch=JBDuoColorChoice(v.tintColor,tr);
+    if(ch>=0) [glyphVotes addObject:@(ch)];
+   }
+   /* 1.0.45：子视图数组先 copy 快照再遍历，防飞行模式切换/状态栏重建时枚举期变异 */
+   NSArray *subs=[v.subviews copy];
+   for(UIView *sub in subs) [stack addObject:sub];
   }
-  for(UIView *sub in v.subviews) [stack addObject:sub];
+  NSArray *votes=textVotes.count?textVotes:glyphVotes;
+  if(votes.count==0) {
+   /* 无颜色样本：用 bar 自身 trait 的 userInterfaceStyle 兜底（dark=深底白图标） */
+   UIUserInterfaceStyle us=bar.traitCollection.userInterfaceStyle;
+   if(us==UIUserInterfaceStyleDark) return 1;
+   if(us==UIUserInterfaceStyleLight) return 0;
+   return -1;
+  }
+  int light=0; /* choice==0 = 浅色前景 = 深底 */
+  for(NSNumber *n in votes) if(n.intValue==0) light++;
+  int dark=(light*2 >= (int)votes.count)?1:0;
+  static int s_lastDark=-99;
+  static NSUInteger s_lastText=0,s_lastGlyph=0;
+  if(dark!=s_lastDark || textVotes.count!=s_lastText || glyphVotes.count!=s_lastGlyph) {
+   JBLog("duo detect dark=%d text=%lu glyph=%lu light=%d/%lu bar=%s style=%ld",
+         dark,(unsigned long)textVotes.count,(unsigned long)glyphVotes.count,
+         light,(unsigned long)votes.count,object_getClassName(bar),
+         (long)bar.traitCollection.userInterfaceStyle);
+   s_lastDark=dark; s_lastText=textVotes.count; s_lastGlyph=glyphVotes.count;
+  }
+  return dark;
+ } @catch(NSException *e) {
+  JBLog("duo detect dark exception: %s", e.name.UTF8String ?: "?");
+  return -1;
  }
- NSArray *votes=textVotes.count?textVotes:glyphVotes;
- if(votes.count==0) return -1;
- int light=0; /* choice==0 = 浅色前景 = 深底 */
- for(NSNumber *n in votes) if(n.intValue==0) light++;
- int dark=(light*2 >= (int)votes.count)?1:0;
- static int s_lastDark=-99;
- static NSUInteger s_lastText=0,s_lastGlyph=0;
- if(dark!=s_lastDark || textVotes.count!=s_lastText || glyphVotes.count!=s_lastGlyph) {
-  JBLog("duo detect dark=%d text=%lu glyph=%lu light=%d/%lu bar=%s",
-        dark,(unsigned long)textVotes.count,(unsigned long)glyphVotes.count,
-        light,(unsigned long)votes.count,object_getClassName(bar));
-  s_lastDark=dark; s_lastText=textVotes.count; s_lastGlyph=glyphVotes.count;
+}
+
+/* 1.0.45：从一张 host 表收集活跃状态栏 bar（按指针去重）。 */
+static void JBDuoCollectBarsFromTable(NSHashTable<UIView *> *tab,
+                                      NSMutableArray<UIView *> *bars,
+                                      NSMutableSet *seen) {
+ if(!tab) return;
+ for(UIView *h in tab.allObjects) {
+  if(![h isKindOfClass:UIView.class] || !h.window) continue;
+  UIView *bar=JBDuoDataBarOf(h);
+  if(!bar || !bar.window) continue;
+  if(JBDuoIsControlCenterView(bar)) continue;
+  if(bar.hidden || bar.alpha<0.05) continue;
+  NSValue *key=[NSValue valueWithPointer:(__bridge const void *)bar];
+  if([seen containsObject:key]) continue;
+  [seen addObject:key];
+  [bars addObject:bar];
  }
- return dark;
+}
+
+/* 1.0.45：遍历四张 host 表找全部活跃状态栏 bar（按指针去重），逐个检测后多数投票，
+ * 避免旧实现只取第一个 bar、被某个异常/深色样式实例带偏。返回 1=深底 0=浅底 -1=未知。 */
+static int JBDuoDetectDarkAggregated(void) {
+ NSMutableArray<UIView *> *bars=[NSMutableArray array];
+ NSMutableSet *seen=[NSMutableSet set];
+ JBDuoCollectBarsFromTable(JBHosts,bars,seen);
+ JBDuoCollectBarsFromTable(JBWifHosts,bars,seen);
+ JBDuoCollectBarsFromTable(JBCellHosts,bars,seen);
+ JBDuoCollectBarsFromTable(JBSigHosts,bars,seen);
+ if(bars.count==0) return -1;
+ int valid=0,darkVotes=0;
+ for(UIView *bar in bars) {
+  int d=JBDuoDetectDark(bar);
+  if(d<0) continue;
+  valid++;
+  if(d==1) darkVotes++;
+ }
+ if(valid==0) return -1;
+ return (darkVotes*2 >= valid)?1:0;
 }
 
 /* 读 STStatusBarData 权威模型并写全局快照。成功返回 YES（调用方据此跳过不可靠的
@@ -3145,7 +3211,17 @@ static BOOL JBDuoCollectFromDataModel(void) {
  /* 1.0.43#38 飞行模式：airplaneModeEntry.isEnabled 权威；字段缺失时保持 0
   * （dump 日志列出全部属性，真机若没有该 entry 再补 item hook 兜底）。 */
  id air=JBDuoDataEntry(data,"airplaneModeEntry");
- if(air) st.airplane=JBDuoEntryEnabled(air)?1:0;
+ if(air) {
+  int airOn=JBDuoEntryEnabled(air)?1:0;
+  /* 1.0.45：飞行模式每次 0↔1 变化都落日志，反馈"反复开关飞行模式进安全模式"时
+   * 可据此确认崩溃是否紧跟 air 切换、以及最后一次采集是否成功。 */
+  static int s_lastAir=-1;
+  if(s_lastAir!=airOn) {
+   JBLog("duo airplane changed %d -> %d bar=%s",s_lastAir,airOn,object_getClassName(bar));
+   s_lastAir=airOn;
+  }
+  st.airplane=airOn;
+ }
 
  /* VPN：优先 vpnEntry.isEnabled（STStatusBarData 权威模型，首次 dump 会列出属性名）；
   * 该版本无此字段时，用活跃状态栏子树里可见的 VPN 指示视图兜底。每次成功采集都
@@ -3256,17 +3332,16 @@ void JBDuoPollCollect(void) {
   * 深浅并写回全局 dark（绘制层按 DuoAdaptiveColor 决定是否采用）。仅在结果变化
   * 时更新快照并打一条日志；bar tick 的 memcmp 检测到 dark 变化即自动重绘。 */
  {
-  /* 1.0.43#44：不再用 s_lastDark 缓存闸门——旧逻辑在检测持续返回同一错误值时会
-   * 锁死，背景变浅后也无法纠正。每次 poll 都重新检测，仅当全局 dark 真正变化时
-   * 才写快照（bar tick 的 memcmp 会据此重绘）；样本明细日志由 JBDuoDetectDark 去重。 */
-  UIView *darkBar=JBDuoFindActiveDataBar();
-  int dc=JBDuoDetectDark(darkBar);
+  /* 1.0.45：改为遍历所有活跃 bar 聚合投票（旧实现只取 JBDuoFindActiveDataBar 一个，
+   * 异常/深色样式实例会带偏）。每次 poll 重新检测，仅当全局 dark 真正变化才写快照
+   * （bar tick 的 memcmp 据此重绘）；样本明细日志由 JBDuoDetectDark 去重。 */
+  int dc=JBDuoDetectDarkAggregated();
   if(dc>=0) {
    JBDuoState ds=JBDuoStateGet();
    if(ds.dark!=dc) {
     ds.dark=dc;
     JBDuoStateUpdate(&ds);
-    JBLog("duo dark state -> %d bar=%s",dc,darkBar?object_getClassName(darkBar):"(nil)");
+    JBLog("duo dark state -> %d (aggregated bars)",dc);
    }
   }
  }
@@ -3810,7 +3885,7 @@ static void JBLogRotateIfNeeded(void) {
 __attribute__((constructor)) static void JBLoad(void) {
  @autoreleasepool {
   JBLogRotateIfNeeded();
-  JBLog("==== constructor entered pid=%d ver=1.0.43 ====",(int)getpid());
+  JBLog("==== constructor entered pid=%d ver=1.0.45 ====",(int)getpid());
   if(!objc_getClass("UIApplication")) {JBLog("UIApplication not ready, skip");return;}
   dispatch_async_f(dispatch_get_main_queue(),NULL,JBLoadMainAdapter);
  }
