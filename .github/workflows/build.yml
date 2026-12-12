@@ -23,6 +23,9 @@ jobs:
     # 历史：2026-12-09 曾因 macos-latest(arm64) 池拥堵临时改 Intel；macos-14 已退役。若 macos-15 排队
     # 过久可临时换 macos-latest（同为 arm64）。
     runs-on: macos-15
+    # 2026-12-18：曾出现编译 step 在 runner 上僵尸 in_progress 5 天（runner 失联、日志 blob
+    # 丢失、服务端未回收），显式 25 分钟服务端超时兜底，避免无限挂起占用并发槽。
+    timeout-minutes: 25
     steps:
       - name: Checkout 源码
         uses: actions/checkout@v4
@@ -58,7 +61,9 @@ jobs:
           dpkg-deb --version | head -1
 
       - name: 编译 rootless + roothide 双引擎包
-        run: python3 tools/build_fat.py
+        timeout-minutes: 15
+        # -u 关闭 Python 块缓冲，让每条 clang/lipo/ldid/dpkg 命令实时进日志，卡死时可定位到具体命令
+        run: python3 -u tools/build_fat.py
 
       - name: 校验产物（版本 / 架构 / 设置页版本标签）
         run: |
