@@ -251,6 +251,10 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
         _container = container;
         _unionFrame = CGRectNull;
         _prefs = JBDuoDefaultPrefs();
+        /* 1.0.48：新 bar 的 lastDrawn 初始化为当前全局状态（含最新 dark），
+         * 避免零值 dark=0 与全局 dark=1 比较后首帧画错颜色；attach 末尾还会
+         * 再用最新 state refreshImage 一次。 */
+        _lastDrawn = JBDuoStateGet();
     }
     return self;
 }
@@ -875,6 +879,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 @property (nonatomic, strong) NSHashTable<JBDuoBarView *> *bars;
 @property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, strong) NSTimer *adaptTimer;   /* 1.0.48 自适应复检短 timer */
+@property (nonatomic, assign) NSUInteger adaptTicksLeft;
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) JBDuoPrefs prefs;
 
@@ -956,6 +962,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     } else {
         [self.timer invalidate];
         self.timer = nil;
+        [self.adaptTimer invalidate];
+        self.adaptTimer = nil;
+        self.adaptTicksLeft = 0;
         for (JBDuoBarView *bar in self.bars.allObjects) [bar setEnabled:NO];
         JBDuoLog("manager disabled, bars=%lu", (unsigned long)self.bars.count);
     }
@@ -977,6 +986,36 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
      * 已挂载且启用的 bar 立即用最新 state+prefs 重绘，不等下一秒 managerTick。 */
     for (JBDuoBarView *bar in self.bars.allObjects) {
         if (bar.enabled) [bar refreshImage];
+    }
+}
+
+/* 1.0.48 自适应复检：候选 dark 与已提交值不一致时由 JBDuoAdaptPoll 调用，
+ * 启动 0.2s 短 timer 连续采样确认（约 1.6s 后自动停止），让切换 App 后的深浅
+ * 确认不必干等 1s poll。target-action，SB 侧不用 block；manager 单例不释放，
+ * timer target 安全；timer 已存在时不重建、不重置计数，避免高频候选变化导致
+ * timer 永不停止。 */
+- (void)ensureAdaptTimer {
+    if (!self.enabled) return;
+    if (self.adaptTimer) return;
+    self.adaptTicksLeft = 8;
+    self.adaptTimer = [NSTimer scheduledTimerWithTimeInterval:0.2
+                                                     target:self
+                                                   selector:JBDSel("adaptTick:")
+                                                   userInfo:nil
+                                                    repeats:YES];
+}
+
+- (void)adaptTick:(NSTimer *)timer {
+    (void)timer;
+    if (self.adaptTicksLeft > 0) self.adaptTicksLeft--;
+    @try {
+        JBDuoAdaptPoll();
+    } @catch (NSException *e) {
+        JBDuoLog("duo adapt tick exception: %s", e.name.UTF8String ?: "?");
+    }
+    if (self.adaptTicksLeft == 0) {
+        [self.adaptTimer invalidate];
+        self.adaptTimer = nil;
     }
 }
 

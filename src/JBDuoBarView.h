@@ -28,6 +28,10 @@ NS_ASSUME_NONNULL_BEGIN
  * 仅靠 Apply 采集会停在旧值/空值，故由 JBDuoManager 定时器在启用时每秒调用。 */
 void JBDuoPollCollect(void);
 
+/* 1.0.48 自适应 v2：权威时间文字色 + 多 window 扫描 + 多帧迟滞 + 矛盾自愈。
+ * 由 1s poll 与 manager 的 0.2s 复检 timer 共同调用；候选变化时内部自驱动复检。 */
+void JBDuoAdaptPoll(void);
+
 /* 控制中心场景识别（iOS15–17 由 SpringBoard 的 SBControlCenter 系列与 CCUI 系列
  * 类承载，其顶部有独立状态栏实例）：
  *   JBDuoIsControlCenterView —— 视图是否处于控制中心层级（沿 superview 链与 window）；
@@ -51,6 +55,10 @@ BOOL JBDuoControlCenterVisible(void);
 /* 用最新全局状态 + 当前偏好，让所有已挂载且启用的 bar 立即重绘
  * （poll 更新 dark/状态后调用，不等下一秒 tick）。 */
 - (void)refreshAllBars;
+
+/* 自适应候选变化时启动 0.2s 短复检 timer（约 1.6s 后自动停止），让切换 App 后的
+ * 深浅确认在 1s poll 之外快速完成；timer 已存在时不重建、不重置计数。 */
+- (void)ensureAdaptTimer;
 
 /* 电池视图 layout 时调用：以 anchor 为锚点查找容器、定位、隐藏 glyph、重绘。
  * 内部幂等，可在每次电池 layoutSubviews 重复调用。 */

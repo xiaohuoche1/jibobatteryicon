@@ -3429,6 +3429,230 @@ static BOOL JBDuoCollectFromDataModel(void) {
  return YES;
 }
 
+/* ============================================================================
+ * 1.0.48 自适应 v2：权威时间文字色 + 多 window 扫描 + 多帧迟滞 + 矛盾自愈
+ *
+ * 旧实现（1.0.46）以 pixel 截图为第一优先，切 App 转场 / 启动屏 / 选错退场 bar
+ * 时会持续误判 dark=1（白图标）；pixel 只要“成功”返回错误值就不回退到更可靠的
+ * 时间 label 文字色，检测失败（dc<0）时又不更新，错误 dark 被锁死，表现为
+ * “所有 App 切换后一直白、需 respring”。新实现：
+ *  1) 时间 label 文字色为最高权威（系统按当前前台 App 状态栏样式直接设置，不依赖
+ *     截图合成、不怕选错单个 bar），多 window 扫描所有状态栏 window；
+ *  2) pixel 降为交叉验证（1.2s 节流），聚合投票仅在权威 / pixel 都失败时兜底；
+ *  3) 候选值连续 3 次一致才提交（过滤转场单帧），候选变化时启动 0.2s 复检 timer；
+ *  4) 权威文字色与已提交 dark 连续 3 次矛盾则强制自愈（根治持续白）；
+ *  5) 提交后立即 refreshAllBars，不等下一秒 tick；
+ *  6) 结构化日志 + 5s 心跳，真机复现可定位具体信号。
+ * ==========================================================================*/
+
+/* 状态栏左侧时间文本：9:41 / 08:01 / 9:41 AM（冒号前 1-2 位数字、后两位数字）。
+ * 严格格式避免把运营商名 / 5G / 电量百分比误判为时间。 */
+static BOOL JBDuoIsTimeText(NSString *txt) {
+ if(!txt || txt.length<3 || txt.length>14) return NO;
+ NSRange colon=[txt rangeOfString:@":"];
+ if(colon.location==NSNotFound || colon.location<1 || colon.location>2) return NO;
+ unichar c0=[txt characterAtIndex:0];
+ if(c0<'0'||c0>'9') return NO;
+ if(colon.location==2){
+  unichar c1=[txt characterAtIndex:1];
+  if(c1<'0'||c1>'9') return NO;
+ }
+ NSUInteger after=colon.location+1;
+ if(after+1>=txt.length) return NO;
+ unichar a=[txt characterAtIndex:after];
+ unichar b=[txt characterAtIndex:after+1];
+ if(a<'0'||a>'9'||b<'0'||b>'9') return NO;
+ return YES;
+}
+
+/* 在单个 window 内扫描左上角时间区的 UILabel，收集文字前景色投票。
+ * 只遍历与左上角条带 (0,0,200,64) 相交的视图，避免遍历 SpringBoard 主 window 的
+ * 庞大桌面子树；状态栏 window 本身高度约 54pt，其下视图都在条带内。 */
+static void JBDuoCollectTimeLabelsInWindow(UIWindow *win,
+                                           NSMutableArray *votes,
+                                           NSUInteger *outLabels,
+                                           NSMutableString *diag) {
+ if(!win || ![win isKindOfClass:UIWindow.class]) return;
+ if(win.hidden || win.alpha<0.05) return;
+ if(win.bounds.size.width<120.0 || win.bounds.size.height<20.0) return;
+ if(JBDuoIsControlCenterView(win)) return;
+ CGRect strip=CGRectMake(0.0,0.0,200.0,64.0);
+ NSMutableArray *stack=[NSMutableArray arrayWithObject:win];
+ int guard=0;
+ while(stack.count && guard<1500){
+  guard++;
+  UIView *v=stack.lastObject;
+  [stack removeLastObject];
+  if(!v) continue;
+  if(v.hidden || v.alpha<0.1) continue;
+  /* 条带剪枝：视图转换到 window 后与左上角时间区不相交，则整棵子树跳过 */
+  CGRect fr=[v convertRect:v.bounds toView:win];
+  if(!CGRectIntersectsRect(fr,strip)) continue;
+  if([v isKindOfClass:UILabel.class]){
+   UILabel *lab=(UILabel *)v;
+   NSString *txt=lab.text;
+   if(txt.length>0 && JBDuoIsTimeText(txt)){
+    CGRect lr=[lab convertRect:lab.bounds toView:win];
+    if(lr.origin.x>=0.0 && lr.origin.x<170.0 && lr.origin.y>=0.0 && lr.origin.y<54.0
+       && lr.size.width>=8.0 && lr.size.height>=8.0){
+     int ch=JBDuoColorChoice(lab.textColor,lab.traitCollection);
+     if(ch>=0){
+      [votes addObject:@(ch)];
+      if(outLabels) (*outLabels)++;
+      if(diag){
+       const char *cn=class_getName(win.class);
+       [diag appendFormat:@"%s[%@ x%.0f y%.0f ch%d] ",
+            cn?cn:"?", txt, lr.origin.x, lr.origin.y, ch];
+      }
+     }
+    }
+   }
+  }
+  NSArray *subs=[v.subviews copy];
+  for(UIView *s in subs) [stack addObject:s];
+ }
+}
+
+/* 多 window 扫描时间 label：所有类名含 StatusBar 的可见 window + keyWindow +
+ * JBDuoFindActiveDataBar 所属 window（去重）。返回 1=深底白字 0=浅底黑字 -1=无样本。 */
+static int JBDuoDetectTimeLabelDark(NSUInteger *outLabels, NSString **outDiag) {
+ @try {
+  NSMutableArray *votes=[NSMutableArray array];
+  NSMutableString *diag=[NSMutableString string];
+  NSUInteger labels=0;
+  UIApplication *app=[UIApplication sharedApplication];
+  UIWindow *key=app.keyWindow;
+  NSMutableArray *wins=[NSMutableArray array];
+  for(UIWindow *w in app.windows){
+   if(![w isKindOfClass:UIWindow.class]) continue;
+   if(w.hidden || w.alpha<0.05) continue;
+   if(w.bounds.size.width<120.0 || w.bounds.size.height<20.0) continue;
+   if(JBDuoIsControlCenterView(w)) continue;
+   const char *cn=class_getName(w.class);
+   BOOL statusWin=(cn && strstr(cn,"StatusBar")!=NULL);
+   if(statusWin || w==key) [wins addObject:w];
+  }
+  UIView *bar=JBDuoFindActiveDataBar();
+  if(bar && bar.window && ![wins containsObject:bar.window]) [wins addObject:bar.window];
+  for(UIWindow *w in wins) JBDuoCollectTimeLabelsInWindow(w,votes,&labels,diag);
+  if(votes.count==0) return -1;
+  int light=0; /* choice==0 = 浅色前景（白字）= 深底 */
+  for(NSNumber *n in votes) if(n.intValue==0) light++;
+  int dark=(light*2 >= (int)votes.count)?1:0;
+  if(outLabels) *outLabels=labels;
+  if(outDiag) *outDiag=[diag copy];
+  return dark;
+ } @catch(NSException *e){
+  JBLog("duo adapt time exception: %s", e.name.UTF8String ?: "?");
+  return -1;
+ }
+}
+
+/* 自适应状态机（仅主线程：1s poll 与 0.2s 复检 timer） */
+static int s_adaptCommitted=-1;
+static int s_adaptCandidate=-1;
+static int s_adaptCandidateN=0;
+static int s_adaptHealN=0;
+static NSTimeInterval s_adaptLastPxAt=0.0;
+static NSTimeInterval s_adaptLastHbAt=0.0;
+
+static void JBDuoAdaptCommit(int dark,const char *src,const char *detail){
+ JBDuoState ds=JBDuoStateGet();
+ ds.dark=dark;
+ JBDuoStateUpdate(&ds);
+ s_adaptCommitted=dark;
+ s_adaptCandidate=-1;
+ s_adaptCandidateN=0;
+ s_adaptHealN=0;
+ JBLog("duo adapt commit dark=%d src=%s %s",dark,src?src:"?",detail?detail:"");
+ @try { [JBDuoManager.shared refreshAllBars]; }
+ @catch(NSException *e){ JBLog("duo adapt refresh exception: %s",e.name.UTF8String?:"?"); }
+}
+
+void JBDuoAdaptPoll(void){
+ @try {
+  if(!JBDuoActive()) return;
+  NSTimeInterval now=[NSDate timeIntervalSinceReferenceDate];
+
+  /* 1) 权威：多 window 时间 label 文字色 */
+  NSUInteger tLabels=0; NSString *tDiag=nil;
+  int timeDark=JBDuoDetectTimeLabelDark(&tLabels,&tDiag);
+
+  /* 2) pixel 交叉验证（1.2s 节流，复检 timer 高频时不重复截图） */
+  int pxDark=-1;
+  if(now-s_adaptLastPxAt>=1.2){
+   s_adaptLastPxAt=now;
+   pxDark=JBDuoDetectDarkByPixels();
+  }
+
+  /* 3) 视图聚合投票（同源文字色）：权威时间 label 失败时立即兜底，不依赖 pixel；
+   *    正常时不跑，避免复检高频遍历所有 bar 子树。 */
+  int aggDark=-1;
+  if(timeDark<0) aggDark=JBDuoDetectDarkAggregated();
+  int textDark=(timeDark>=0)?timeDark:aggDark;
+
+  /* 融合：文字色（时间 label 优先，聚合兜底）> pixel 截图 */
+  int raw=-1; const char *src="none";
+  if(textDark>=0){ raw=textDark; src=(timeDark>=0)?"time":"agg"; }
+  else if(pxDark>=0){ raw=pxDark; src="pixel"; }
+
+  JBDuoState cur=JBDuoStateGet();
+  int committed=(s_adaptCommitted>=0)?s_adaptCommitted:cur.dark;
+
+  /* 首次：直接采用权威值（避免零值 dark=0 导致启动首帧黑图标） */
+  if(s_adaptCommitted<0 && raw>=0){
+   char b[192];
+   snprintf(b,sizeof(b),"init labels=%lu px=%d agg=%d",(unsigned long)tLabels,pxDark,aggDark);
+   JBDuoAdaptCommit(raw,src,b);
+   return;
+  }
+
+  /* 矛盾自愈：文字色信号（时间 label 或聚合投票）连续 3 次与 committed 相反 →
+   * 强制纠正（根治 pixel 持续误判 / 旧值锁死导致的“一直白”）。 */
+  if(textDark>=0 && textDark!=committed){
+   s_adaptHealN++;
+   if(s_adaptHealN>=3){
+    char b[192];
+    snprintf(b,sizeof(b),"heal text=%d(%s) labels=%lu px=%d agg=%d",
+             textDark,src,(unsigned long)tLabels,pxDark,aggDark);
+    JBDuoAdaptCommit(textDark,"text-heal",b);
+    return;
+   }
+  } else {
+   s_adaptHealN=0;
+  }
+
+  /* 多帧迟滞：raw 与 committed 不同，连续 3 次一致才提交（过滤转场单帧）；
+   * 候选变化时启动 0.2s 复检 timer，让确认在约 0.6s 内完成而非等 3 个 1s poll。 */
+  if(raw>=0 && raw!=committed){
+   if(raw==s_adaptCandidate) s_adaptCandidateN++;
+   else { s_adaptCandidate=raw; s_adaptCandidateN=1; }
+   @try { [JBDuoManager.shared ensureAdaptTimer]; } @catch(__unused NSException *e){}
+   if(s_adaptCandidateN>=3){
+    char b[192];
+    snprintf(b,sizeof(b),"confirm n=%d labels=%lu px=%d agg=%d",
+             s_adaptCandidateN,(unsigned long)tLabels,pxDark,aggDark);
+    JBDuoAdaptCommit(raw,src,b);
+    return;
+   }
+  } else if(raw>=0 && raw==committed){
+   s_adaptCandidate=-1;
+   s_adaptCandidateN=0;
+  }
+
+  /* 5s 心跳：持续白期间也能从日志看到各信号真实值与候选 / 自愈计数 */
+  if(now-s_adaptLastHbAt>=5.0){
+   s_adaptLastHbAt=now;
+   JBLog("duo adapt hb commit=%d raw=%d(%s) time=%d labels=%lu px=%d agg=%d cand=%d/%d heal=%d",
+         committed,raw,src,timeDark,(unsigned long)tLabels,pxDark,aggDark,
+         s_adaptCandidate,s_adaptCandidateN,s_adaptHealN);
+   if(tDiag.length>0) JBLog("duo adapt time labels: %s",tDiag.UTF8String?:"");
+  }
+ } @catch(NSException *e){
+  JBLog("duo adapt poll exception: %s", e.name.UTF8String ?: "?");
+ }
+}
+
 /* 1.0.43#35 每秒轮询采集（由 JBDuoManager 定时器在启用时调用，声明见 JBDuoBarView.h）。
  * 主路径：STStatusBarData 权威模型（WiFi/主卡/副卡/制式）；模型不可用时回退到
  * 各 host 表合并（旧逻辑，读空保留 last-good，仅"无可见 host 且存在系统隐藏
@@ -3460,26 +3684,9 @@ void JBDuoPollCollect(void) {
   * 导致的 WiFi 反相、5G/WiFi 抖动、双卡 8 点丢失。 */
  BOOL modelOK=JBDuoCollectFromDataModel();
 
- /* 1.0.43#37 自适应黑白：无论数据模型成功与否，都从活跃状态栏子树读系统前景
-  * 深浅并写回全局 dark（绘制层按 DuoAdaptiveColor 决定是否采用）。仅在结果变化
-  * 时更新快照并打一条日志；bar tick 的 memcmp 检测到 dark 变化即自动重绘。 */
- {
-  /* 1.0.46：优先像素级权威检测（直接截取状态栏时间区实际像素，根治浅色设置页被误判
-   * 深底画白标）；采样失败（截图 API 异常 / 无 window）回退多 bar 视图聚合投票
-   * （1.0.45，且本轮已把遍历根提升到 window 以覆盖左侧时间 label）。每次 poll 重新
-   * 检测，仅当全局 dark 真正变化才写快照（bar tick 的 memcmp 据此重绘）。 */
-  int dc=JBDuoDetectDarkByPixels();
-  const char *darkSrc="pixel";
-  if(dc<0) { dc=JBDuoDetectDarkAggregated(); darkSrc="aggregated"; }
-  if(dc>=0) {
-   JBDuoState ds=JBDuoStateGet();
-   if(ds.dark!=dc) {
-    ds.dark=dc;
-    JBDuoStateUpdate(&ds);
-    JBLog("duo dark state -> %d (%s)",dc,darkSrc);
-   }
-  }
- }
+ /* 1.0.48 自适应 v2：权威时间文字色 + 多 window + 多帧迟滞 + 矛盾自愈（详见
+  * JBDuoAdaptPoll）。旧 pixel 优先 + 单帧写入在切 App 时会持续误判白标，已整体替换。 */
+ JBDuoAdaptPoll();
 
  if(!modelOK) {
   /* ---- 兜底：data model 不可用（旧系统 / 字段缺失 / 无活跃 bar）时走 host ---- */
