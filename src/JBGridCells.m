@@ -1724,18 +1724,63 @@ static void JBBuildDuoColorMode(id cell) {
     }
 }
 
-/* ---------------- Duo 外观风格二选一（经典原装 / 液态玻璃） ---------------- */
+/* ---------------- Duo 外观风格七选一（经典/玻璃/极简/分段/糖果/能量/仪表） ---------------- */
+
+/* 7 风格两行网格几何：第一行 4 个等分、第二行 3 个等分（各自撑满宽度、左右对齐）。
+ * 绘制与点击命中共用此函数，避免错位。 */
+static CGRect JBDuoStyleRect(CGSize size, int i) {
+    const CGFloat margin = 16.0, gap = 8.0, h = 32.0;
+    CGFloat totalH = h * 2.0 + gap;
+    CGFloat y0 = (size.height - totalH) * 0.5;
+    if (i < 4) {
+        CGFloat w = (size.width - margin * 2.0 - gap * 3.0) / 4.0;
+        return CGRectMake(margin + (CGFloat)i * (w + gap), y0, w, h);
+    }
+    int j = i - 4;
+    CGFloat w = (size.width - margin * 2.0 - gap * 2.0) / 3.0;
+    return CGRectMake(margin + (CGFloat)j * (w + gap), y0 + h + gap, w, h);
+}
 
 static void JBBuildDuoStyle(id cell) {
     CGSize size = JBContentSize(cell);
     id content = objc_getAssociatedObject(cell, &JBBoxKey);
     if (!content) return;
-    const int count = 2;
+    const int count = 7;
     int current = JBBridgeReadInt("DuoStyle", 0);
     if (current < 0) current = 0;
     if (current > count - 1) current = count - 1;
     UIColor *blue = JBAccentBlue();
-    const char *names[2] = {"经典", "液态玻璃"};
+    const char *names[7] = {"经典", "玻璃", "极简", "分段", "糖果", "能量", "仪表"};
+    for (int i = 0; i < count; i++) {
+        CGRect frame = JBDuoStyleRect(size, i);
+        BOOL on = (i == current);
+        id pill = JBViewNew("UIView", frame);
+        if (!pill) continue;
+        JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
+        JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
+        JBSendV1(content, "addSubview:", pill);
+        CGFloat fs = (i < 4) ? 12.5 : 13.5;
+        id label = JBLabel(names[i], fs,
+                           on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
+            JBSendV1(pill, "addSubview:", label);
+        }
+    }
+}
+
+/* ---------------- Duo 信号点形态四选一（圆点/竖条/菱形/竖线） ---------------- */
+
+static void JBBuildDuoDotShape(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    const int count = 4;
+    int current = JBBridgeReadInt("DuoDotShape", 0);
+    if (current < 0) current = 0;
+    if (current > count - 1) current = count - 1;
+    UIColor *blue = JBAccentBlue();
+    const char *names[4] = {"圆点", "竖条", "菱形", "竖线"};
     for (int i = 0; i < count; i++) {
         CGRect frame = JBPillRect(size, i, count);
         BOOL on = (i == current);
@@ -1744,7 +1789,36 @@ static void JBBuildDuoStyle(id cell) {
         JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
         JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
         JBSendV1(content, "addSubview:", pill);
-        id label = JBLabel(names[i], 13.5,
+        id label = JBLabel(names[i], 13.0,
+                           on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
+            JBSendV1(pill, "addSubview:", label);
+        }
+    }
+}
+
+/* ---------------- Duo 环顶缺口三选一（小/默认/大，仅环顶缺口模式生效） ---------------- */
+
+static void JBBuildDuoGapSize(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    const int count = 3;
+    int current = JBBridgeReadInt("DuoGapSize", 1);
+    if (current < 0) current = 1;
+    if (current > count - 1) current = count - 1;
+    UIColor *blue = JBAccentBlue();
+    const char *names[3] = {"小缺口", "默认", "大缺口"};
+    for (int i = 0; i < count; i++) {
+        CGRect frame = JBPillRect(size, i, count);
+        BOOL on = (i == current);
+        id pill = JBViewNew("UIView", frame);
+        if (!pill) continue;
+        JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
+        JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
+        JBSendV1(content, "addSubview:", pill);
+        id label = JBLabel(names[i], 13.0,
                            on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
         if (label) {
             JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
@@ -1794,6 +1868,14 @@ static void JBDuoAddThumb(id card, double scale, CGFloat cx, CGFloat y, CGFloat 
     pf.bolt = charging ? 1 : 0;
     pf.netType = netType ? 1 : 0;
     pf.style = JBBridgeReadInt("DuoStyle", 0);   /* 缩略图跟随当前外观风格 */
+    pf.dotShape = JBBridgeReadInt("DuoDotShape", 0);
+    pf.dotColor = JBBridgeReadInt("DuoDotColor", 0);
+    pf.boltBadge = JBBridgeReadInt("DuoBoltBadge", 0);
+    pf.wifiThin = JBBridgeReadInt("DuoWifiThin", 0);
+    pf.wifiColor = JBBridgeReadInt("DuoWifiColor", 0);
+    pf.numColor = JBBridgeReadInt("DuoNumColor", 0);
+    pf.numPct = JBBridgeReadInt("DuoNumPct", 0);
+    pf.gapSize = JBBridgeReadInt("DuoGapSize", 1);
 
     CGFloat imgSide = side - 12.0;
     CGImageRef img = JBDuoCreateImage(imgSide, imgSide, scale, &st, &pf);
@@ -1897,6 +1979,14 @@ static void JBBuildDuoPreview(id cell) {
     pf.colorMode = mode;
     pf.adaptive = (mode == 0) ? 1 : 0;
     pf.style = JBBridgeReadInt("DuoStyle", 0);
+    pf.dotShape = JBBridgeReadInt("DuoDotShape", 0);
+    pf.dotColor = JBBridgeReadInt("DuoDotColor", 0);
+    pf.boltBadge = JBBridgeReadInt("DuoBoltBadge", 0);
+    pf.wifiThin = JBBridgeReadInt("DuoWifiThin", 0);
+    pf.wifiColor = JBBridgeReadInt("DuoWifiColor", 0);
+    pf.numColor = JBBridgeReadInt("DuoNumColor", 0);
+    pf.numPct = JBBridgeReadInt("DuoNumPct", 0);
+    pf.gapSize = JBBridgeReadInt("DuoGapSize", 1);
     /* 预览固定默认 scale/offset/center：整体大小与位置在真机状态栏微调 */
 
     /* 主图衬底：固定白图标用深底、固定黑/自适应（浅底示例）用浅底。 */
@@ -2174,10 +2264,36 @@ static void JBTapAtPoint(id cell, CGPoint p) {
     }
 
     if (JBEq(kind, "duoStyle")) {
-        for (int i = 0; i < 2; i++) {
-            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 2), -4, -8), p)) continue;
+        for (int i = 0; i < 7; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBDuoStyleRect(size, i), -4, -8), p)) continue;
             JBBridgeWriteInt("DuoStyle", i);
             JBBridgeLog("duo style -> %d", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            JBRebuildDuoPreview();
+            return;
+        }
+        return;
+    }
+
+    if (JBEq(kind, "duoDotShape")) {
+        for (int i = 0; i < 4; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 4), -4, -8), p)) continue;
+            JBBridgeWriteInt("DuoDotShape", i);
+            JBBridgeLog("duo dotshape -> %d", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            JBRebuildDuoPreview();
+            return;
+        }
+        return;
+    }
+
+    if (JBEq(kind, "duoGapSize")) {
+        for (int i = 0; i < 3; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 3), -4, -8), p)) continue;
+            JBBridgeWriteInt("DuoGapSize", i);
+            JBBridgeLog("duo gapsize -> %d", i);
             JBBridgeCommit();
             JBRebuild(cell);
             JBRebuildDuoPreview();
@@ -2256,6 +2372,8 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "duoNumPos")) JBBuildDuoNumPos(cell);
     else if (JBEq(kind, "duoColorMode")) JBBuildDuoColorMode(cell);
     else if (JBEq(kind, "duoStyle")) JBBuildDuoStyle(cell);
+    else if (JBEq(kind, "duoDotShape")) JBBuildDuoDotShape(cell);
+    else if (JBEq(kind, "duoGapSize")) JBBuildDuoGapSize(cell);
     else if (JBEq(kind, "duoPreview")) JBBuildDuoPreview(cell);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
              JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||

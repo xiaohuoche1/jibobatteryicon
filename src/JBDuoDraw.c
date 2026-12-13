@@ -110,6 +110,7 @@ JBDuoPrefs JBDuoDefaultPrefs(void) {
     p.colorMode = 0;             /* 默认自适应（与 adaptive=1 一致） */
     p.airplane = 1;             /* 飞行模式默认显示飞机剪影 */
     p.style = JB_DUO_STYLE_CLASSIC;  /* 默认经典原装圆环 */
+    p.gapSize = 1;              /* 环顶缺口默认档位（仅新风格/缺口档位使用） */
     return p;
 }
 
@@ -405,27 +406,7 @@ static void duoAirplane(CGContextRef c, DuoCol col, double alpha) {
     CGPathRelease(p);
 }
 
-/* WiFi 三弧 + 水滴。scale/dx/dy 围绕 WiFi 圆心做缩放平移（环内居中模式用
- * scale=0.60, dy=-96 把 WiFi 缩到环内上部，给大数字让位）。 */
-static void duoWifi(CGContextRef c, int bars, DuoCol ink,
-                    double scale, double dx, double dy) {
-    if (!c || scale <= 0.0) return;
-    double ccx = DUO_WX + dx;
-    double ccy = DUO_WY + dy;
-    for (int k = 0; k < 3; k++) {
-        /* 内 -> 外：k < bars 点亮，其余画 20% 暗槽 */
-        double alpha = (k < bars) ? 1.0 : DUO_TRACK_A;
-        duoArc(c, ccx, ccy, DUO_W_R[k] * scale,
-               DUO_W_A0, DUO_W_A1, DUO_W_W * scale, ink, alpha);
-    }
-    /* 水滴围绕 WiFi 圆心同步缩放/平移 */
-    CGContextSaveGState(c);
-    CGContextTranslateCTM(c, DUO_WX + dx, DUO_WY + dy);
-    CGContextScaleCTM(c, scale, scale);
-    CGContextTranslateCTM(c, -DUO_WX, -DUO_WY);
-    duoDrop(c, ink, 1.0);
-    CGContextRestoreGState(c);
-}
+/* WiFi 矢量绘制已参数化到 duoWifiW（支持细线线宽），统一入口为 duoModernWifi。 */
 
 /* 1.0.47 第三方 WiFi 快照有效性检测：缩到 48×36 读 alpha 分布，判断它是否是
  * 「透明背景 + 笔画形状」的图标蒙版。无 alpha 通道、或几乎全不透明（第三方插件的
@@ -524,21 +505,17 @@ static int duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
     return 1;
 }
 
-/* WiFi 统一入口：有第三方快照且有效用快照染色，否则用内置矢量（按真实格数点亮）。 */
-static void duoDrawWifi(CGContextRef c, CGImageRef glyph, int bars, DuoCol ink,
-                        double scale, double dx, double dy) {
-    /* 1.0.47：快照无效（无 alpha / 实心块）时 duoWifiGlyph 返回 0，回退内置矢量，
-     * 绝不让整矩形被染成黑块。 */
-    if (glyph && duoWifiGlyph(c, glyph, ink, scale, dx, dy)) return;
-    duoWifi(c, bars, ink, scale, dx, dy);
-}
+/* WiFi 统一入口见 duoModernWifi（快照优先，否则 duoWifiW 矢量，支持细线/变色）。 */
 
 /* 纯色文字（CoreText）。在已整体翻转 y 的设计坐标系里，于 (cx,cy) 中心绘制；
  * 内部再做一次局部 y 翻转让 CoreText 正向。必须显式设前景色属性。 */
-static void duoText(CGContextRef c, const char *utf8,
-                    double cx, double cy, double size, DuoCol col) {
+static void duoTextA(CGContextRef c, const char *utf8,
+                    double cx, double cy, double size, DuoCol col, double alpha) {
     if (!c || !utf8 || !*utf8 || size <= 0.0) return;
     if (!isfinite(cx) || !isfinite(cy) || !isfinite(size)) return;
+    if (!isfinite(alpha)) alpha = 1.0;
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
 
     CFStringRef str = CFStringCreateWithCString(NULL, utf8, kCFStringEncodingUTF8);
     if (!str) return;
@@ -554,7 +531,7 @@ static void duoText(CGContextRef c, const char *utf8,
     }
     if (!font) { CFRelease(str); return; }
 
-    CGColorRef fg = CGColorCreateGenericRGB(col.r, col.g, col.b, 1.0);
+    CGColorRef fg = CGColorCreateGenericRGB(col.r, col.g, col.b, alpha);
     CFTypeRef keys[2] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
     CFTypeRef vals[2] = { font, fg };
     CFDictionaryRef attr = CFDictionaryCreate(NULL, keys, vals, 2,
@@ -586,9 +563,574 @@ static void duoText(CGContextRef c, const char *utf8,
     CFRelease(str);
 }
 
+/* 不透明文字（经典/玻璃路径沿用原 6 参签名，零改动）。 */
+static void duoText(CGContextRef c, const char *utf8,
+                    double cx, double cy, double size, DuoCol col) {
+    duoTextA(c, utf8, cx, cy, size, col, 1.0);
+}
+
+/* ================= 1.0.47 同号追加：5 个新风格 + 细节增强（style>=2） ================= */
+
+/* 环顶缺口档位：0 小(52°) / 1 默认(76°) / 2 大(100°)。仅 RING 模式使用。 */
+static void duoGapAngles(int gapSize, double *gL, double *gR) {
+    if (gapSize == 0) { *gL = 244.0; *gR = 296.0; }
+    else if (gapSize == 2) { *gL = 220.0; *gR = 320.0; }
+    else { *gL = DUO_GAP_L; *gR = DUO_GAP_R; }
+}
+
+/* 信号点按强度变色：1 格红 / 2 格黄 / ≥3 格绿（仅作用于点亮的点）。 */
+static DuoCol duoSignalTint(int bars) {
+    if (bars <= 1) return duoCol(255.0/255.0, 59.0/255.0, 48.0/255.0);
+    if (bars == 2) return duoCol(255.0/255.0, 204.0/255.0, 0.0/255.0);
+    return duoCol(52.0/255.0, 199.0/255.0, 89.0/255.0);
+}
+
+/* WiFi 按格数变色：1 格红 / 2 格黄 / 3 格系统蓝。 */
+static DuoCol duoWifiTint(int bars) {
+    if (bars <= 1) return duoCol(255.0/255.0, 59.0/255.0, 48.0/255.0);
+    if (bars == 2) return duoCol(255.0/255.0, 204.0/255.0, 0.0/255.0);
+    return duoCol(10.0/255.0, 132.0/255.0, 255.0/255.0);
+}
+
+/* 电量数字按电量变色：≤20 红 / ≤30 黄 / 其余前景色。 */
+static DuoCol duoNumTint(int pct, DuoCol ink) {
+    if (pct <= 20) return duoCol(255.0/255.0, 59.0/255.0, 48.0/255.0);
+    if (pct <= 30) return duoCol(255.0/255.0, 204.0/255.0, 0.0/255.0);
+    return ink;
+}
+
+/* 信号点形态：0 圆点 / 1 竖条（胶囊）/ 2 菱形 / 3 竖线（细胶囊）。
+ * 胶囊用 FillEllipseInRect（宽<高时两端自然半圆），规避 CGPathAddRoundedRect
+ * 半径超短边一半触发的 _CGHandleAssert。 */
+static void duoSignalShape(CGContextRef c, double x, double y, int shape,
+                           double r, DuoCol col, double alpha) {
+    if (!c || r <= 0.0 || alpha <= 0.0) return;
+    if (shape == 1 || shape == 3) {
+        double w = (shape == 1) ? r * 0.95 : r * 0.55;
+        double h = (shape == 1) ? r * 2.30 : r * 2.55;
+        if (w <= 0.0 || h <= 0.0) return;
+        CGContextSaveGState(c);
+        CGContextSetRGBFillColor(c, col.r, col.g, col.b, alpha);
+        CGContextFillEllipseInRect(c, CGRectMake(x - w * 0.5, y - h * 0.5, w, h));
+        CGContextRestoreGState(c);
+    } else if (shape == 2) {
+        double d = r * 1.18;
+        CGMutablePathRef p = CGPathCreateMutable();
+        CGPathMoveToPoint(p, NULL, x, y - d);
+        CGPathAddLineToPoint(p, NULL, x + d, y);
+        CGPathAddLineToPoint(p, NULL, x, y + d);
+        CGPathAddLineToPoint(p, NULL, x - d, y);
+        CGPathCloseSubpath(p);
+        CGContextSaveGState(c);
+        CGContextSetRGBFillColor(c, col.r, col.g, col.b, alpha);
+        CGContextAddPath(c, p);
+        CGContextFillPath(c);
+        CGContextRestoreGState(c);
+        CGPathRelease(p);
+    } else {
+        duoDot(c, x, y, r, col, alpha);
+    }
+}
+
+/* 充电闪电圆形徽章底：淡实心圆 + 细描边（r 由调用方按闪电尺寸给）。 */
+static void duoBoltBadge(CGContextRef c, double cx, double cy, double r,
+                         DuoCol col, double alpha) {
+    if (!c || r <= 0.0 || alpha <= 0.0) return;
+    duoDot(c, cx, cy, r, col, 0.16 * alpha);
+    duoArc(c, cx, cy, r, 0.0, 360.0, r * 0.10, col, 0.55 * alpha);
+}
+
+/* 可指定线宽的内置矢量 WiFi（duoWifi 的参数化版本，供「WiFi 细线」使用）。 */
+static void duoWifiW(CGContextRef c, int bars, DuoCol col,
+                     double scale, double dx, double dy, double ww) {
+    if (!c || scale <= 0.0 || ww <= 0.0) return;
+    double ccx = DUO_WX + dx;
+    double ccy = DUO_WY + dy;
+    for (int k = 0; k < 3; k++) {
+        double alpha = (k < bars) ? 1.0 : DUO_TRACK_A;
+        duoArc(c, ccx, ccy, DUO_W_R[k] * scale,
+               DUO_W_A0, DUO_W_A1, ww * scale, col, alpha);
+    }
+    CGContextSaveGState(c);
+    CGContextTranslateCTM(c, DUO_WX + dx, DUO_WY + dy);
+    CGContextScaleCTM(c, scale, scale);
+    CGContextTranslateCTM(c, -DUO_WX, -DUO_WY);
+    duoDrop(c, col, 1.0);
+    CGContextRestoreGState(c);
+}
+
+/* 现代风格 WiFi 统一入口：第三方快照优先（染色），否则矢量；支持细线/变色。 */
+static void duoModernWifi(CGContextRef c, CGImageRef glyph, int bars, DuoCol col,
+                         double scale, double dx, double dy, double ww) {
+    if (glyph && duoWifiGlyph(c, glyph, col, scale, dx, dy)) return;
+    if (ww <= 0.0) ww = DUO_W_W;
+    duoWifiW(c, bars, col, scale, dx, dy, ww);
+}
+
+/* 数字缓冲：可选百分号。 */
+static void duoNumBuf(char *buf, size_t n, int pct, int addPct) {
+    if (!buf || n == 0) return;
+    if (addPct) snprintf(buf, n, "%d%%", pct);
+    else snprintf(buf, n, "%d", pct);
+}
+
+/* 多色标渐变（糖果风格）：按绝对角 t∈[0,1] 在 stops 间插值。 */
+typedef struct { double t; DuoCol c; } DuoStop;
+static DuoCol duoStopsCol(const DuoStop *stops, int n, double t) {
+    if (n <= 0 || !stops) return duoCol(0, 0, 0);
+    if (t <= stops[0].t) return stops[0].c;
+    if (t >= stops[n - 1].t) return stops[n - 1].c;
+    for (int i = 0; i < n - 1; i++) {
+        if (t >= stops[i].t && t <= stops[i + 1].t) {
+            double span = stops[i + 1].t - stops[i].t;
+            double u = (span > 1e-9) ? (t - stops[i].t) / span : 0.0;
+            return duoBlendCol(stops[i].c, stops[i + 1].c, u);
+        }
+    }
+    return stops[n - 1].c;
+}
+
+/* 沿弧 [a0,a1] 画多色标渐变弧；颜色按绝对角（相对 DUO_A_L..DUO_A_END）映射，
+ * 保证 RING 缺口左右两段颜色跨缺口连续。 */
+static void duoMultiArc(CGContextRef c, double cx, double cy, double r,
+                        double a0, double a1, double w,
+                        const DuoStop *stops, int n, double alpha) {
+    if (!c || r <= 0.0 || w <= 0.0 || a1 <= a0 || n <= 0 || alpha <= 0.0) return;
+    int N = 96;
+    for (int i = 0; i < N; i++) {
+        double t0 = (double)i / (double)N;
+        double t1 = (double)(i + 1) / (double)N;
+        double aa0 = a0 + (a1 - a0) * t0;
+        double aa1 = a0 + (a1 - a0) * t1 + 0.6;
+        double ta = (aa0 - DUO_A_L) / (DUO_A_END - DUO_A_L);
+        double tb = (aa1 - DUO_A_L) / (DUO_A_END - DUO_A_L);
+        DuoCol col = duoStopsCol(stops, n, (ta + tb) * 0.5);
+        duoArcN(c, cx, cy, r, aa0, aa1, w, col, alpha, 6);
+    }
+    double rad0 = a0 * (double)M_PI / 180.0;
+    double rad1 = a1 * (double)M_PI / 180.0;
+    DuoCol c0 = duoStopsCol(stops, n, (a0 - DUO_A_L) / (DUO_A_END - DUO_A_L));
+    DuoCol c1 = duoStopsCol(stops, n, (a1 - DUO_A_L) / (DUO_A_END - DUO_A_L));
+    duoDot(c, cx + r * cos(rad0), cy + r * sin(rad0), w * 0.5, c0, alpha);
+    duoDot(c, cx + r * cos(rad1), cy + r * sin(rad1), w * 0.5, c1, alpha);
+}
+
+/* 可见弧段（RING 缺口为两段，OFF/CENTER 为整弧一段），返回段数与总角度长度。 */
+typedef struct { double a0, a1; } DuoSeg;
+static int duoVisibleSegs(int ringMode, double gL, double gR,
+                          DuoSeg segs[2], double *total) {
+    if (ringMode) {
+        segs[0].a0 = DUO_A_L; segs[0].a1 = gL;
+        segs[1].a0 = gR;      segs[1].a1 = DUO_A_END;
+        *total = (gL - DUO_A_L) + (DUO_A_END - gR);
+        return 2;
+    }
+    segs[0].a0 = DUO_A_L; segs[0].a1 = DUO_A_END;
+    *total = DUO_A_END - DUO_A_L;
+    return 1;
+}
+
+/* 把沿可见弧的累计角度长度 len 映射回真实角度（跨缺口段时跳到下一段）。 */
+static double duoSegAngle(const DuoSeg *segs, int n, double total, double len) {
+    if (!segs || n <= 0) return DUO_A_L;
+    if (len <= 0.0) return segs[0].a0;
+    if (len >= total) return segs[n - 1].a1;
+    double acc = 0.0;
+    for (int i = 0; i < n; i++) {
+        double L = segs[i].a1 - segs[i].a0;
+        if (len <= acc + L) return segs[i].a0 + (len - acc);
+        acc += L;
+    }
+    return segs[n - 1].a1;
+}
+
+/* 能量光效背景：径向辉光底 + 外环装饰细环 + 48 粒子刻度。 */
+static void duoEnergyBackdrop(CGContextRef c, int dark) {
+    if (!c) return;
+    const double R = 250.0;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs) {
+        CGFloat locs[2] = { 0.0, 1.0 };
+        CGFloat comps[8];
+        if (dark) {
+            comps[0]=16.0/255.0; comps[1]=44.0/255.0; comps[2]=86.0/255.0; comps[3]=0.55;
+            comps[4]=16.0/255.0; comps[5]=44.0/255.0; comps[6]=86.0/255.0; comps[7]=0.0;
+        } else {
+            comps[0]=205.0/255.0; comps[1]=228.0/255.0; comps[2]=255.0/255.0; comps[3]=0.50;
+            comps[4]=205.0/255.0; comps[5]=228.0/255.0; comps[6]=255.0/255.0; comps[7]=0.0;
+        }
+        CGGradientRef g = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
+        if (g) {
+            CGContextSaveGState(c);
+            CGContextDrawRadialGradient(c, g,
+                CGPointMake(DUO_CX, DUO_CY), 0.0,
+                CGPointMake(DUO_CX, DUO_CY), R, 0);
+            CGContextRestoreGState(c);
+            CGGradientRelease(g);
+        }
+        CGColorSpaceRelease(cs);
+    }
+    DuoCol cyan = duoCol(45.0/255.0, 226.0/255.0, 230.0/255.0);
+    duoArc(c, DUO_CX, DUO_CY, 244.0, 0.0, 360.0, 2.0, cyan, dark ? 0.28 : 0.18);
+    for (int i = 0; i < 48; i++) {
+        double a = (double)i * 7.5 * (double)M_PI / 180.0;
+        int major = (i % 6 == 0);
+        double rr = major ? 3.0 : 1.6;
+        double aa = major ? (dark ? 0.35 : 0.22) : (dark ? 0.18 : 0.12);
+        duoDot(c, DUO_CX + 244.0 * cos(a), DUO_CY + 244.0 * sin(a), rr, cyan, aa);
+    }
+}
+
+/* 精密仪表盘装饰：60 刻度外环（主刻度每 5 个）+ r232/r176 细环。 */
+static void duoDashDecor(CGContextRef c, DuoCol ink, int dark) {
+    if (!c) return;
+    for (int i = 0; i < 60; i++) {
+        double a = (double)i * 6.0 * (double)M_PI / 180.0;
+        int major = (i % 5 == 0);
+        double r0 = major ? 238.0 : 242.0;
+        double r1 = major ? 256.0 : 250.0;
+        double w = major ? 4.0 : 2.4;
+        double alpha = major ? (dark ? 0.43 : 0.30) : (dark ? 0.22 : 0.16);
+        double x0 = DUO_CX + r0 * cos(a), y0 = DUO_CY + r0 * sin(a);
+        double x1 = DUO_CX + r1 * cos(a), y1 = DUO_CY + r1 * sin(a);
+        CGContextSaveGState(c);
+        CGContextSetRGBStrokeColor(c, ink.r, ink.g, ink.b, alpha);
+        CGContextSetLineWidth(c, w);
+        CGContextSetLineCap(c, kCGLineCapRound);
+        CGContextBeginPath(c);
+        CGContextMoveToPoint(c, x0, y0);
+        CGContextAddLineToPoint(c, x1, y1);
+        CGContextStrokePath(c);
+        CGContextRestoreGState(c);
+    }
+    duoArc(c, DUO_CX, DUO_CY, 232.0, 0.0, 360.0, 3.0, ink, dark ? 0.16 : 0.12);
+    duoArc(c, DUO_CX, DUO_CY, 176.0, 0.0, 360.0, 3.0, ink, dark ? 0.14 : 0.10);
+}
+
+/* 文字辉光：先画两层放大低 alpha 同色，再画清晰文字（能量风格用）。 */
+static void duoTextGlow(CGContextRef c, const char *utf8, double cx, double cy,
+                        double size, DuoCol col, double glowA) {
+    if (!c || !utf8 || !*utf8 || size <= 0.0) return;
+    duoTextA(c, utf8, cx, cy, size * 1.10, col, glowA * 0.35);
+    duoTextA(c, utf8, cx, cy, size * 1.04, col, glowA * 0.55);
+    duoTextA(c, utf8, cx, cy, size, col, 1.0);
+}
+
+/* 5 个新风格（style>=2）统一绘制。经典(0)/玻璃(1) 仍走 duoDrawContent 原路径，
+ * 保证已验收的经典 31 张渲染零回归。中心组坐标严格复用 #47 充电+WiFi 布局。 */
+static void duoDrawModern(CGContextRef c, const JBDuoState *st,
+                          const JBDuoPrefs *pf, double s, CGImageRef wifiGlyph) {
+    DuoCol ink = duoInkFor(st, pf);
+    DuoCol active = duoActiveColor(st, pf, ink);
+    DuoCol vpnCol = duoCol(10.0/255.0, 132.0/255.0, 1.0);
+    DuoCol centerInk = st->vpn ? vpnCol : ink;
+
+    int pct = duoClampI(st->batteryPct, 0, 100);
+    int cell = duoClampI(st->cellBars, 0, 4);
+    int cell2 = duoClampI(st->cellBars2, 0, 4);
+    int dual = (st->dualSim || cell2 > 0);
+    int wifiBars = duoClampI(st->wifiBars, 0, 3);
+    int numPos = duoClampI(pf->numPos, 0, 2);
+    double fs = duoClampD(pf->fontScale, 0.7, 1.5);
+    int centerMode = (numPos == JB_DUO_NUM_CENTER) || pf->expanded;
+    int ringMode = (numPos == JB_DUO_NUM_RING);
+    int style = duoClampI(pf->style, JB_DUO_STYLE_MINIMAL, JB_DUO_STYLE_DASHBOARD);
+    int dark = st->dark;
+    int useState = pf->stateColor ? 1 : 0;
+
+    /* 缺口 + 可见弧段（RING 两段 / OFF 整段） */
+    double gL = DUO_GAP_L, gR = DUO_GAP_R;
+    duoGapAngles(pf->gapSize, &gL, &gR);
+    DuoSeg segs[2];
+    double total = 0.0;
+    int nseg = duoVisibleSegs(ringMode, gL, gR, segs, &total);
+    double prog = ((double)pct / 100.0) * total;
+
+    /* 各风格参数（先给安全默认，再按 style 覆盖） */
+    double ringW = 26.0, trackA = 0.18, dotR = 17.0, dotR8 = 15.0;
+    double wifiBaseW = 27.0, topSize = 56.0;
+    int ringKind = 0;   /* 0单色 1双渐变 2多色 3分段 4能量发光 */
+    DuoCol g0 = duoCol(52.0/255.0, 211.0/255.0, 153.0/255.0);
+    DuoCol g1 = duoCol(45.0/255.0, 226.0/255.0, 230.0/255.0);
+    DuoCol ringCol = ink;
+    DuoCol boltCol = ink;
+    DuoCol candyDot = dark ? duoCol(200.0/255.0, 140.0/255.0, 255.0/255.0)
+                           : duoCol(168.0/255.0, 85.0/255.0, 247.0/255.0);
+    DuoCol energyDot = duoCol(150.0/255.0, 245.0/255.0, 255.0/255.0);
+
+    if (style == JB_DUO_STYLE_MINIMAL) {
+        ringW = 13.0; trackA = 0.22; dotR = 13.0; dotR8 = 12.0;
+        wifiBaseW = 22.0; topSize = 50.0; ringKind = 0;
+        ringCol = useState ? active
+                 : (dark ? duoCol(70.0/255.0, 160.0/255.0, 255.0/255.0)
+                         : duoCol(10.0/255.0, 132.0/255.0, 255.0/255.0));
+        boltCol = ringCol;
+    } else if (style == JB_DUO_STYLE_SEGMENT) {
+        ringW = 22.0; trackA = 0.22; dotR = 17.0; dotR8 = 15.0;
+        wifiBaseW = 25.0; topSize = 56.0; ringKind = 3;
+        if (useState) {
+            if (st->charging) { g0 = duoCol(52.0/255.0,199.0/255.0,89.0/255.0); g1 = duoCol(120.0/255.0,255.0/255.0,170.0/255.0); }
+            else if (pct <= 20) { g0 = duoCol(255.0/255.0,59.0/255.0,48.0/255.0); g1 = duoCol(255.0/255.0,149.0/255.0,0.0/255.0); }
+            else if (st->lowPower) { g0 = duoCol(255.0/255.0,204.0/255.0,0.0/255.0); g1 = duoCol(52.0/255.0,211.0/255.0,153.0/255.0); }
+        }
+        boltCol = useState ? active : g0;
+    } else if (style == JB_DUO_STYLE_CANDY) {
+        ringW = 28.0; trackA = 0.18; dotR = 18.0; dotR8 = 16.0;
+        wifiBaseW = 27.0; topSize = 56.0;
+        if (useState) {
+            ringKind = 1;
+            g0 = active;
+            g1 = duoBlendCol(active, duoCol(1.0,1.0,1.0), 0.35);
+        } else {
+            ringKind = 2;
+        }
+        boltCol = useState ? active : duoCol(255.0/255.0, 94.0/255.0, 156.0/255.0);
+    } else if (style == JB_DUO_STYLE_ENERGY) {
+        ringW = 26.0; trackA = dark ? 0.15 : 0.12; dotR = 18.0; dotR8 = 16.0;
+        wifiBaseW = 27.0; topSize = 58.0; ringKind = 4;
+        if (useState) {
+            g0 = active;
+            g1 = duoBlendCol(active, duoCol(1.0,1.0,1.0), 0.35);
+        } else {
+            g0 = duoCol(45.0/255.0, 226.0/255.0, 230.0/255.0);
+            g1 = duoCol(52.0/255.0, 211.0/255.0, 153.0/255.0);
+        }
+        boltCol = useState ? active : g0;
+    } else { /* DASHBOARD */
+        ringW = 30.0; trackA = 0.16; dotR = 17.0; dotR8 = 15.0;
+        wifiBaseW = 27.0; topSize = 58.0; ringKind = 0;
+        ringCol = useState ? active : ink;
+        boltCol = ringCol;
+    }
+
+    /* 1) 风格背景层 */
+    if (style == JB_DUO_STYLE_ENERGY) {
+        duoEnergyBackdrop(c, dark);
+    } else if (style == JB_DUO_STYLE_SEGMENT) {
+        duoDot(c, DUO_CX, DUO_CY, 248.0, duoCol(1.0,1.0,1.0), dark ? 26.0/255.0 : 42.0/255.0);
+    } else if (style == JB_DUO_STYLE_DASHBOARD) {
+        duoDashDecor(c, ink, dark);
+    }
+
+    /* 2) 轨道 + 填充区间（分段风格自己画槽，跳过连续环） */
+    if (ringKind != 3) {
+        if (ringMode) {
+            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, gL, ringW, ink, trackA);
+            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, gR, DUO_A_END, ringW, ink, trackA);
+        } else {
+            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_A_END, ringW, ink, trackA);
+        }
+
+        DuoSeg fills[2];
+        int nf = 0;
+        if (ringMode) {
+            double l1 = gL - DUO_A_L;
+            double l2 = DUO_A_END - gR;
+            double pp = ((double)pct / 100.0) * (l1 + l2);
+            if (pp > 0.0) {
+                fills[nf].a0 = DUO_A_L;
+                fills[nf].a1 = DUO_A_L + fmin(pp, l1);
+                nf++;
+                if (pp > l1) {
+                    double rp = fmin(pp - l1, l2);
+                    fills[nf].a0 = gR;
+                    fills[nf].a1 = gR + rp;
+                    nf++;
+                }
+            }
+        } else {
+            double end = DUO_A_L + (DUO_A_END - DUO_A_L) * ((double)pct / 100.0);
+            if (end > DUO_A_L) {
+                fills[nf].a0 = DUO_A_L;
+                fills[nf].a1 = end;
+                nf++;
+            }
+        }
+
+        for (int fi = 0; fi < nf; fi++) {
+            double a0 = fills[fi].a0, a1 = fills[fi].a1;
+            if (a1 <= a0) continue;
+            if (ringKind == 0) {
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW, ringCol, 1.0);
+            } else if (ringKind == 1) {
+                DuoCol glow = duoBlendCol(g0, g1, 0.5);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW + 12.0, glow, 0.10);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW + 5.0, glow, 0.16);
+                duoGradientArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW, g0, g1, 64, 1.0);
+            } else if (ringKind == 2) {
+                DuoStop candyStops[3] = {
+                    { 0.0, duoCol(255.0/255.0, 94.0/255.0, 156.0/255.0) },
+                    { 0.5, duoCol(168.0/255.0, 85.0/255.0, 247.0/255.0) },
+                    { 1.0, duoCol(56.0/255.0, 189.0/255.0, 248.0/255.0) }
+                };
+                DuoCol mid = duoStopsCol(candyStops, 3, 0.5);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW + 8.0, mid, 0.10);
+                duoMultiArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW, candyStops, 3, 1.0);
+            } else if (ringKind == 4) {
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW + 22.0, g0, 0.12);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW + 8.0, g0, 0.20);
+                duoGradientArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, ringW, g0, g1, 80, 1.0);
+            }
+            /* 精密仪表盘内高光（沿填充弧内侧 r=R-9 的白色细弧） */
+            if (style == JB_DUO_STYLE_DASHBOARD) {
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R - 9.0, a0, a1, 7.0,
+                       duoCol(1.0, 1.0, 1.0), dark ? 0.12 : 0.18);
+            }
+        }
+    } else {
+        /* 分段电量格：14 个槽沿可见弧均匀分布，未点亮淡灰块、点亮渐变彩块 */
+        const int N = 14;
+        double slot = total / (double)N;
+        double half = slot * 0.31;   /* 块占槽角约 0.62 */
+        for (int i = 0; i < N; i++) {
+            double centerLen = ((double)i + 0.5) * slot;
+            double a0 = duoSegAngle(segs, nseg, total, centerLen - half);
+            double a1 = duoSegAngle(segs, nseg, total, centerLen + half);
+            int lit = (centerLen <= prog + 0.001);
+            if (lit) {
+                double t = (N > 1) ? (double)i / (double)(N - 1) : 0.0;
+                DuoCol col = duoBlendCol(g0, g1, t);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, 22.0, col, 1.0);
+            } else {
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, a0, a1, 22.0, ink,
+                       dark ? 60.0/255.0 : 55.0/255.0);
+            }
+        }
+    }
+
+    /* 3) 底部信号点（形态 / 强度变色 / 能量发光 / 仪表描边） */
+    double sR = dual ? dotR8 : dotR;
+    for (int i = 0; i < (dual ? 8 : 4); i++) {
+        double ang;
+        int lit, cardBars;
+        if (dual) {
+            ang = DUO_DOT_ANG8[i] * (double)M_PI / 180.0;
+            if (i < 4) { lit = (i < cell); cardBars = cell; }
+            else { lit = ((7 - i) < cell2); cardBars = cell2; }
+        } else {
+            ang = DUO_DOT_ANG[i] * (double)M_PI / 180.0;
+            lit = (i < cell); cardBars = cell;
+        }
+        double x = DUO_CX + DUO_RING_R * cos(ang);
+        double y = DUO_CY + DUO_RING_R * sin(ang);
+        int shape = duoClampI(pf->dotShape, 0, 3);
+
+        if (style == JB_DUO_STYLE_ENERGY) {
+            DuoCol col = pf->dotColor ? duoSignalTint(cardBars) : energyDot;
+            if (lit) {
+                duoSignalShape(c, x, y, shape, sR + 5.0, col, 0.30);
+                duoSignalShape(c, x, y, shape, sR, col, 1.0);
+            } else {
+                duoSignalShape(c, x, y, shape, sR, ink, trackA);
+            }
+        } else if (style == JB_DUO_STYLE_DASHBOARD && shape == 0) {
+            DuoCol col = pf->dotColor ? duoSignalTint(cardBars) : ink;
+            if (lit) {
+                duoArc(c, x, y, sR + 3.0, 0.0, 360.0, 2.5, col, 0.70);
+                duoDot(c, x, y, sR, col, 1.0);
+            } else {
+                duoArc(c, x, y, sR + 3.0, 0.0, 360.0, 2.5, ink, 0.40);
+                duoDot(c, x, y, sR, ink, trackA);
+            }
+        } else {
+            DuoCol col;
+            if (pf->dotColor) col = duoSignalTint(cardBars);
+            else if (style == JB_DUO_STYLE_CANDY) col = candyDot;
+            else col = ink;
+            duoSignalShape(c, x, y, shape, sR, col, lit ? 1.0 : trackA);
+        }
+    }
+
+    /* 4) 中心组（坐标复用 #47；应用闪电徽章 / WiFi 细线变色 / 数字变色百分号） */
+    double cxOff = pf->centerX / s;
+    double cyOff = pf->centerY / s;
+    CGContextSaveGState(c);
+    CGContextTranslateCTM(c, cxOff, cyOff);
+
+    int showBolt = pf->bolt && st->charging;
+    int showAirplane = pf->airplane && st->airplane;
+    int showNet = pf->netType && !st->wifiOn && !st->airplane && st->netType[0] != '\0';
+    int showBoltNet = showBolt && showNet;
+    DuoCol wifiCol = pf->wifiColor ? duoWifiTint(wifiBars) : centerInk;
+    double wifiW = pf->wifiThin ? 20.0 : wifiBaseW;
+
+    if (showAirplane) {
+        duoAirplane(c, ink, 1.0);
+    } else if (showBoltNet) {
+        if (pf->boltBadge) duoBoltBadge(c, DUO_CX, 205.0, 56.0, boltCol, 1.0);
+        if (style == JB_DUO_STYLE_ENERGY)
+            duoBolt(c, DUO_CX, 205.0, 72.0, 100.0, boltCol, 0.30);
+        duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, boltCol, 1.0);
+        if (style == JB_DUO_STYLE_ENERGY)
+            duoTextGlow(c, st->netType, DUO_CX, 345.0, 96.0 * fs, centerInk, 0.9);
+        else
+            duoText(c, st->netType, DUO_CX, 345.0, 96.0 * fs, centerInk);
+    } else if (showBolt) {
+        if (st->wifiOn) {
+            if (centerMode) {
+                duoModernWifi(c, wifiGlyph, wifiBars, wifiCol, 0.60, 0.0, -96.0, wifiW);
+                if (pf->boltBadge) duoBoltBadge(c, DUO_CX, 344.0, 80.0, boltCol, 1.0);
+                if (style == JB_DUO_STYLE_ENERGY)
+                    duoBolt(c, DUO_CX, 344.0, 116.0, 158.0, boltCol, 0.30);
+                duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, boltCol, 1.0);
+            } else {
+                if (pf->boltBadge) duoBoltBadge(c, DUO_CX, 205.0, 56.0, boltCol, 1.0);
+                if (style == JB_DUO_STYLE_ENERGY)
+                    duoBolt(c, DUO_CX, 205.0, 72.0, 100.0, boltCol, 0.30);
+                duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, boltCol, 1.0);
+                duoModernWifi(c, wifiGlyph, wifiBars, wifiCol, 0.62, 0.0, 18.0, wifiW);
+            }
+        } else {
+            if (pf->boltBadge) duoBoltBadge(c, DUO_CX, DUO_CONTENT_CY, 68.0, boltCol, 1.0);
+            if (style == JB_DUO_STYLE_ENERGY)
+                duoBolt(c, DUO_CX, DUO_CONTENT_CY, 86.0, 120.0, boltCol, 0.30);
+            duoBolt(c, DUO_CX, DUO_CONTENT_CY, 72.0, 100.0, boltCol, 1.0);
+        }
+    } else if (showNet) {
+        if (style == JB_DUO_STYLE_ENERGY)
+            duoTextGlow(c, st->netType, DUO_CX, DUO_CONTENT_CY, 104.0 * fs, centerInk, 0.9);
+        else
+            duoText(c, st->netType, DUO_CX, DUO_CONTENT_CY, 104.0 * fs, centerInk);
+    } else {
+        if (st->wifiOn)
+            duoModernWifi(c, wifiGlyph, wifiBars, wifiCol,
+                          centerMode ? 0.60 : 1.0, 0.0,
+                          centerMode ? -96.0 : 0.0, wifiW);
+        if (centerMode) {
+            char buf[16];
+            duoNumBuf(buf, sizeof(buf), pct, pf->numPct);
+            DuoCol nc = pf->numColor ? duoNumTint(pct, ink) : ink;
+            if (style == JB_DUO_STYLE_ENERGY)
+                duoTextGlow(c, buf, DUO_CX, 352.0, 118.0 * fs, nc, 0.9);
+            else
+                duoText(c, buf, DUO_CX, 352.0, 118.0 * fs, nc);
+        }
+    }
+    CGContextRestoreGState(c);
+
+    /* 5) 环顶缺口数字（RING 模式） */
+    if (ringMode) {
+        char buf[16];
+        duoNumBuf(buf, sizeof(buf), pct, pf->numPct);
+        DuoCol nc = pf->numColor ? duoNumTint(pct, ink) : ink;
+        if (style == JB_DUO_STYLE_ENERGY)
+            duoTextGlow(c, buf, DUO_CX, 76.0, topSize * fs, nc, 0.9);
+        else
+            duoText(c, buf, DUO_CX, 76.0, topSize * fs, nc);
+    }
+}
+
+/* ==== MODERN_DRAW_MARKER ==== */
+
 /* ---------------- 主绘制（CTM 已进入 1080 坐标、y 向下） ---------------- */
 static void duoDrawContent(CGContextRef c, const JBDuoState *st,
                            const JBDuoPrefs *pf, double s, CGImageRef wifiGlyph) {
+    /* 1.0.47 同号追加：style>=2 的 5 个新风格走独立绘制函数，经典(0)/玻璃(1)
+     * 保持下方原路径逐像素不变（经典 31 张渲染零回归）。 */
+    if (pf->style >= JB_DUO_STYLE_MINIMAL) {
+        duoDrawModern(c, st, pf, s, wifiGlyph);
+        return;
+    }
     /* 1.0.43#37 自适应黑白：adaptive=1 时按采集侧写入的 st->dark 取白/黑；
      * 关闭时固定近黑（保持原装极简外观，与旧版一致）。 */
     DuoCol ink = duoInkFor(st, pf);
@@ -609,6 +1151,13 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     double fs = duoClampD(pf->fontScale, 0.7, 1.5);
     int centerMode = (numPos == JB_DUO_NUM_CENTER) || pf->expanded;
     int glass = (pf->style == JB_DUO_STYLE_GLASS);
+
+    /* 1.0.47 同号追加：细节增强在经典/玻璃路径同样生效；默认值（gapSize=1、
+     * 其余开关 0）下与原绘制逐像素一致。 */
+    double gL = DUO_GAP_L, gR = DUO_GAP_R;
+    duoGapAngles(pf->gapSize, &gL, &gR);
+    double wifiW = pf->wifiThin ? 20.0 : DUO_W_W;
+    DuoCol wifiCol = pf->wifiColor ? duoWifiTint(wifiBars) : centerInk;
 
     /* 液态玻璃风格：先画玻璃圆盘底衬（柔影/圆盘/描边/顶部高光），作为环与
      * 中心内容的最底层；经典风格不画。 */
@@ -643,13 +1192,13 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
      *    玻璃风格：轨道更细更透，填充改为青绿（或状态色）分段渐变 + 两层宽
      *    低 alpha 发光模拟（C 无高斯模糊）。 */
     if (numPos == JB_DUO_NUM_RING) {
-        double l1 = DUO_GAP_L - DUO_A_L;          /* 左段轨道长（84°） */
-        double l2 = DUO_A_END - DUO_GAP_R;        /* 右段轨道长（84°） */
+        double l1 = gL - DUO_A_L;                 /* 左段轨道长 */
+        double l2 = DUO_A_END - gR;               /* 右段轨道长 */
         double lTot = l1 + l2;
         double prog = ((double)pct / 100.0) * lTot;
-        duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_GAP_L,
+        duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, gL,
                ringW, ink, trackA);
-        duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, DUO_A_END,
+        duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, gR, DUO_A_END,
                ringW, ink, trackA);
         if (prog > 0.0) {
             double leftEnd = DUO_A_L + fmin(prog, l1);
@@ -668,18 +1217,18 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
             }
             if (prog > l1) {
                 double rightProg = fmin(prog - l1, l2);
-                double rightEnd = DUO_GAP_R + rightProg;
+                double rightEnd = gR + rightProg;
                 if (glass) {
                     DuoCol g0, g1; duoGlassGradient(st, pf, &g0, &g1);
                     DuoCol glow = duoBlendCol(g0, g1, 0.5);
-                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, rightEnd,
+                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, gR, rightEnd,
                            ringW + 12.0, glow, 0.10);
-                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, rightEnd,
+                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, gR, rightEnd,
                            ringW + 5.0, glow, 0.16);
                     duoGradientArc(c, DUO_CX, DUO_CY, DUO_RING_R,
-                                   DUO_GAP_R, rightEnd, ringW, g0, g1, 64, 1.0);
+                                   gR, rightEnd, ringW, g0, g1, 64, 1.0);
                 } else {
-                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R,
+                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, gR,
                            rightEnd, ringW, active, 1.0);
                 }
             }
@@ -714,22 +1263,26 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
      * 透明度；经典风格沿用原半径与 0.28 透明度。 */
     double dotR8 = glass ? 16.0 : DUO_DOT_R8;
     double dotR  = glass ? 18.0 : DUO_DOT_R;
+    int dotShape = duoClampI(pf->dotShape, 0, 3);
     if (dual) {
         for (int i = 0; i < 8; i++) {
             double a = DUO_DOT_ANG8[i] * (double)M_PI / 180.0;
             double x = DUO_CX + DUO_RING_R * cos(a);
             double y = DUO_CY + DUO_RING_R * sin(a);
-            int lit;
-            if (i < 4) lit = (i < cell);                 /* 主卡：i0 最左=第1格 */
-            else       lit = ((7 - i) < cell2);         /* 副卡：i7 最右=第1格 */
-            duoDot(c, x, y, dotR8, ink, lit ? 1.0 : trackA);
+            int lit, cardBars;
+            if (i < 4) { lit = (i < cell); cardBars = cell; }
+            else { lit = ((7 - i) < cell2); cardBars = cell2; }
+            DuoCol dc = pf->dotColor ? duoSignalTint(cardBars) : ink;
+            duoSignalShape(c, x, y, dotShape, dotR8, dc, lit ? 1.0 : trackA);
         }
     } else {
         for (int i = 0; i < 4; i++) {
             double a = DUO_DOT_ANG[i] * (double)M_PI / 180.0;
             double x = DUO_CX + DUO_RING_R * cos(a);
             double y = DUO_CY + DUO_RING_R * sin(a);
-            duoDot(c, x, y, dotR, ink, (i < cell) ? 1.0 : trackA);
+            int lit = (i < cell);
+            DuoCol dc = pf->dotColor ? duoSignalTint(cell) : ink;
+            duoSignalShape(c, x, y, dotShape, dotR, dc, lit ? 1.0 : trackA);
         }
     }
 
@@ -751,44 +1304,41 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
         /* 飞行模式：环心飞机剪影（不画 WiFi/制式/中心数字，避免拥挤） */
         duoAirplane(c, ink, 1.0);
     } else if (showBoltNet) {
-        /* 充电 + 无 WiFi + 5G/4G：小闪电在上、制式在下，上下组合不重叠。
-         * 闪电用状态色 active（充电绿，受状态配色开关控制），制式用 centerInk
-         * （自适应黑白 / VPN 蓝）。坐标为 1080 设计空间，整体中心对齐环心。 */
+        /* 充电 + 无 WiFi + 5G/4G：小闪电在上、制式在下，上下组合不重叠。 */
+        if (pf->boltBadge) duoBoltBadge(c, DUO_CX, 205.0, 56.0, boltCol, 1.0);
         duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, boltCol, 1.0);
         duoText(c, st->netType, DUO_CX, 345.0, 96.0 * fs, centerInk);
     } else if (showBolt) {
-        /* 充电 + WiFi（"充电+无WiFi+制式"已由上面 showBoltNet 处理）。
-         * 1.0.46 修复闪电与 WiFi 重合：
-         *  - CENTER 环内大数字模式：WiFi 缩小上移（与非充电时"WiFi 上 + 大数字下"
-         *    同位，切换不跳），大闪电置下 y344；
-         *  - RING/OFF 模式：小闪电在上 y205（与 showBoltNet 闪电同坐标，WiFi↔5G
-         *    切换闪电不跳），WiFi 缩小到 0.62 下移 dy=18 置下，两者垂直分离。
-         *    旧逻辑 WiFi 用原始尺寸居中、闪电叠在 y328，正好压在 WiFi 水滴/最内弧；
-         *  - 无 WiFi 且无制式（showNet=false）兜底：仅居中画闪电。 */
+        /* 充电 + WiFi：CENTER 大数字模式 WiFi 缩小上移、大闪电置下；RING/OFF 小闪电
+         * 在上 y205、WiFi 缩小下移 dy18，两者垂直分离不重合（#47 布局）。 */
         if (st->wifiOn) {
             if (centerMode) {
-                duoDrawWifi(c, wifiGlyph, wifiBars, centerInk, 0.60, 0.0, -96.0);
+                duoModernWifi(c, wifiGlyph, wifiBars, wifiCol, 0.60, 0.0, -96.0, wifiW);
+                if (pf->boltBadge) duoBoltBadge(c, DUO_CX, 344.0, 80.0, boltCol, 1.0);
                 duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, boltCol, 1.0);
             } else {
+                if (pf->boltBadge) duoBoltBadge(c, DUO_CX, 205.0, 56.0, boltCol, 1.0);
                 duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, boltCol, 1.0);
-                duoDrawWifi(c, wifiGlyph, wifiBars, centerInk, 0.62, 0.0, 18.0);
+                duoModernWifi(c, wifiGlyph, wifiBars, wifiCol, 0.62, 0.0, 18.0, wifiW);
             }
         } else {
+            if (pf->boltBadge) duoBoltBadge(c, DUO_CX, DUO_CONTENT_CY, 68.0, boltCol, 1.0);
             duoBolt(c, DUO_CX, DUO_CONTENT_CY, 72.0, 100.0, boltCol, 1.0);
         }
     } else if (showNet) {
-        /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE，对齐统一中心线 DUO_CONTENT_CY
-         * （旧值 306 偏下约 38 单位，切换 WiFi↔5G 时上下跳）；VPN 时染系统蓝。 */
+        /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE，对齐统一中心线。 */
         duoText(c, st->netType, DUO_CX, DUO_CONTENT_CY, 104.0 * fs, centerInk);
     } else {
         /* 常规：WiFi（center 模式缩小上移）+ 环内大数字 */
         if (st->wifiOn)
-            duoDrawWifi(c, wifiGlyph, wifiBars, centerInk,
-                         centerMode ? 0.60 : 1.0, 0.0, centerMode ? -96.0 : 0.0);
+            duoModernWifi(c, wifiGlyph, wifiBars, wifiCol,
+                          centerMode ? 0.60 : 1.0, 0.0,
+                          centerMode ? -96.0 : 0.0, wifiW);
         if (centerMode) {
             char buf[16];
-            snprintf(buf, sizeof(buf), "%d", pct);
-            duoText(c, buf, DUO_CX, 352.0, 118.0 * fs, ink);
+            duoNumBuf(buf, sizeof(buf), pct, pf->numPct);
+            DuoCol nc = pf->numColor ? duoNumTint(pct, ink) : ink;
+            duoText(c, buf, DUO_CX, 352.0, 118.0 * fs, nc);
         }
     }
     CGContextRestoreGState(c);
@@ -796,8 +1346,9 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     /* 4) 环顶缺口数字（仅 RING 模式；不随中心偏移，属于环的一部分） */
     if (numPos == JB_DUO_NUM_RING) {
         char buf[16];
-        snprintf(buf, sizeof(buf), "%d", pct);
-        duoText(c, buf, DUO_CX, 76.0, 58.0 * fs, ink);
+        duoNumBuf(buf, sizeof(buf), pct, pf->numPct);
+        DuoCol nc = pf->numColor ? duoNumTint(pct, ink) : ink;
+        duoText(c, buf, DUO_CX, 76.0, 58.0 * fs, nc);
     }
 }
 
@@ -830,7 +1381,16 @@ void JBDuoDrawWithWifi(CGContextRef ctx, CGRect rect,
     p.adaptive   = p.adaptive ? 1 : 0;
     p.colorMode  = duoClampI(p.colorMode, 0, 2);
     p.airplane   = p.airplane ? 1 : 0;
-    p.style      = duoClampI(p.style, 0, 1);
+    p.style      = duoClampI(p.style, 0, 6);
+    /* 1.0.47 同号追加：细节增强字段钳制（防脏数据触发 CG 断言） */
+    p.dotShape   = duoClampI(p.dotShape, 0, 3);
+    p.dotColor   = p.dotColor ? 1 : 0;
+    p.boltBadge  = p.boltBadge ? 1 : 0;
+    p.wifiThin   = p.wifiThin ? 1 : 0;
+    p.wifiColor  = p.wifiColor ? 1 : 0;
+    p.numColor   = p.numColor ? 1 : 0;
+    p.numPct     = p.numPct ? 1 : 0;
+    p.gapSize    = duoClampI(p.gapSize, 0, 2);
 
     /* 540 方形窗等比 fit 到 rect 并居中 */
     double s = fmin(rect.size.width / DUO_BOX, rect.size.height / DUO_BOX) * p.scale;

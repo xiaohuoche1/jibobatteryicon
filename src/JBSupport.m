@@ -259,6 +259,16 @@ static void JBSDuoResetAction(id target,SEL command,id sender) {
  JBSWriteBool("DuoAirplane",1);
  JBSWriteInt("DuoColorMode",0);
  JBSWriteBool("DuoAdaptiveColor",1);
+ /* 1.0.47 同号追加：风格 + 细节增强一并恢复默认 */
+ JBSWriteInt("DuoStyle",0);
+ JBSWriteInt("DuoDotShape",0);
+ JBSWriteBool("DuoDotColor",0);
+ JBSWriteBool("DuoBoltBadge",0);
+ JBSWriteBool("DuoWifiThin",0);
+ JBSWriteBool("DuoWifiColor",0);
+ JBSWriteBool("DuoNumColor",0);
+ JBSWriteBool("DuoNumPct",0);
+ JBSWriteInt("DuoGapSize",1);
  notify_post(JBSChangedNote);
  JBSLog("duo reset to defaults");
  JBSReloadRows(target);

@@ -56,7 +56,16 @@ static BOOL JBDuoAdaptiveColor=YES;   /* 1.0.43#37 自适应黑白，默认开�
 /* 1.0.43#38 颜色四段 + 飞行模式 */
 static int JBDuoColorMode=0;          /* 0自适应 1白 2黑（缺省由 DuoAdaptiveColor 迁移；旧值3自定义归并0） */
 static BOOL JBDuoAirplane=YES;        /* 飞行模式环心显示飞机，默认开 */
-static int JBDuoStyle=0;             /* 外观风格 0经典原装(默认) 1液态玻璃 */
+static int JBDuoStyle=0;             /* 外观风格 0经典 1玻璃 2极简 3分段 4糖果 5能量 6仪表 */
+/* 1.0.47 同号追加：细节增强（默认全关，老用户外观零变化） */
+static int JBDuoDotShape=0;          /* 信号点形态 0圆点 1竖条 2菱形 3竖线 */
+static BOOL JBDuoDotColor=NO;        /* 信号点按强度变色 */
+static BOOL JBDuoBoltBadge=NO;       /* 充电闪电圆形徽章 */
+static BOOL JBDuoWifiThin=NO;        /* WiFi 细线 */
+static BOOL JBDuoWifiColor=NO;       /* WiFi 按格数变色 */
+static BOOL JBDuoNumColor=NO;        /* 电量数字按电量变色 */
+static BOOL JBDuoNumPct=NO;          /* 数字加百分号 */
+static int JBDuoGapSize=1;           /* 环顶缺口 0小 1默认 2大 */
 /* 前向声明：采集/下发实现位于 JBWifInstall 之后（依赖 JBIsCharging /
  * JBSigReadBars / JBCellReadText 等后定义的 static 函数），但四个 Apply
  * 在更靠前的位置就要调用，故在此先声明。 */
@@ -3581,6 +3590,14 @@ static void JBDuoApplyPrefs(void) {
  pf.colorMode=JBDuoColorMode;
  pf.airplane=JBDuoAirplane?1:0;
  pf.style=JBDuoStyle;
+ pf.dotShape=JBDuoDotShape;
+ pf.dotColor=JBDuoDotColor?1:0;
+ pf.boltBadge=JBDuoBoltBadge?1:0;
+ pf.wifiThin=JBDuoWifiThin?1:0;
+ pf.wifiColor=JBDuoWifiColor?1:0;
+ pf.numColor=JBDuoNumColor?1:0;
+ pf.numPct=JBDuoNumPct?1:0;
+ pf.gapSize=JBDuoGapSize;
  BOOL active=JBDuoActive();
  [JBDuoManager.shared applyPrefs:&pf];
  [JBDuoManager.shared setDuoEnabled:active];
@@ -3592,10 +3609,11 @@ static void JBDuoApplyPrefs(void) {
    * 不等下一秒 managerTick 的 memcmp，切颜色/自适应即时生效。 */
   [JBDuoManager.shared refreshAllBars];
  }
- JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d mode=%d air=%d style=%d",
+ JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d mode=%d air=%d style=%d dot=%d dc=%d badge=%d wthin=%d wcol=%d ncol=%d pct=%d gap=%d",
   (int)active,(int)JBDuoEnabled,(int)JBEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
   JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoAdaptiveColor,
-  JBDuoColorMode,(int)JBDuoAirplane,JBDuoStyle);
+  JBDuoColorMode,(int)JBDuoAirplane,JBDuoStyle,JBDuoDotShape,(int)JBDuoDotColor,(int)JBDuoBoltBadge,
+  (int)JBDuoWifiThin,(int)JBDuoWifiColor,(int)JBDuoNumColor,(int)JBDuoNumPct,JBDuoGapSize);
 }
 
 static void JBInstall(void) {
@@ -3830,7 +3848,17 @@ static void JBReload(void) {
  JBDuoColorMode=cm;
  JBDuoAirplane=JBBoolPref("DuoAirplane",YES);
  JBDuoStyle=JBIntPref("DuoStyle",0);
- if(JBDuoStyle<0) JBDuoStyle=0; if(JBDuoStyle>1) JBDuoStyle=1;
+ if(JBDuoStyle<0) JBDuoStyle=0; if(JBDuoStyle>6) JBDuoStyle=6;
+ JBDuoDotShape=JBIntPref("DuoDotShape",0);
+ if(JBDuoDotShape<0) JBDuoDotShape=0; if(JBDuoDotShape>3) JBDuoDotShape=3;
+ JBDuoDotColor=JBBoolPref("DuoDotColor",NO);
+ JBDuoBoltBadge=JBBoolPref("DuoBoltBadge",NO);
+ JBDuoWifiThin=JBBoolPref("DuoWifiThin",NO);
+ JBDuoWifiColor=JBBoolPref("DuoWifiColor",NO);
+ JBDuoNumColor=JBBoolPref("DuoNumColor",NO);
+ JBDuoNumPct=JBBoolPref("DuoNumPct",NO);
+ JBDuoGapSize=JBIntPref("DuoGapSize",1);
+ if(JBDuoGapSize<0) JBDuoGapSize=1; if(JBDuoGapSize>2) JBDuoGapSize=2;
  JBDuoApplyPrefs();
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d waterfill=%d gloss=%d spinwhen=%d spinsec=%.2f spinaxis=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}

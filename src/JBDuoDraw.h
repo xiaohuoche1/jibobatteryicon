@@ -38,8 +38,13 @@ extern "C" {
 /* 外观风格（JBDuoPrefs.style）：0=经典原装圆环（默认），1=液态玻璃（半透明玻璃
  * 圆盘 + 顶部高光 + 青绿渐变电量弧 + 纤细环宽/信号点；CoreGraphics 质感模拟，
  * 非系统级实时背景模糊）。 */
-#define JB_DUO_STYLE_CLASSIC 0
-#define JB_DUO_STYLE_GLASS   1
+#define JB_DUO_STYLE_CLASSIC   0
+#define JB_DUO_STYLE_GLASS     1
+#define JB_DUO_STYLE_MINIMAL   2   /* 极简细线：细环/细WiFi/小点，单色留白 */
+#define JB_DUO_STYLE_SEGMENT   3   /* 分段电量格：电量弧分 14 个短块按格点亮 */
+#define JB_DUO_STYLE_CANDY     4   /* 糖果渐变：粉-紫-蓝多色渐变弧 */
+#define JB_DUO_STYLE_ENERGY    5   /* 能量光效：深色辉光 + 多层发光 */
+#define JB_DUO_STYLE_DASHBOARD 6   /* 精密仪表盘：刻度外环 + 多层细环 */
 
 /* 运行时状态快照：由 JBTweak.m 的电池/WiFi/信号/蜂窝 hook 采集后写入，
  * 绘制层只读。字段全部为值类型，主线程读写，结构体整体赋值即可。 */
@@ -78,7 +83,16 @@ typedef struct {
     int adaptive;       /* 旧字段：1=跟随深浅自适应（保留兼容迁移）；0=固定近黑 */
     int colorMode;      /* 颜色模式：0=自适应(跟随 dark) 1=固定白 2=固定黑（旧值3自定义已下线，读取侧归并0） */
     int airplane;       /* 1=飞行模式时环心显示飞机剪影（默认 1） */
-    int style;          /* JB_DUO_STYLE_*：0 经典原装（默认）/ 1 液态玻璃 */
+    int style;          /* JB_DUO_STYLE_*：0经典 1玻璃 2极简 3分段 4糖果 5能量 6仪表 */
+    /* ---- 1.0.47 同号追加：细节增强（默认全 0，老用户外观零变化） ---- */
+    int dotShape;       /* 信号点形态：0 圆点（默认）/1 竖条 /2 菱形 /3 竖线 */
+    int dotColor;       /* 1=信号点按信号强度变色（满格绿/中黄/弱红） */
+    int boltBadge;      /* 1=充电闪电外加圆形徽章底 */
+    int wifiThin;       /* 1=WiFi 用细线（线宽 27→20） */
+    int wifiColor;      /* 1=WiFi 按格数变色（1格红/2格黄/3格绿） */
+    int numColor;       /* 1=电量数字按电量变色（≤20红/≤30黄/其余前景色） */
+    int numPct;         /* 1=环顶/环内数字追加百分号 */
+    int gapSize;        /* 环顶缺口档位：0 小 /1 默认(232..308) /2 大（仅 RING 模式） */
 } JBDuoPrefs;
 
 /* 全局状态快照（JBTweak 写，绘制读）。 */
