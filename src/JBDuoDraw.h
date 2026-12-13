@@ -99,6 +99,14 @@ void JBDuoDraw(CGContextRef ctx, CGRect rect,
 CGImageRef JBDuoCreateImage(double wPt, double hPt, double scale,
                              const JBDuoState *st, const JBDuoPrefs *pf);
 
+/* 1.0.47 检测 WiFi 快照是否为「透明背景 + 笔画形状」的可蒙版图标。
+ * 无 alpha 通道、或像素几乎全不透明（第三方插件的不透明方形图标/黑底块、误捕到
+ * 不透明容器）时返回 0，调用方应回退内置矢量 WiFi，避免 ClipToMask 把整个矩形
+ * 染成实心黑块。可选输出 opaque/transparent 像素占比与 CGImageAlphaInfo（供日志）。
+ * 检测上下文创建失败时保守返回 1（不误杀正常快照）。 */
+int JBDuoWifiSnapshotValid(CGImageRef img, double *opaqueRatio,
+                           double *transparentRatio, int *alphaInfo);
+
 /* 1.0.46：带第三方 WiFi 图标快照的渲染。wifiGlyph 为系统 WiFi glyph 在被隐藏前
  * 捕获的快照 CGImage（取其 alpha 作蒙版），非 NULL 时环心 WiFi 用它按 Duo 主题色
  * 染色绘制（形状跟随任意第三方 WiFi 图标插件：替换 image / layer.contents /

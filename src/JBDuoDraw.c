@@ -312,19 +312,71 @@ static void duoWifi(CGContextRef c, int bars, DuoCol ink,
     CGContextRestoreGState(c);
 }
 
+/* 1.0.47 第三方 WiFi 快照有效性检测：缩到 48×36 读 alpha 分布，判断它是否是
+ * 「透明背景 + 笔画形状」的图标蒙版。无 alpha 通道、或几乎全不透明（第三方插件的
+ * 不透明方形图标/黑底块、误捕到不透明容器）时返回 0，让绘制层回退内置矢量，避免
+ * ClipToMask 把整个矩形染成实心黑块（真机 08:01 截图反馈）。检测上下文创建失败时
+ * 保守返回 1，不误杀正常快照。 */
+int JBDuoWifiSnapshotValid(CGImageRef img, double *opaqueRatio,
+                           double *transparentRatio, int *alphaInfo) {
+    if (opaqueRatio) *opaqueRatio = 0.0;
+    if (transparentRatio) *transparentRatio = 0.0;
+    if (alphaInfo) *alphaInfo = (int)kCGImageAlphaNone;
+    if (!img) return 0;
+
+    CGImageAlphaInfo ai = CGImageGetAlphaInfo(img);
+    if (alphaInfo) *alphaInfo = (int)ai;
+    /* 完全没有 alpha 通道：ClipToMask 会把整图当不透明蒙版 -> 实心矩形 */
+    if (ai == kCGImageAlphaNone ||
+        ai == kCGImageAlphaNoneSkipFirst ||
+        ai == kCGImageAlphaNoneSkipLast) {
+        return 0;
+    }
+
+    const size_t W = 48, H = 36;
+    unsigned char px[W * H * 4];
+    memset(px, 0, sizeof(px));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef cx = CGBitmapContextCreate(px, W, H, 8, W * 4, cs,
+                                            kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!cx) return 1; /* 检测失败不阻塞，保守放行 */
+    CGContextDrawImage(cx, CGRectMake(0.0, 0.0, (CGFloat)W, (CGFloat)H), img);
+    CGContextRelease(cx);
+
+    long opaque = 0, transparent = 0;
+    const long total = (long)W * (long)H;
+    for (size_t i = 0; i < W * H; i++) {
+        unsigned char a = px[i * 4 + 3];
+        if (a >= 240) opaque++;
+        else if (a <= 16) transparent++;
+    }
+    double op = (double)opaque / (double)total;
+    double tr = (double)transparent / (double)total;
+    if (opaqueRatio) *opaqueRatio = op;
+    if (transparentRatio) *transparentRatio = tr;
+
+    /* 正常 WiFi 图标：透明背景占多数（tr≥6%）、有笔画（op≥2%）、笔画覆盖率合理
+     * （op≤60%；系统/第三方透明底 WiFi 图标通常 <45%）。实心黑块 op≈1/tr≈0、
+     * 近实心方块（op>60%）被拒；全透明空白 op≈0 也回退矢量。 */
+    return (tr >= 0.06 && op >= 0.02 && op <= 0.60) ? 1 : 0;
+}
+
 /* 1.0.46 第三方 WiFi 图标快照绘制：把系统 WiFi glyph 隐藏前捕获的 CGImage 当作
  * alpha 蒙版，用 Duo 当前主题色 ink（自适应黑白 / VPN 蓝 / 固定色）染色填充，
  * 形状完全跟随第三方图标插件（替换 image / layer.contents / drawRect / 子视图
  * 均生效）。锚点与 duoWifi 严格同源：视觉中心 y = DUO_WY + dy - 63.81*scale
  * （63.81 是内置三弧+水滴视觉中心相对弧圆心的偏移），按快照宽高比 fit 进
  * 200×150 设计盒再乘 scale，dx/dy 与 duoWifi 同语义（center 模式 dy=-96 上移）。
- * 外层 CTM 已 y 翻转，这里再做一次局部翻转 + ClipToMask，保证位图正向、不颠倒。 */
-static void duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
-                         double scale, double dx, double dy) {
-    if (!c || !img || scale <= 0.0) return;
+ * 外层 CTM 已 y 翻转，这里再做一次局部翻转 + ClipToMask，保证位图正向、不颠倒。
+ * 1.0.47：返回 1=已用快照绘制；0=快照无效（无 alpha/实心块），调用方回退矢量。 */
+static int duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
+                        double scale, double dx, double dy) {
+    if (!c || !img || scale <= 0.0) return 0;
+    if (!JBDuoWifiSnapshotValid(img, NULL, NULL, NULL)) return 0;
     size_t iw = CGImageGetWidth(img);
     size_t ih = CGImageGetHeight(img);
-    if (iw == 0 || ih == 0) return;
+    if (iw == 0 || ih == 0) return 0;
 
     const double baseW = 200.0;   /* 内置 WiFi 三弧+水滴的视觉包围盒（1080 空间） */
     const double baseH = 150.0;
@@ -333,7 +385,7 @@ static void duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
     double w = baseW * scale;
     double h = w / aspect;
     if (h > baseH * scale) { h = baseH * scale; w = h * aspect; }
-    if (w < 1.0 || h < 1.0 || !isfinite(w) || !isfinite(h)) return;
+    if (w < 1.0 || h < 1.0 || !isfinite(w) || !isfinite(h)) return 0;
 
     /* 锚点必须与 duoWifi 严格一致：矢量弧圆心在 (DUO_WX,DUO_WY)=(540,343.43)，
      * 三弧+水滴的视觉中心在 y≈279.6（相对圆心 -63.81，含线宽包围盒中心）。
@@ -342,7 +394,7 @@ static void duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
     double cx = DUO_WX + dx;
     double cy = DUO_WY + dy - 63.81 * scale;
     CGRect r = CGRectMake(cx - w * 0.5, cy - h * 0.5, w, h);
-    if (!isfinite(r.origin.x) || !isfinite(r.origin.y)) return;
+    if (!isfinite(r.origin.x) || !isfinite(r.origin.y)) return 0;
 
     CGContextSaveGState(c);
     /* 移到矩形左下角（y 向下坐标系里 r.origin.y+h 为底边），再局部 y 翻转，
@@ -354,13 +406,16 @@ static void duoWifiGlyph(CGContextRef c, CGImageRef img, DuoCol ink,
     CGContextSetRGBFillColor(c, ink.r, ink.g, ink.b, 1.0);
     CGContextFillRect(c, lr);
     CGContextRestoreGState(c);
+    return 1;
 }
 
-/* WiFi 统一入口：有第三方快照用快照染色，否则用内置矢量（按真实格数点亮）。 */
+/* WiFi 统一入口：有第三方快照且有效用快照染色，否则用内置矢量（按真实格数点亮）。 */
 static void duoDrawWifi(CGContextRef c, CGImageRef glyph, int bars, DuoCol ink,
                         double scale, double dx, double dy) {
-    if (glyph) duoWifiGlyph(c, glyph, ink, scale, dx, dy);
-    else duoWifi(c, bars, ink, scale, dx, dy);
+    /* 1.0.47：快照无效（无 alpha / 实心块）时 duoWifiGlyph 返回 0，回退内置矢量，
+     * 绝不让整矩形被染成黑块。 */
+    if (glyph && duoWifiGlyph(c, glyph, ink, scale, dx, dy)) return;
+    duoWifi(c, bars, ink, scale, dx, dy);
 }
 
 /* 纯色文字（CoreText）。在已整体翻转 y 的设计坐标系里，于 (cx,cy) 中心绘制；

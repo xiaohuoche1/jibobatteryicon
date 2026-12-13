@@ -330,7 +330,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!glyph) return;
     if (glyph.hidden || glyph.alpha < 0.1) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (self.wifiGlyphImage && now - self->_lastWifiCaptureAt < 2.0) return;
+    /* 1.0.47：无论是否已有快照都 2s 节流——坏快照被有效性校验拒绝后，也不会在
+     * 每次 walk 时重复 drawViewHierarchyInRect / 刷日志。 */
+    if (now - self->_lastWifiCaptureAt < 2.0) return;
     self->_lastWifiCaptureAt = now;
 
     UIImage *snapshot = nil;
@@ -357,6 +359,25 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 
     CGImageRef newRef = snapshot.CGImage;
+
+    /* 1.0.47 有效性校验：无 alpha / 几乎全不透明（第三方不透明方形图标、黑底块、
+     * 误捕到不透明容器）的快照不采用，保留已有有效旧图；首次即坏则保持 nil，
+     * 绘制层 JBDuoWifiSnapshotValid 还会二次拦截并回退内置矢量，杜绝实心黑块。 */
+    double capOp = 0.0, capTr = 0.0;
+    int capAi = 0;
+    if (!JBDuoWifiSnapshotValid(newRef, &capOp, &capTr, &capAi)) {
+        static int s_wifiOpaqueLogged = 0;
+        if (s_wifiOpaqueLogged < 10) {
+            s_wifiOpaqueLogged++;
+            JBDuoLog("duo wifi snapshot opaque-block cls=%s %lux%lu ai=%d op=%.2f tr=%.2f (fallback vector)",
+                     cn ? cn : "?",
+                     (unsigned long)CGImageGetWidth(newRef),
+                     (unsigned long)CGImageGetHeight(newRef),
+                     capAi, capOp, capTr);
+        }
+        return;
+    }
+
     CGImageRef oldRef = self.wifiGlyphImage.CGImage;
     BOOL changed = (newRef != oldRef) ||
                    (CGImageGetWidth(newRef) != CGImageGetWidth(oldRef)) ||
