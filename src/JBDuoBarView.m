@@ -218,6 +218,14 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     NSTimeInterval _lastFullAttachAt;
     /* 1.0.46：第三方 WiFi glyph 快照捕获节流（避免每秒重复渲染视图层级） */
     NSTimeInterval _lastWifiCaptureAt;
+    /* 1.0.48 点击展开动画重做：串行时序单次 timer（Duo 先收拢→再恢复原生；
+     * 原生先淡出→再让 Duo 弹出），以及本次 peek 恢复/隐藏的 glyph 列表。
+     * glyph 只做 layer opacity 动画（presentation），不改 model。 */
+    NSTimer *_peekStepTimer;
+    NSMutableArray *_peekGlyphs;
+    /* 收回动画进行中标志：glyph 淡出→Duo 弹出的 0.17s 窗口内若再次点击，
+     * 走"收回途中重新展开"快速路径，避免状态机错乱/空白闪烁。 */
+    BOOL _peekClosing;
 }
 
 @property (nonatomic, strong) JBDuoTapImageView *imageView;
@@ -562,9 +570,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
-/* 进入 peek：Duo 圆图淡出 + 缩小（forwards 保持终态透明），同时立即恢复原生 glyph。
- * 不设 imageView.hidden，让淡出动画可见；model 的 opacity/transform 始终为 1/identity，
- * 仅动画 presentation 变化，因此无需 completion block（SB 侧禁 block）。 */
+/* 进入 peek 第一步：Duo 圆图快速"吸入"中心（scale 1→0.35 + 淡出，0.18s EaseIn），
+ * forwards 保持终态透明；等完全透明后由 jbPeekOpenStep2 再恢复原生 glyph 并淡入。
+ * 这样两套布局不同的图标在任何时刻都不会同时以半透明错位状态叠加（旧版 0.28s 内
+ * Duo 缩放淡出与原生硬切同时发生，交叉期叠成"散点+残弧"碎裂帧）。
+ * model 的 opacity/transform 始终为 1/identity，仅动画 presentation，无需 completion block。 */
 - (void)playPeekOutAnimation {
     if (!self.imageView) return;
     CALayer *layer = self.imageView.layer;
@@ -573,14 +583,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @1;
     fade.toValue = @0;
-    fade.duration = 0.28;
+    fade.duration = 0.18;
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
     fade.fillMode = kCAFillModeForwards;
     fade.removedOnCompletion = NO;
     CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     scale.fromValue = @1;
-    scale.toValue = @0.82;
-    scale.duration = 0.28;
+    scale.toValue = @0.35;
+    scale.duration = 0.18;
     scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
     scale.fillMode = kCAFillModeForwards;
     scale.removedOnCompletion = NO;
@@ -588,7 +598,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [layer addAnimation:scale forKey:@"jbPeekOutScale"];
 }
 
-/* 退出 peek：清掉淡出保持态，Duo 从透明/0.82 淡入放大回 1。动画默认结束即移除，
+/* 退出 peek 第二步：清掉收缩保持态，Duo 从中心 0.35 弹性弹出（关键帧过冲
+ * 1.12→0.96→1.0，分段曲线：加速冲出→减速回落→回正）并淡入。动画结束即移除，
  * presentation 回到 model 值（opacity=1、scale=1），无跳变、无需回调。 */
 - (void)playPeekInAnimation {
     if (!self.imageView) return;
@@ -597,13 +608,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @0;
     fade.toValue = @1;
-    fade.duration = 0.32;
+    fade.duration = 0.30;
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-    scale.fromValue = @0.82;
-    scale.toValue = @1;
-    scale.duration = 0.32;
-    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    CAKeyframeAnimation *scale = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    scale.values = @[@0.35, @1.12, @0.96, @1.0];
+    scale.keyTimes = @[@0.0, @0.55, @0.80, @1.0];
+    scale.duration = 0.34;
+    scale.timingFunctions = @[
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn],
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]
+    ];
     [layer addAnimation:fade forKey:@"jbPeekInFade"];
     [layer addAnimation:scale forKey:@"jbPeekInScale"];
 }
@@ -620,14 +635,42 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
     self->_lastTapAt = now;
+    /* 1.0.48 粉圆诊断：统计触摸链上的 UIControl 数量（排查系统状态栏控件点击高亮）。
+     * 若日志为 0 但录屏仍有粉色扩散圆，基本可判定是 iOS 录屏"显示触摸操作"涟漪，
+     * 而非本插件绘制或 App 层控件高亮。 */
+    NSUInteger ctrlCount = 0;
+    UIView *cv = self.container;
+    for (int ci = 0; cv && ci < 16; ci++, cv = cv.superview) {
+        if ([cv isKindOfClass:[UIControl class]]) ctrlCount++;
+    }
+    JBDuoLog("tap peek touch chain controls=%lu", (unsigned long)ctrlCount);
     if (self->_peekNative) {
         [self collapsePeek];
         return;
     }
+    /* 收回动画进行中（glyph 正在淡出、Duo 尚未弹出）又点击：取消收回，让 glyph
+     * 立即重新淡入、Duo 保持收缩隐藏，重置 3s 计时，避免空白/跳变。 */
+    if (self->_peekClosing) {
+        [self cancelPeekStepTimer];
+        self->_peekClosing = NO;
+        self->_peekNative = YES;
+        self->_peekAt = now;
+        [self animateGlyphsIn:self->_peekGlyphs];
+        JBDuoLog("tap peek re-open during close glyphs=%lu",
+                 (unsigned long)self->_peekGlyphs.count);
+        return;
+    }
     self->_peekNative = YES;
     self->_peekAt = now;
-    [self restoreGlyphs];
+    /* 1.0.48 动画重做：先让 Duo 收缩淡出，0.18s 后由 jbPeekOpenStep2 恢复原生 glyph
+     * 并淡入，杜绝两套图标交叉叠加的碎裂帧。先取消可能残留的串行 timer（快速连点）。 */
+    [self cancelPeekStepTimer];
     [self playPeekOutAnimation];
+    self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
+                                                            target:self
+                                                          selector:JBDSel("jbPeekOpenStep2")
+                                                          userInfo:nil
+                                                           repeats:NO];
     JBDuoLog("tap peek open container=%s",
              self.container ? class_getName(self.container.class) : "(nil)");
 }
@@ -636,15 +679,133 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!self->_peekNative) return;
     self->_peekNative = NO;
     self->_peekAt = 0.0;
-    if (self.enabled && self.container && self.imageView) {
-        self.unionFrame = CGRectNull;
-        [self walkGlyphsIn:self.container container:self.container hide:YES];
-        [self layoutImage];
-        self.imageView.hidden = NO;
-        [self refreshImage];
-        [self playPeekInAnimation];
+    if (!self.enabled || !self.container || !self.imageView) {
+        [self cancelPeekStepTimer];
+        self->_peekGlyphs = nil;
+        return;
     }
-    JBDuoLog("tap peek close");
+    /* 1.0.48 动画重做：先让原生 glyph 淡出（0.16s），再在 jbPeekCloseStep2 里隐藏并
+     * 让 Duo 弹性弹出，避免"原生隐藏"与"Duo 淡入"同时发生造成散点/残弧叠加。 */
+    [self cancelPeekStepTimer];
+    NSUInteger glyphCount = self->_peekGlyphs.count;
+    if (glyphCount > 0) {
+        self->_peekClosing = YES;
+        [self animateGlyphsOut:self->_peekGlyphs];
+        self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.17
+                                                                target:self
+                                                              selector:JBDSel("jbPeekCloseStep2")
+                                                              userInfo:nil
+                                                               repeats:NO];
+    } else {
+        /* 展开第二步尚未执行（极快连点）或未收集到 glyph：直接收尾 */
+        [self jbPeekCloseStep2];
+    }
+    JBDuoLog("tap peek close glyphs=%lu", (unsigned long)glyphCount);
+}
+
+- (void)cancelPeekStepTimer {
+    if (self->_peekStepTimer) {
+        [self->_peekStepTimer invalidate];
+        self->_peekStepTimer = nil;
+    }
+}
+
+/* 收集"被 Duo 隐藏过、本次需要恢复"的 glyph（带 JBDuoHiddenKey 关联），
+ * 排除系统本就隐藏的 glyph（如关闭的 WiFi），避免淡入时错误显示。 */
+- (void)collectRestoredGlyphsIn:(UIView *)root into:(NSMutableArray *)out {
+    if (!root || !out) return;
+    NSArray *subs = nil;
+    @try { subs = [root.subviews copy]; }
+    @catch (__unused NSException *e) { return; }
+    for (UIView *sub in subs) {
+        @try {
+            if (!sub) continue;
+            if (JBDuoIsGlyphClass(sub.class) &&
+                objc_getAssociatedObject(sub, &JBDuoHiddenKey) != nil) {
+                [out addObject:sub];
+            }
+            [self collectRestoredGlyphsIn:sub into:out];
+        } @catch (__unused NSException *e) {
+            /* 单个视图异常不影响其余收集 */
+        }
+    }
+}
+
+/* 展开第二步（Duo 已收缩透明后）：恢复原生 glyph 并整体淡入。 */
+- (void)jbPeekOpenStep2 {
+    self->_peekStepTimer = nil;
+    /* timer 触发时若已被收回/teardown，放弃本次恢复，避免与 close 竞争 */
+    if (!self->_peekNative || !self.enabled || !self.container) return;
+    NSMutableArray *glyphs = [NSMutableArray array];
+    [self collectRestoredGlyphsIn:self.container into:glyphs];
+    self->_peekGlyphs = glyphs;
+    [self restoreGlyphs];
+    [self animateGlyphsIn:glyphs];
+    JBDuoLog("tap peek open step2 glyphs=%lu", (unsigned long)glyphs.count);
+}
+
+/* 原生 glyph 淡入：只动 layer presentation（opacity 0→1），不改 model；
+ * 从 0 开始可掩盖系统恢复 hidden 后首帧布局未稳（信号变点阵/电池残弧）。 */
+- (void)animateGlyphsIn:(NSArray *)glyphs {
+    for (UIView *g in glyphs) {
+        @try {
+            CALayer *layer = g.layer;
+            [layer removeAnimationForKey:@"jbPeekGlyphFade"];
+            CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            fade.fromValue = @0;
+            fade.toValue = @1;
+            fade.duration = 0.26;
+            fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            fade.fillMode = kCAFillModeBackwards;
+            fade.removedOnCompletion = YES;
+            [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
+        } @catch (__unused NSException *e) {
+            /* 单个 glyph 动画失败不影响其余 */
+        }
+    }
+}
+
+/* 原生 glyph 淡出：forwards 保持终态透明，直到 jbPeekCloseStep2 真正 hidden=YES。 */
+- (void)animateGlyphsOut:(NSArray *)glyphs {
+    for (UIView *g in glyphs) {
+        @try {
+            CALayer *layer = g.layer;
+            [layer removeAnimationForKey:@"jbPeekGlyphFade"];
+            CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            fade.fromValue = @1;
+            fade.toValue = @0;
+            fade.duration = 0.16;
+            fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+            fade.fillMode = kCAFillModeForwards;
+            fade.removedOnCompletion = NO;
+            [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
+        } @catch (__unused NSException *e) {
+            /* ignore */
+        }
+    }
+}
+
+/* 收回第二步（原生已淡出）：先重新隐藏 glyph（hidden=YES 后再移除动画，避免移除
+ * 动画瞬间 presentation 回 model=1 闪一帧），再让 Duo 弹性弹出。 */
+- (void)jbPeekCloseStep2 {
+    self->_peekStepTimer = nil;
+    self->_peekClosing = NO;
+    if (!self.enabled || !self.container || !self.imageView) {
+        self->_peekGlyphs = nil;
+        return;
+    }
+    self.unionFrame = CGRectNull;
+    [self walkGlyphsIn:self.container container:self.container hide:YES];
+    for (UIView *g in self->_peekGlyphs) {
+        @try { [g.layer removeAnimationForKey:@"jbPeekGlyphFade"]; }
+        @catch (__unused NSException *e) {}
+    }
+    self->_peekGlyphs = nil;
+    [self layoutImage];
+    self.imageView.hidden = NO;
+    [self refreshImage];
+    [self playPeekInAnimation];
+    JBDuoLog("tap peek close step2");
 }
 
 - (void)setEnabled:(BOOL)on {
@@ -668,6 +829,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)teardown {
     self->_peekNative = NO;
     self->_peekAt = 0.0;
+    self->_peekClosing = NO;
+    /* 1.0.48：取消串行时序 timer，移除 glyph 淡入淡出动画，避免 teardown 后
+     * timer 触发操作已移除的视图树。 */
+    [self cancelPeekStepTimer];
+    for (UIView *g in self->_peekGlyphs) {
+        @try { [g.layer removeAnimationForKey:@"jbPeekGlyphFade"]; }
+        @catch (__unused NSException *e) {}
+    }
+    self->_peekGlyphs = nil;
     [self restoreTouchChain];
     [self restoreGlyphs];
     if (self.imageView) {
@@ -831,8 +1001,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
         if (now - self->_peekAt > 3.0) [self collapsePeek];
     }
-    /* peek 期间原生 glyph 可见、Duo 圆图透明：不做 walkHide/layout/重绘，避免打断动画 */
-    if (self->_peekNative) return;
+    /* peek 期间原生 glyph 可见、Duo 圆图透明：不做 walkHide/layout/重绘，避免打断动画。
+     * 1.0.48：收回动画的 0.17s 淡出窗口（_peekClosing）同样跳过——否则 3s 超时在本 tick
+     * 内调用 collapsePeek 刚启动 glyph 淡出，紧接着的 walkGlyphsIn 会立即 hidden=YES，
+     * 把淡出打断成"瞬间消失 + 短暂空白"，与新串行动画设计相悖。 */
+    if (self->_peekNative || self->_peekClosing) return;
 
     /* 1.0.46 高风险时段跳过自愈 attach 与周期 walk/layout（这些会遍历/隐藏/修改系统
      * 视图树，是"CC 快速点飞行模式注销"的竞态源）：
