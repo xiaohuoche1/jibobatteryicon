@@ -226,6 +226,11 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     /* 收回动画进行中标志：glyph 淡出→Duo 弹出的 0.17s 窗口内若再次点击，
      * 走"收回途中重新展开"快速路径，避免状态机错乱/空白闪烁。 */
     BOOL _peekClosing;
+    /* 1.0.48 连贯动画：点击展开/收回时的绿色扩散环（CAShapeLayer 矢量描边），
+     * 作为"Duo 收起"与"原生 glyph 展开"两段串行之间的视觉桥梁，消除硬切感。
+     * 只做 transform.scale + opacity 动画（线宽随缩放轻微变化，配合淡出可接受），
+     * 不做 CGPath 插值，规避不同 iOS 版本 path 动画的兼容风险。 */
+    CAShapeLayer *_peekRingLayer;
 }
 
 @property (nonatomic, strong) JBDuoTapImageView *imageView;
@@ -249,6 +254,9 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 - (void)tick;
 - (void)restoreGlyphs;
 - (void)teardown;
+- (NSArray *)filterTopLevelGlyphs:(NSArray *)glyphs;
+- (void)playPeekRingOpen;
+- (void)playPeekRingClose;
 
 @end
 
@@ -570,10 +578,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
-/* 进入 peek 第一步：Duo 圆图快速"吸入"中心（scale 1→0.35 + 淡出，0.18s EaseIn），
- * forwards 保持终态透明；等完全透明后由 jbPeekOpenStep2 再恢复原生 glyph 并淡入。
- * 这样两套布局不同的图标在任何时刻都不会同时以半透明错位状态叠加（旧版 0.28s 内
- * Duo 缩放淡出与原生硬切同时发生，交叉期叠成"散点+残弧"碎裂帧）。
+/* 进入 peek 第一步：Duo 圆图轻微收缩并淡出（scale 1→0.72 + opacity 1→0，0.20s EaseIn），
+ * forwards 保持终态透明；等完全透明后由 jbPeekOpenStep2 再恢复原生 glyph 并展开。
+ * 严格串行：Duo 先消失、原生 glyph 后出现，任何时刻都不会两套内容半透明叠加（旧版
+ * 0.28s 内 Duo 缩放淡出与原生硬切同时发生，交叉期叠成"散点+残弧"碎裂帧；1.0.47 首版
+ * 又因 Duo 缩到 0.35 且原生在最终位置直接淡入而显得像硬切）。扩散环 playPeekRingOpen
+ * 在同一时刻启动，填补"Duo 消失→原生展开"之间的视觉空档，形成连续的"环扩散打开"。
  * model 的 opacity/transform 始终为 1/identity，仅动画 presentation，无需 completion block。 */
 - (void)playPeekOutAnimation {
     if (!self.imageView) return;
@@ -583,14 +593,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @1;
     fade.toValue = @0;
-    fade.duration = 0.18;
+    fade.duration = 0.20;
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
     fade.fillMode = kCAFillModeForwards;
     fade.removedOnCompletion = NO;
     CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     scale.fromValue = @1;
-    scale.toValue = @0.35;
-    scale.duration = 0.18;
+    scale.toValue = @0.72;
+    scale.duration = 0.20;
     scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
     scale.fillMode = kCAFillModeForwards;
     scale.removedOnCompletion = NO;
@@ -598,8 +608,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [layer addAnimation:scale forKey:@"jbPeekOutScale"];
 }
 
-/* 退出 peek 第二步：清掉收缩保持态，Duo 从中心 0.35 弹性弹出（关键帧过冲
- * 1.12→0.96→1.0，分段曲线：加速冲出→减速回落→回正）并淡入。动画结束即移除，
+/* 退出 peek 第二步：清掉收缩保持态，Duo 从中心 0.72 弹性弹出（关键帧过冲
+ * 1.10→0.97→1.0，分段曲线：加速冲出→减速回落→回正）并淡入。动画结束即移除，
  * presentation 回到 model 值（opacity=1、scale=1），无跳变、无需回调。 */
 - (void)playPeekInAnimation {
     if (!self.imageView) return;
@@ -608,12 +618,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @0;
     fade.toValue = @1;
-    fade.duration = 0.30;
+    fade.duration = 0.26;
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     CAKeyframeAnimation *scale = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
-    scale.values = @[@0.35, @1.12, @0.96, @1.0];
+    scale.values = @[@0.72, @1.10, @0.97, @1.0];
     scale.keyTimes = @[@0.0, @0.55, @0.80, @1.0];
-    scale.duration = 0.34;
+    scale.duration = 0.36;
     scale.timingFunctions = @[
         [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn],
         [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
@@ -621,6 +631,148 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     ];
     [layer addAnimation:fade forKey:@"jbPeekInFade"];
     [layer addAnimation:scale forKey:@"jbPeekInScale"];
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.0.48 连贯动画：绿色扩散环（Duo 收起 ↔ 原生展开之间的视觉桥梁）      */
+/* ------------------------------------------------------------------ */
+
+/* 扩散环中心：与 Duo 环中心一致（imageView.center 为 container 坐标，
+ * 与 unionFrame 中心重合）；imageView 缺失时退回 unionFrame 中心。 */
+- (CGPoint)peekRingCenter {
+    if (self.imageView) return self.imageView.center;
+    if (!CGRectIsNull(self.unionFrame) && self.unionFrame.size.width > 0.0)
+        return CGPointMake(CGRectGetMidX(self.unionFrame), CGRectGetMidY(self.unionFrame));
+    return CGPointMake(0.0, 0.0);
+}
+
+/* 扩散环起始半径 = Duo 环半径（diameter/2，diameter 已按 prefs.scale clamp 24~72）。 */
+- (CGFloat)peekRingR0 {
+    CGFloat d = 44.0 * (CGFloat)self.prefs.scale;
+    if (!(d > 0.0) || !isfinite((double)d)) d = 44.0;
+    if (d < 24.0) d = 24.0;
+    if (d > 72.0) d = 72.0;
+    return d / 2.0;
+}
+
+/* 扩散环终态半径 = 覆盖原生 glyph 簇外接圆 + 12pt 余量，clamp 32~140 防异常值。 */
+- (CGFloat)peekRingR1 {
+    CGFloat r = 0.0;
+    if (!CGRectIsNull(self.unionFrame) && self.unionFrame.size.width > 0.0)
+        r = MAX(self.unionFrame.size.width, self.unionFrame.size.height) / 2.0 + 12.0;
+    if (!(r > 0.0) || !isfinite((double)r)) r = 64.0;
+    if (r < 32.0) r = 32.0;
+    if (r > 140.0) r = 140.0;
+    return r;
+}
+
+- (CAShapeLayer *)peekRingLayerEnsure {
+    if (_peekRingLayer) return _peekRingLayer;
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.fillColor = [UIColor clearColor].CGColor;
+    ring.strokeColor = [UIColor colorWithRed:0.20 green:0.78 blue:0.35 alpha:1.0].CGColor; /* #34C759 系统绿，与 Duo 环同色 */
+    ring.lineWidth = 2.5;
+    ring.zPosition = 999; /* 低于 Duo imageView(1000)，高于普通 glyph */
+    ring.hidden = YES;
+    _peekRingLayer = ring;
+    return ring;
+}
+
+/* 展开扩散环：从 Duo 环半径放大到覆盖 glyph 簇并淡出（0.34s EaseOut）。
+ * model 固定为终态 r1 圆、opacity=0；动画用 Backwards 显示 from，结束移除后回 model 隐藏，
+ * 因此无需 completion block。缩放围绕 layer 中心（=Duo 环中心），lineWidth 随缩放轻微变化，
+ * 配合整体淡出不可察觉。 */
+- (void)playPeekRingOpen {
+    UIView *container = self.container;
+    if (!container) return;
+    CAShapeLayer *ring = [self peekRingLayerEnsure];
+    if (ring.superlayer != container.layer) {
+        [ring removeFromSuperlayer];
+        [container.layer addSublayer:ring];
+    }
+    CGPoint c = [self peekRingCenter];
+    CGFloat r0 = [self peekRingR0], r1 = [self peekRingR1];
+    ring.hidden = NO;
+    ring.opacity = 0.0;
+    ring.transform = CATransform3DIdentity;
+    ring.frame = CGRectMake(c.x - r1, c.y - r1, r1 * 2.0, r1 * 2.0);
+    CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(0.0, 0.0, r1 * 2.0, r1 * 2.0), NULL);
+    ring.path = path;
+    CGPathRelease(path);
+    [ring removeAnimationForKey:@"jbPeekRingScale"];
+    [ring removeAnimationForKey:@"jbPeekRingFade"];
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @(r0 / r1);
+    scale.toValue = @1.0;
+    scale.duration = 0.34;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    scale.fillMode = kCAFillModeBackwards;
+    scale.removedOnCompletion = YES;
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0.85;
+    fade.toValue = @0.0;
+    fade.duration = 0.34;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    fade.fillMode = kCAFillModeBackwards;
+    fade.removedOnCompletion = YES;
+    [ring addAnimation:scale forKey:@"jbPeekRingScale"];
+    [ring addAnimation:fade forKey:@"jbPeekRingFade"];
+}
+
+/* 收回收缩环：从覆盖 glyph 簇缩回 Duo 环半径并淡出（0.22s EaseIn）。 */
+- (void)playPeekRingClose {
+    UIView *container = self.container;
+    if (!container || !_peekRingLayer) return;
+    CAShapeLayer *ring = _peekRingLayer;
+    if (ring.superlayer != container.layer) return;
+    CGPoint c = [self peekRingCenter];
+    CGFloat r0 = [self peekRingR0], r1 = [self peekRingR1];
+    ring.hidden = NO;
+    ring.opacity = 0.0;
+    ring.transform = CATransform3DIdentity;
+    ring.frame = CGRectMake(c.x - r1, c.y - r1, r1 * 2.0, r1 * 2.0);
+    CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(0.0, 0.0, r1 * 2.0, r1 * 2.0), NULL);
+    ring.path = path;
+    CGPathRelease(path);
+    [ring removeAnimationForKey:@"jbPeekRingScale"];
+    [ring removeAnimationForKey:@"jbPeekRingFade"];
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @1.0;
+    scale.toValue = @(r0 / r1);
+    scale.duration = 0.22;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    scale.fillMode = kCAFillModeBackwards;
+    scale.removedOnCompletion = YES;
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0.85;
+    fade.toValue = @0.0;
+    fade.duration = 0.22;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    fade.fillMode = kCAFillModeBackwards;
+    fade.removedOnCompletion = YES;
+    [ring addAnimation:scale forKey:@"jbPeekRingScale"];
+    [ring addAnimation:fade forKey:@"jbPeekRingFade"];
+}
+
+/* 从 collectRestoredGlyphsIn 收集到的"所有命中 glyph（含电池填充/信号条等内部零件）"
+ * 中过滤出【最外层 glyph】：若某 glyph 的祖先链上也有命中 glyph，则它是内部零件，
+ * 跳过。只对最外层图标做整体动画，内部零件跟随父视图一起动，避免旧版"每个零件各自
+ * 飞散"的碎裂感。返回新数组（不修改入参）。 */
+- (NSArray *)filterTopLevelGlyphs:(NSArray *)glyphs {
+    if (glyphs.count <= 1) return glyphs;
+    NSMutableSet *hitSet = [NSMutableSet setWithCapacity:glyphs.count];
+    for (UIView *g in glyphs) [hitSet addObject:g];
+    NSMutableArray *top = [NSMutableArray arrayWithCapacity:glyphs.count];
+    for (UIView *g in glyphs) {
+        UIView *p = g.superview;
+        BOOL hasHitAncestor = NO;
+        while (p) {
+            if ([hitSet containsObject:p]) { hasHitAncestor = YES; break; }
+            p = p.superview;
+        }
+        if (!hasHitAncestor) [top addObject:g];
+    }
+    return top;
 }
 
 /* 点击圆环：在「显示 Duo」与「临时恢复原生状态栏」之间切换；peek 中再点立即收回。 */
@@ -655,6 +807,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         self->_peekClosing = NO;
         self->_peekNative = YES;
         self->_peekAt = now;
+        /* 收回途中重开：Duo 可能正在弹性弹出，先撤掉弹出动画重新收起，扩散环重新扩散，
+         * glyph 撤掉收拢动画重新展开，保证快速连点也走同一套串行时序。 */
+        [self playPeekOutAnimation];
+        [self playPeekRingOpen];
         [self animateGlyphsIn:self->_peekGlyphs];
         JBDuoLog("tap peek re-open during close glyphs=%lu",
                  (unsigned long)self->_peekGlyphs.count);
@@ -662,11 +818,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     self->_peekNative = YES;
     self->_peekAt = now;
-    /* 1.0.48 动画重做：先让 Duo 收缩淡出，0.18s 后由 jbPeekOpenStep2 恢复原生 glyph
-     * 并淡入，杜绝两套图标交叉叠加的碎裂帧。先取消可能残留的串行 timer（快速连点）。 */
+    /* 1.0.48 连贯动画：先让 Duo 收缩淡出（0.20s），同一时刻扩散环从环边扩散填补空档；
+     * 0.20s 后由 jbPeekOpenStep2 恢复原生 glyph 并整体缩放淡入，杜绝两套图标交叉叠加。
+     * 先取消可能残留的串行 timer（快速连点）。 */
     [self cancelPeekStepTimer];
     [self playPeekOutAnimation];
-    self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
+    [self playPeekRingOpen];
+    self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.20
                                                             target:self
                                                           selector:JBDSel("jbPeekOpenStep2")
                                                           userInfo:nil
@@ -682,16 +840,25 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!self.enabled || !self.container || !self.imageView) {
         [self cancelPeekStepTimer];
         self->_peekGlyphs = nil;
+        /* 异常中止：停掉扩散环并隐藏，避免 container/imageView 缺失时残留 */
+        if (_peekRingLayer) {
+            [_peekRingLayer removeAllAnimations];
+            _peekRingLayer.hidden = YES;
+        }
         return;
     }
-    /* 1.0.48 动画重做：先让原生 glyph 淡出（0.16s），再在 jbPeekCloseStep2 里隐藏并
-     * 让 Duo 弹性弹出，避免"原生隐藏"与"Duo 淡入"同时发生造成散点/残弧叠加。 */
+    /* 1.0.48 连贯动画：先让原生 glyph 整体收拢淡出（0.18s），同一时刻收缩环向环心收回；
+     * 0.18s 后在 jbPeekCloseStep2 里隐藏 glyph 并让 Duo 弹性弹出，避免"原生隐藏"与
+     * "Duo 淡入"同时发生造成散点/残弧叠加。 */
     [self cancelPeekStepTimer];
     NSUInteger glyphCount = self->_peekGlyphs.count;
+    /* 无论是否有 glyph 可收拢都启动收缩环：极快连点（展开 step2 尚未执行、glyphCount=0）
+     * 时也能把正在扩散的环收回来，避免残留。 */
+    [self playPeekRingClose];
     if (glyphCount > 0) {
         self->_peekClosing = YES;
         [self animateGlyphsOut:self->_peekGlyphs];
-        self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.17
+        self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
                                                                 target:self
                                                               selector:JBDSel("jbPeekCloseStep2")
                                                               userInfo:nil
@@ -738,47 +905,72 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!self->_peekNative || !self.enabled || !self.container) return;
     NSMutableArray *glyphs = [NSMutableArray array];
     [self collectRestoredGlyphsIn:self.container into:glyphs];
-    self->_peekGlyphs = glyphs;
+    /* 只对最外层图标做整体缩放淡入；内部零件（电池填充/信号条等）随父视图一起动，
+     * 避免每个零件各自做动画导致旧版"散点乱飞"的碎裂感。restoreGlyphs 仍恢复全部。 */
+    NSArray *top = [self filterTopLevelGlyphs:glyphs];
+    self->_peekGlyphs = [top mutableCopy];
     [self restoreGlyphs];
-    [self animateGlyphsIn:glyphs];
-    JBDuoLog("tap peek open step2 glyphs=%lu", (unsigned long)glyphs.count);
+    [self animateGlyphsIn:top];
+    JBDuoLog("tap peek open step2 glyphs=%lu top=%lu",
+             (unsigned long)glyphs.count, (unsigned long)top.count);
 }
 
-/* 原生 glyph 淡入：只动 layer presentation（opacity 0→1），不改 model；
- * 从 0 开始可掩盖系统恢复 hidden 后首帧布局未稳（信号变点阵/电池残弧）。 */
+/* 原生顶层 glyph 展开：opacity 0→1（0.24s）+ scale 0.88→1（0.28s，EaseOut），
+ * 只动 layer presentation、不改 model；从透明+略小开始可掩盖系统恢复 hidden 后首帧
+ * 布局未稳（信号变点阵/电池残弧），缩放则给"从环里展开"的连续动势。内部零件不单独
+ * 动画（已在 jbPeekOpenStep2 过滤为顶层），随父视图整体运动，避免碎裂。 */
 - (void)animateGlyphsIn:(NSArray *)glyphs {
     for (UIView *g in glyphs) {
         @try {
             CALayer *layer = g.layer;
             [layer removeAnimationForKey:@"jbPeekGlyphFade"];
+            [layer removeAnimationForKey:@"jbPeekGlyphScale"];
             CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
             fade.fromValue = @0;
             fade.toValue = @1;
-            fade.duration = 0.26;
+            fade.duration = 0.24;
             fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
             fade.fillMode = kCAFillModeBackwards;
             fade.removedOnCompletion = YES;
             [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
+            CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+            scale.fromValue = @0.88;
+            scale.toValue = @1.0;
+            scale.duration = 0.28;
+            scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            scale.fillMode = kCAFillModeBackwards;
+            scale.removedOnCompletion = YES;
+            [layer addAnimation:scale forKey:@"jbPeekGlyphScale"];
         } @catch (__unused NSException *e) {
             /* 单个 glyph 动画失败不影响其余 */
         }
     }
 }
 
-/* 原生 glyph 淡出：forwards 保持终态透明，直到 jbPeekCloseStep2 真正 hidden=YES。 */
+/* 原生顶层 glyph 收拢：opacity 1→0（0.18s）+ scale 1→0.88（0.18s，EaseIn），
+ * forwards 保持终态透明/缩小，直到 jbPeekCloseStep2 真正 hidden=YES 后再移除动画。 */
 - (void)animateGlyphsOut:(NSArray *)glyphs {
     for (UIView *g in glyphs) {
         @try {
             CALayer *layer = g.layer;
             [layer removeAnimationForKey:@"jbPeekGlyphFade"];
+            [layer removeAnimationForKey:@"jbPeekGlyphScale"];
             CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
             fade.fromValue = @1;
             fade.toValue = @0;
-            fade.duration = 0.16;
+            fade.duration = 0.18;
             fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
             fade.fillMode = kCAFillModeForwards;
             fade.removedOnCompletion = NO;
             [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
+            CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+            scale.fromValue = @1;
+            scale.toValue = @0.88;
+            scale.duration = 0.18;
+            scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+            scale.fillMode = kCAFillModeForwards;
+            scale.removedOnCompletion = NO;
+            [layer addAnimation:scale forKey:@"jbPeekGlyphScale"];
         } @catch (__unused NSException *e) {
             /* ignore */
         }
@@ -796,9 +988,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     self.unionFrame = CGRectNull;
     [self walkGlyphsIn:self.container container:self.container hide:YES];
+    /* 先 hidden=YES（上面 walk 已做）再移除动画，避免移除瞬间 presentation 回 model=1 闪帧；
+     * fade/scale 两个 key 都要移除。扩散环不在这里强拆，让 0.22s 收缩动画自然结束
+     * （model opacity=0，结束即隐藏），避免打断收尾的连贯感。 */
     for (UIView *g in self->_peekGlyphs) {
-        @try { [g.layer removeAnimationForKey:@"jbPeekGlyphFade"]; }
-        @catch (__unused NSException *e) {}
+        @try {
+            [g.layer removeAnimationForKey:@"jbPeekGlyphFade"];
+            [g.layer removeAnimationForKey:@"jbPeekGlyphScale"];
+        } @catch (__unused NSException *e) {}
     }
     self->_peekGlyphs = nil;
     [self layoutImage];
@@ -830,12 +1027,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self->_peekNative = NO;
     self->_peekAt = 0.0;
     self->_peekClosing = NO;
-    /* 1.0.48：取消串行时序 timer，移除 glyph 淡入淡出动画，避免 teardown 后
+    /* 1.0.48：取消串行时序 timer，移除 glyph 淡入淡出/缩放动画，避免 teardown 后
      * timer 触发操作已移除的视图树。 */
     [self cancelPeekStepTimer];
     for (UIView *g in self->_peekGlyphs) {
-        @try { [g.layer removeAnimationForKey:@"jbPeekGlyphFade"]; }
-        @catch (__unused NSException *e) {}
+        @try {
+            [g.layer removeAnimationForKey:@"jbPeekGlyphFade"];
+            [g.layer removeAnimationForKey:@"jbPeekGlyphScale"];
+        } @catch (__unused NSException *e) {}
     }
     self->_peekGlyphs = nil;
     [self restoreTouchChain];
@@ -844,6 +1043,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [self.imageView.layer removeAllAnimations];
         [self.imageView removeFromSuperview];
         self.imageView.hidden = YES;
+    }
+    /* 1.0.48：移除扩散环并释放，避免容器重建/关闭后残留透明 layer 或泄漏 */
+    if (_peekRingLayer) {
+        [_peekRingLayer removeAllAnimations];
+        [_peekRingLayer removeFromSuperlayer];
+        _peekRingLayer = nil;
     }
     /* 1.0.46：释放第三方 WiFi 快照与节流时间戳，CC 场景恢复 / 重挂载时重新捕获 */
     self.wifiGlyphImage = nil;
