@@ -109,6 +109,7 @@ JBDuoPrefs JBDuoDefaultPrefs(void) {
     p.adaptive = 1;              /* 1.0.43#37 默认跟随系统前景色自适应黑白 */
     p.colorMode = 0;             /* 默认自适应（与 adaptive=1 一致） */
     p.airplane = 1;             /* 飞行模式默认显示飞机剪影 */
+    p.style = JB_DUO_STYLE_CLASSIC;  /* 默认经典原装圆环 */
     return p;
 }
 
@@ -167,12 +168,12 @@ static DuoCol duoInkFor(const JBDuoState *st, const JBDuoPrefs *pf) {
 /* ---------------- 图元 ---------------- */
 
 /* 圆弧（采样折线 + 圆头，CG 抗锯齿；与 JBWifiDraw.wfArcPath 同法，真机平滑）。
- * 角度按 y 向下数学约定（cos/sin），调用时 CTM 已翻转 y。 */
-static void duoArc(CGContextRef c, double cx, double cy, double r,
-                   double a0, double a1, double w, DuoCol col, double alpha) {
-    if (!c || r <= 0.0 || w <= 0.0) return;
+ * 角度按 y 向下数学约定（cos/sin），调用时 CTM 已翻转 y。N 为折线采样段数。 */
+static void duoArcN(CGContextRef c, double cx, double cy, double r,
+                    double a0, double a1, double w, DuoCol col, double alpha,
+                    int N) {
+    if (!c || r <= 0.0 || w <= 0.0 || N <= 0) return;
     if (!isfinite(cx) || !isfinite(cy) || !isfinite(r) || !isfinite(w)) return;
-    const int N = 120;
     CGContextSaveGState(c);
     CGContextSetRGBStrokeColor(c, col.r, col.g, col.b, alpha);
     CGContextSetLineWidth(c, w);
@@ -190,6 +191,12 @@ static void duoArc(CGContextRef c, double cx, double cy, double r,
     CGContextRestoreGState(c);
 }
 
+/* 标准平滑圆弧（120 段采样）。 */
+static void duoArc(CGContextRef c, double cx, double cy, double r,
+                   double a0, double a1, double w, DuoCol col, double alpha) {
+    duoArcN(c, cx, cy, r, a0, a1, w, col, alpha, 120);
+}
+
 /* 实心圆点（信号点）。 */
 static void duoDot(CGContextRef c, double x, double y, double r,
                    DuoCol col, double alpha) {
@@ -199,6 +206,114 @@ static void duoDot(CGContextRef c, double x, double y, double r,
     CGContextSetRGBFillColor(c, col.r, col.g, col.b, alpha);
     CGContextFillEllipseInRect(c, CGRectMake(x - r, y - r, 2.0 * r, 2.0 * r));
     CGContextRestoreGState(c);
+}
+
+/* ---------------- 液态玻璃风格（1.0.47 同号追加） ---------------- */
+
+static DuoCol duoBlendCol(DuoCol a, DuoCol b, double t) {
+    if (!isfinite(t)) t = 0.0;
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return duoCol(a.r + (b.r - a.r) * t,
+                  a.g + (b.g - a.g) * t,
+                  a.b + (b.b - a.b) * t);
+}
+
+/* 沿角度区间 [a0,a1] 分段插值的渐变圆弧（圆头）。n 段、每段少量采样；
+ * 段间角度轻微重叠 0.6° 防接缝，两端补同色圆点保证圆头完整。 */
+static void duoGradientArc(CGContextRef c, double cx, double cy, double r,
+                            double a0, double a1, double w,
+                            DuoCol c0, DuoCol c1, int n, double alpha) {
+    if (!c || r <= 0.0 || w <= 0.0 || a1 <= a0 || n <= 0 || alpha <= 0.0) return;
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(r) || !isfinite(w)) return;
+    if (n > 160) n = 160;
+    if (n < 2) n = 2;
+    for (int i = 0; i < n; i++) {
+        double t0 = (double)i / (double)n;
+        double t1 = (double)(i + 1) / (double)n;
+        double aa0 = a0 + (a1 - a0) * t0;
+        double aa1 = a0 + (a1 - a0) * t1 + 0.6;   /* 轻微重叠防缝 */
+        DuoCol col = duoBlendCol(c0, c1, (t0 + t1) * 0.5);
+        duoArcN(c, cx, cy, r, aa0, aa1, w, col, alpha, 6);
+    }
+    double rad0 = a0 * (double)M_PI / 180.0;
+    double rad1 = a1 * (double)M_PI / 180.0;
+    duoDot(c, cx + r * cos(rad0), cy + r * sin(rad0), w * 0.5, c0, alpha);
+    duoDot(c, cx + r * cos(rad1), cy + r * sin(rad1), w * 0.5, c1, alpha);
+}
+
+/* 玻璃电量弧渐变端点：默认青绿（TEAL→CYAN，玻璃标志色）；开启状态配色后
+ * 与 duoActiveColor 同判定切换 充电绿→青 / 低电红→橙 / 省电黄→青。 */
+static void duoGlassGradient(const JBDuoState *st, const JBDuoPrefs *pf,
+                             DuoCol *c0, DuoCol *c1) {
+    DuoCol teal = duoCol(52.0/255.0, 211.0/255.0, 153.0/255.0);
+    DuoCol cyan = duoCol(45.0/255.0, 226.0/255.0, 230.0/255.0);
+    if (pf->stateColor) {
+        if (st->charging) {
+            *c0 = duoCol(52.0/255.0, 199.0/255.0, 89.0/255.0);
+            *c1 = cyan;
+            return;
+        }
+        if (st->batteryPct <= 20) {
+            *c0 = duoCol(255.0/255.0, 59.0/255.0, 48.0/255.0);
+            *c1 = duoCol(255.0/255.0, 149.0/255.0, 0.0);
+            return;
+        }
+        if (st->lowPower) {
+            *c0 = duoCol(255.0/255.0, 204.0/255.0, 0.0);
+            *c1 = teal;
+            return;
+        }
+    }
+    *c0 = teal;
+    *c1 = cyan;
+}
+
+/* 液态玻璃底衬：柔边投影 + 半透明玻璃圆盘 + 细描边 + 顶部弧形高光。
+ * 白色系材质按【真实背景深浅 st->dark】调 alpha（不随用户固定图标色变化）；
+ * 坐标为 1080 设计空间，与 duoArc 同一 CTM。CoreGraphics 无法做真实背景高斯
+ * 模糊，这里以半透明 + 径向渐变柔影 + 高光模拟玻璃质感。 */
+static void duoGlassBackdrop(CGContextRef c, int dark) {
+    if (!c) return;
+    const double R = 248.0;
+    const double cx = DUO_CX;
+    const double cy = DUO_CY;
+
+    /* 1) 柔边外投影：环带径向渐变（内圈透明、外缘渐隐），中心略偏下。
+     *    用三停点让阴影只落在圆盘外缘，不污染圆盘内部。 */
+    double shA = dark ? 90.0/255.0 : 30.0/255.0;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs) {
+        CGFloat locs[3] = { 0.0, 0.5, 1.0 };
+        CGFloat comps[12] = {
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, shA,
+            0.0, 0.0, 0.0, 0.0
+        };
+        CGGradientRef g = CGGradientCreateWithColorComponents(cs, comps, locs, 3);
+        if (g) {
+            CGContextSaveGState(c);
+            CGContextDrawRadialGradient(c, g,
+                CGPointMake(cx, cy + 12.0), R - 12.0,
+                CGPointMake(cx, cy + 12.0), R + 12.0, 0);
+            CGContextRestoreGState(c);
+            CGGradientRelease(g);
+        }
+        CGColorSpaceRelease(cs);
+    }
+
+    /* 2) 玻璃圆盘填充（浅底更实、深底更透） */
+    double fillA = dark ? 26.0/255.0 : 150.0/255.0;
+    duoDot(c, cx, cy, R, duoCol(1.0, 1.0, 1.0), fillA);
+
+    /* 3) 圆盘细描边 */
+    double edgeA = dark ? 90.0/255.0 : 150.0/255.0;
+    duoArc(c, cx, cy, R, 0.0, 360.0, 4.0, duoCol(1.0, 1.0, 1.0), edgeA);
+
+    /* 4) 顶部弧形高光（205°..335° 跨正上方）：概念预览为线宽 8、alpha150 的
+     *    高光先高斯模糊再叠清晰层；C 无模糊，用宽低 alpha 层 + 线宽 8 清晰层模拟。 */
+    duoArc(c, cx, cy, R, 205.0, 335.0, 13.0, duoCol(1.0, 1.0, 1.0), 0.16);
+    duoArc(c, cx, cy, R, 205.0, 335.0, 8.0, duoCol(1.0, 1.0, 1.0), 0.59);
 }
 
 /* 水滴路径（四段 cubic），调用方负责 fill。 */
@@ -493,45 +608,112 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
     int numPos = duoClampI(pf->numPos, 0, 2);
     double fs = duoClampD(pf->fontScale, 0.7, 1.5);
     int centerMode = (numPos == JB_DUO_NUM_CENTER) || pf->expanded;
+    int glass = (pf->style == JB_DUO_STYLE_GLASS);
 
-    /* 1) C 形电量环：底轨（20% 前景色）+ 按电量填充的激活弧。
+    /* 液态玻璃风格：先画玻璃圆盘底衬（柔影/圆盘/描边/顶部高光），作为环与
+     * 中心内容的最底层；经典风格不画。 */
+    if (glass) duoGlassBackdrop(c, st->dark);
+
+    /* 玻璃风格专用参数：纤细环宽 26（经典 31.5）、轨道半透明 0.16（经典 0.28）；
+     * 轨道颜色与图标同源 ink（自适应黑白 / 固定色），仅 alpha 不同。 */
+    double ringW  = glass ? 26.0 : DUO_RING_W;
+    double trackA = glass ? 0.16 : DUO_TRACK_A;
+
+    /* 玻璃风格闪电与电量弧同色系：默认青绿（浅底 TEAL / 深底 CYAN，对齐概念
+     * 预览 active_c）；开启状态配色后改用状态渐变起点（充电绿/低电红/省电黄），
+     * 与环起点一致。经典风格 boltCol 恒等于 active，绘制行为不变。 */
+    DuoCol boltCol = active;
+    if (glass) {
+        DuoCol g0, g1;
+        duoGlassGradient(st, pf, &g0, &g1);
+        if (pf->stateColor) {
+            boltCol = g0;
+        } else {
+            boltCol = st->dark
+                ? duoCol(45.0/255.0, 226.0/255.0, 230.0/255.0)   /* 深底 CYAN */
+                : duoCol(52.0/255.0, 211.0/255.0, 153.0/255.0);  /* 浅底 TEAL */
+        }
+    }
+
+    /* 1) C 形电量环：底轨（前景色半透明）+ 按电量填充的激活弧。
      *    RING 模式顶部留数字缺口 [232,308]，轨道与激活弧都在缺口处断开。
      *    1.0.43 修正"环电量不准"：缺口是给数字让位的空段，不占电量进度，
      *    激活填充按两段【可见轨道】总弧长 (GAP_L-A_L)+(A_END-GAP_R) 映射，
-     *    先填左段、填满后跨缺口填右段，保证环填充比例与环顶数字严格一致。 */
+     *    先填左段、填满后跨缺口填右段，保证环填充比例与环顶数字严格一致。
+     *    玻璃风格：轨道更细更透，填充改为青绿（或状态色）分段渐变 + 两层宽
+     *    低 alpha 发光模拟（C 无高斯模糊）。 */
     if (numPos == JB_DUO_NUM_RING) {
         double l1 = DUO_GAP_L - DUO_A_L;          /* 左段轨道长（84°） */
         double l2 = DUO_A_END - DUO_GAP_R;        /* 右段轨道长（84°） */
         double lTot = l1 + l2;
         double prog = ((double)pct / 100.0) * lTot;
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_GAP_L,
-               DUO_RING_W, ink, DUO_TRACK_A);
+               ringW, ink, trackA);
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, DUO_A_END,
-               DUO_RING_W, ink, DUO_TRACK_A);
+               ringW, ink, trackA);
         if (prog > 0.0) {
             double leftEnd = DUO_A_L + fmin(prog, l1);
-            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, leftEnd,
-                   DUO_RING_W, active, 1.0);
+            if (glass) {
+                DuoCol g0, g1; duoGlassGradient(st, pf, &g0, &g1);
+                DuoCol glow = duoBlendCol(g0, g1, 0.5);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, leftEnd,
+                       ringW + 12.0, glow, 0.10);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, leftEnd,
+                       ringW + 5.0, glow, 0.16);
+                duoGradientArc(c, DUO_CX, DUO_CY, DUO_RING_R,
+                               DUO_A_L, leftEnd, ringW, g0, g1, 64, 1.0);
+            } else {
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, leftEnd,
+                       ringW, active, 1.0);
+            }
             if (prog > l1) {
                 double rightProg = fmin(prog - l1, l2);
-                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R,
-                       DUO_GAP_R + rightProg, DUO_RING_W, active, 1.0);
+                double rightEnd = DUO_GAP_R + rightProg;
+                if (glass) {
+                    DuoCol g0, g1; duoGlassGradient(st, pf, &g0, &g1);
+                    DuoCol glow = duoBlendCol(g0, g1, 0.5);
+                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, rightEnd,
+                           ringW + 12.0, glow, 0.10);
+                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R, rightEnd,
+                           ringW + 5.0, glow, 0.16);
+                    duoGradientArc(c, DUO_CX, DUO_CY, DUO_RING_R,
+                                   DUO_GAP_R, rightEnd, ringW, g0, g1, 64, 1.0);
+                } else {
+                    duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_GAP_R,
+                           rightEnd, ringW, active, 1.0);
+                }
             }
         }
     } else {
         /* OFF / CENTER：顶部无数字缺口，完整 C 形环，按 C 弧总长映射 */
         double end = DUO_A_L + (DUO_A_END - DUO_A_L) * ((double)pct / 100.0);
         duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, DUO_A_END,
-               DUO_RING_W, ink, DUO_TRACK_A);
-        if (end > DUO_A_L)
-            duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, end,
-                   DUO_RING_W, active, 1.0);
+               ringW, ink, trackA);
+        if (end > DUO_A_L) {
+            if (glass) {
+                DuoCol g0, g1; duoGlassGradient(st, pf, &g0, &g1);
+                DuoCol glow = duoBlendCol(g0, g1, 0.5);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, end,
+                       ringW + 12.0, glow, 0.10);
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, end,
+                       ringW + 5.0, glow, 0.16);
+                duoGradientArc(c, DUO_CX, DUO_CY, DUO_RING_R,
+                               DUO_A_L, end, ringW, g0, g1, 96, 1.0);
+            } else {
+                duoArc(c, DUO_CX, DUO_CY, DUO_RING_R, DUO_A_L, end,
+                       ringW, active, 1.0);
+            }
+        }
     }
 
     /* 2) 底部信号圆点：
      *    单卡（cellBars2=0）：原装 4 点 [121,100,80,60]，从左到右点亮；
      *    双卡（cellBars2>0）：竞品同款 8 点宽弧，左半 4 点主卡、右半 4 点副卡，
      *    主卡从最左向中间、副卡从最右向中间对称点亮。 */
+    /* 玻璃风格信号点更小（单卡 18 / 双卡 16，适配 8 点密弧），未点亮用玻璃轨道
+     * 透明度；经典风格沿用原半径与 0.28 透明度。 */
+    double dotR8 = glass ? 16.0 : DUO_DOT_R8;
+    double dotR  = glass ? 18.0 : DUO_DOT_R;
     if (dual) {
         for (int i = 0; i < 8; i++) {
             double a = DUO_DOT_ANG8[i] * (double)M_PI / 180.0;
@@ -540,14 +722,14 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
             int lit;
             if (i < 4) lit = (i < cell);                 /* 主卡：i0 最左=第1格 */
             else       lit = ((7 - i) < cell2);         /* 副卡：i7 最右=第1格 */
-            duoDot(c, x, y, DUO_DOT_R8, ink, lit ? 1.0 : DUO_TRACK_A);
+            duoDot(c, x, y, dotR8, ink, lit ? 1.0 : trackA);
         }
     } else {
         for (int i = 0; i < 4; i++) {
             double a = DUO_DOT_ANG[i] * (double)M_PI / 180.0;
             double x = DUO_CX + DUO_RING_R * cos(a);
             double y = DUO_CY + DUO_RING_R * sin(a);
-            duoDot(c, x, y, DUO_DOT_R, ink, (i < cell) ? 1.0 : DUO_TRACK_A);
+            duoDot(c, x, y, dotR, ink, (i < cell) ? 1.0 : trackA);
         }
     }
 
@@ -572,7 +754,7 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
         /* 充电 + 无 WiFi + 5G/4G：小闪电在上、制式在下，上下组合不重叠。
          * 闪电用状态色 active（充电绿，受状态配色开关控制），制式用 centerInk
          * （自适应黑白 / VPN 蓝）。坐标为 1080 设计空间，整体中心对齐环心。 */
-        duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, active, 1.0);
+        duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, boltCol, 1.0);
         duoText(c, st->netType, DUO_CX, 345.0, 96.0 * fs, centerInk);
     } else if (showBolt) {
         /* 充电 + WiFi（"充电+无WiFi+制式"已由上面 showBoltNet 处理）。
@@ -586,13 +768,13 @@ static void duoDrawContent(CGContextRef c, const JBDuoState *st,
         if (st->wifiOn) {
             if (centerMode) {
                 duoDrawWifi(c, wifiGlyph, wifiBars, centerInk, 0.60, 0.0, -96.0);
-                duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, active, 1.0);
+                duoBolt(c, DUO_CX, 344.0, 96.0, 132.0, boltCol, 1.0);
             } else {
-                duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, active, 1.0);
+                duoBolt(c, DUO_CX, 205.0, 60.0, 84.0, boltCol, 1.0);
                 duoDrawWifi(c, wifiGlyph, wifiBars, centerInk, 0.62, 0.0, 18.0);
             }
         } else {
-            duoBolt(c, DUO_CX, DUO_CONTENT_CY, 72.0, 100.0, active, 1.0);
+            duoBolt(c, DUO_CX, DUO_CONTENT_CY, 72.0, 100.0, boltCol, 1.0);
         }
     } else if (showNet) {
         /* 无 WiFi 且开启制式：环心显示 5G/4G/LTE，对齐统一中心线 DUO_CONTENT_CY
@@ -648,6 +830,7 @@ void JBDuoDrawWithWifi(CGContextRef ctx, CGRect rect,
     p.adaptive   = p.adaptive ? 1 : 0;
     p.colorMode  = duoClampI(p.colorMode, 0, 2);
     p.airplane   = p.airplane ? 1 : 0;
+    p.style      = duoClampI(p.style, 0, 1);
 
     /* 540 方形窗等比 fit 到 rect 并居中 */
     double s = fmin(rect.size.width / DUO_BOX, rect.size.height / DUO_BOX) * p.scale;

@@ -84,6 +84,7 @@ typedef struct {
     int numPos, bolt, stateColor, netType, expanded;
     double bg[3];
     int cellBars2;   /* 1.0.43 副卡格数：>0 时底部画 8 点（双卡），0 画原装 4 点 */
+    int style;        /* 1.0.47 外观风格：0 经典原装（默认），1 液态玻璃；放末尾不影响旧用例 */
 } DuoCase;
 
 int main(int argc, char **argv) {
@@ -101,54 +102,71 @@ int main(int argc, char **argv) {
      * 数组大小留空由初始化器推断，循环用 sizeof 取长度，避免增删用例后硬编码失配。 */
     const DuoCase cases[] = {
         /* 01 原装极简满电 */
-        { "duo_01_original", 0,100,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_01_original", 0,100,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 02 深底白图标 */
-        { "duo_02_dark",     1, 82,0,0, 1,3,4, "", 0,0,0,0,0, {DARK[0],DARK[1],DARK[2]}, 0 },
+        { "duo_02_dark",     1, 82,0,0, 1,3,4, "", 0,0,0,0,0, {DARK[0],DARK[1],DARK[2]}, 0, 0 },
         /* 03 64% 环填充 */
-        { "duo_03_64",       0, 64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_03_64",       0, 64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 04 低电 12% 红 */
-        { "duo_04_lowred",   0, 12,0,0, 1,2,3, "", 0,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_04_lowred",   0, 12,0,0, 1,2,3, "", 0,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 05 环顶数字 71 */
-        { "duo_05_ring71",   0, 71,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_05_ring71",   0, 71,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 06 环内数字 64 */
-        { "duo_06_center64", 0, 64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_06_center64", 0, 64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 07 环顶 + 充电绿闪电 */
-        { "duo_07_ringbolt", 0, 71,1,0, 1,3,4, "", 1,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_07_ringbolt", 0, 71,1,0, 1,3,4, "", 1,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 08 环内 + 充电闪电 */
-        { "duo_08_centerbolt",0,80,1,0, 1,3,4, "", 2,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_08_centerbolt",0,80,1,0, 1,3,4, "", 2,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 09 充电绿环 + 闪电（无数字） */
-        { "duo_09_charge",   0, 80,1,0, 1,3,4, "", 0,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_09_charge",   0, 80,1,0, 1,3,4, "", 0,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 10 省电黄 + 24 */
-        { "duo_10_lowpower", 0, 24,0,1, 1,2,4, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_10_lowpower", 0, 24,0,1, 1,2,4, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 11 危险红 + 12 */
-        { "duo_11_danger",   0, 12,0,0, 1,1,2, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_11_danger",   0, 12,0,0, 1,1,2, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 12 无 WiFi 环内 5G */
-        { "duo_12_5g",       0, 79,0,0, 0,0,4, "5G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_12_5g",       0, 79,0,0, 0,0,4, "5G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 13 无 WiFi 环内 4G */
-        { "duo_13_4g",       0, 55,0,0, 0,0,3, "4G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_13_4g",       0, 55,0,0, 0,0,3, "4G", 2,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 14 展开态（expanded 强制详细布局，numPos 留 OFF 验证强制生效） */
-        { "duo_14_expand",   0, 64,0,0, 1,3,4, "", 0,0,0,0,1, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_14_expand",   0, 64,0,0, 1,3,4, "", 0,0,0,0,1, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 15 深底环顶数字 */
-        { "duo_15_darkring", 1, 71,0,0, 1,3,4, "", 1,0,0,0,0, {DARK[0],DARK[1],DARK[2]}, 0 },
+        { "duo_15_darkring", 1, 71,0,0, 1,3,4, "", 1,0,0,0,0, {DARK[0],DARK[1],DARK[2]}, 0, 0 },
         /* 16 环内数字 + 状态配色（充电绿环但无闪电，验证配色与数字共存） */
-        { "duo_16_centercolor",0,64,1,0, 1,3,4, "", 2,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_16_centercolor",0,64,1,0, 1,3,4, "", 2,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* ===== 1.0.43：环电量缺口映射修复 + 双卡 8 点 ===== */
         /* 17 RING 40% 单卡 WiFi（复现真机截图电量，验证缺口不吞进度） */
-        { "duo_17_ring40_single", 0, 40,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0 },
+        { "duo_17_ring40_single", 0, 40,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 0 },
         /* 18 RING 40% 双卡8点 + 无WiFi中心5G（对标竞品 IMG_2761，最关键） */
-        { "duo_18_ring40_dual5g", 0, 40,0,0, 0,0,4, "5G", 1,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        { "duo_18_ring40_dual5g", 0, 40,0,0, 0,0,4, "5G", 1,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 0 },
         /* 19 RING 50% 双卡8点（左段刚好填满到缺口左沿，临界） */
-        { "duo_19_ring50_dual", 0, 50,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        { "duo_19_ring50_dual", 0, 50,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 0 },
         /* 20 RING 60% 双卡8点（左段满后跨缺口填右段） */
-        { "duo_20_ring60_dual", 0, 60,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        { "duo_20_ring60_dual", 0, 60,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 0 },
         /* 21 RING 100% 双卡8点（两段全满） */
-        { "duo_21_ring100_dual", 0,100,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        { "duo_21_ring100_dual", 0,100,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 0 },
         /* 22 RING 40% 双卡8点 + WiFi满格（中心 WiFi 弧，不显示制式） */
-        { "duo_22_ring40_dualwifi", 0,40,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        { "duo_22_ring40_dualwifi", 0,40,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 0 },
         /* 23 OFF 无数字 双卡8点（原装 C 环 + 底部 8 点） */
-        { "duo_23_off_dual", 0, 64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        { "duo_23_off_dual", 0, 64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 0 },
         /* 24 CENTER 环内数字64 双卡8点 */
-        { "duo_24_center64_dual", 0,64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4 },
+        { "duo_24_center64_dual", 0,64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 0 },
+        /* ===== 1.0.47 同号追加：液态玻璃风格（style=1）===== */
+        /* 25 玻璃 RING 环顶数字71 浅底 WiFi（玻璃主视觉：圆盘+高光+青绿渐变） */
+        { "duo_25_glass_ring71", 0,71,0,0, 1,3,4, "", 1,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 1 },
+        /* 26 玻璃 RING 充电+WiFi 浅底（#47 关键：闪电在上 y205、WiFi 缩小下移，不重合） */
+        { "duo_26_glass_chargewifi", 0,80,1,0, 1,3,4, "", 1,1,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 1 },
+        /* 27 玻璃 RING 充电+WiFi 深底（深底玻璃材质：白圆盘低透明+白描边） */
+        { "duo_27_glass_chargewifi_dark", 1,80,1,0, 1,3,4, "", 1,1,1,0,0, {DARK[0],DARK[1],DARK[2]}, 0, 1 },
+        /* 28 玻璃 OFF 双卡8点 WiFi 满格（圆盘托住 8 点密弧） */
+        { "duo_28_glass_off_dualwifi", 0,64,0,0, 1,3,4, "", 0,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 1 },
+        /* 29 玻璃 RING 双卡8点 + 无WiFi 5G（制式居中） */
+        { "duo_29_glass_ring_dual5g", 0,40,0,0, 0,0,4, "5G", 1,0,0,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 4, 1 },
+        /* 30 玻璃 CENTER 环内数字64 + WiFi（WiFi 缩小上移、大数字居中） */
+        { "duo_30_glass_center64", 0,64,0,0, 1,3,4, "", 2,0,0,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 1 },
+        /* 31 玻璃 RING 低电12 红（状态配色联动：红→橙渐变） */
+        { "duo_31_glass_lowred", 0,12,0,0, 1,2,3, "", 1,0,1,0,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 1 },
+        /* 32 玻璃 OFF 充电+无WiFi+5G（showBoltNet：小闪电在上、5G 在下） */
+        { "duo_32_glass_boltnet", 0,79,1,0, 0,0,4, "5G", 0,1,1,1,0, {LIGHT[0],LIGHT[1],LIGHT[2]}, 0, 1 },
     };
 
     int ok = 0, fail = 0;
@@ -175,6 +193,7 @@ int main(int argc, char **argv) {
         pf.stateColor = cs->stateColor;
         pf.netType = cs->netType;
         pf.expanded = cs->expanded;
+        pf.style = cs->style;
 
         /* 大图：270pt @2x = 540px，1 设计单位 = 1px，与 Python 540 裁剪图同尺寸 */
         CGImageRef img = render_bg(&st, &pf, 270.0, 270.0, 2.0,
@@ -187,7 +206,8 @@ int main(int argc, char **argv) {
         ok++;
 
         /* 真机小图：44pt @3x = 132px，关键状态（05/06/07/12/15 + 双卡对标 18/22） */
-        if (i == 4 || i == 5 || i == 6 || i == 11 || i == 14 || i == 17 || i == 21) {
+        if (i == 4 || i == 5 || i == 6 || i == 11 || i == 14 || i == 17 || i == 21 ||
+            i == 24 || i == 25 || i == 26 || i == 27) {
             CGImageRef sm = render_bg(&st, &pf, 44.0, 44.0, 3.0,
                                       cs->bg[0], cs->bg[1], cs->bg[2]);
             if (sm) {

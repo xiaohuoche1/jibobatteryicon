@@ -56,6 +56,7 @@ static BOOL JBDuoAdaptiveColor=YES;   /* 1.0.43#37 自适应黑白，默认开�
 /* 1.0.43#38 颜色四段 + 飞行模式 */
 static int JBDuoColorMode=0;          /* 0自适应 1白 2黑（缺省由 DuoAdaptiveColor 迁移；旧值3自定义归并0） */
 static BOOL JBDuoAirplane=YES;        /* 飞行模式环心显示飞机，默认开 */
+static int JBDuoStyle=0;             /* 外观风格 0经典原装(默认) 1液态玻璃 */
 /* 前向声明：采集/下发实现位于 JBWifInstall 之后（依赖 JBIsCharging /
  * JBSigReadBars / JBCellReadText 等后定义的 static 函数），但四个 Apply
  * 在更靠前的位置就要调用，故在此先声明。 */
@@ -3579,6 +3580,7 @@ static void JBDuoApplyPrefs(void) {
  /* 颜色三段（自适应/白/黑）+ 飞行模式 */
  pf.colorMode=JBDuoColorMode;
  pf.airplane=JBDuoAirplane?1:0;
+ pf.style=JBDuoStyle;
  BOOL active=JBDuoActive();
  [JBDuoManager.shared applyPrefs:&pf];
  [JBDuoManager.shared setDuoEnabled:active];
@@ -3590,10 +3592,10 @@ static void JBDuoApplyPrefs(void) {
    * 不等下一秒 managerTick 的 memcmp，切颜色/自适应即时生效。 */
   [JBDuoManager.shared refreshAllBars];
  }
- JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d mode=%d air=%d",
+ JBLog("reload duo active=%d duo=%d master=%d scale=%.2f off=%.1f,%.1f center=%.1f,%.1f num=%d font=%.2f bolt=%d color=%d net=%d adapt=%d mode=%d air=%d style=%d",
   (int)active,(int)JBDuoEnabled,(int)JBEnabled,JBDuoScale,JBDuoOffX,JBDuoOffY,JBDuoCenterX,JBDuoCenterY,
   JBDuoNumPos,JBDuoFontScale,(int)JBDuoBolt,(int)JBDuoStateColor,(int)JBDuoNetType,(int)JBDuoAdaptiveColor,
-  JBDuoColorMode,(int)JBDuoAirplane);
+  JBDuoColorMode,(int)JBDuoAirplane,JBDuoStyle);
 }
 
 static void JBInstall(void) {
@@ -3827,6 +3829,8 @@ static void JBReload(void) {
  if(cm<0) cm=0; if(cm>2) cm=0;
  JBDuoColorMode=cm;
  JBDuoAirplane=JBBoolPref("DuoAirplane",YES);
+ JBDuoStyle=JBIntPref("DuoStyle",0);
+ if(JBDuoStyle<0) JBDuoStyle=0; if(JBDuoStyle>1) JBDuoStyle=1;
  JBDuoApplyPrefs();
  JBLog("reload enabled=%d digits=%d sysfont=%d anim=%d speed=%.2f dx=%.2f dy=%.2f shape=%d theme=%d stroke=%d waterfill=%d gloss=%d spinwhen=%d spinsec=%.2f spinaxis=%d low=%d breath=%d digitstroke=%d glow=%d",JBEnabled,JBShowDigits,JBFontSystem,JBChargeAnim,JBSpeed,JBPercentDX,JBPercentDY,JBShape,JBTheme,JBStroke,(int)JBWaterFill,(int)JBGlossOn,JBSpinWhen,JBSpinSeconds,JBSpinAxis,(int)JBLowColor,(int)JBChargeBreath,(int)JBDigitStroke,(int)JBFullGlow);
  for(UIView *host in JBHosts.allObjects) {JBApply(host);[host setNeedsLayout];}

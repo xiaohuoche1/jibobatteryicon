@@ -1724,6 +1724,35 @@ static void JBBuildDuoColorMode(id cell) {
     }
 }
 
+/* ---------------- Duo 外观风格二选一（经典原装 / 液态玻璃） ---------------- */
+
+static void JBBuildDuoStyle(id cell) {
+    CGSize size = JBContentSize(cell);
+    id content = objc_getAssociatedObject(cell, &JBBoxKey);
+    if (!content) return;
+    const int count = 2;
+    int current = JBBridgeReadInt("DuoStyle", 0);
+    if (current < 0) current = 0;
+    if (current > count - 1) current = count - 1;
+    UIColor *blue = JBAccentBlue();
+    const char *names[2] = {"经典", "液态玻璃"};
+    for (int i = 0; i < count; i++) {
+        CGRect frame = JBPillRect(size, i, count);
+        BOOL on = (i == current);
+        id pill = JBViewNew("UIView", frame);
+        if (!pill) continue;
+        JBSendV1(pill, "setBackgroundColor:", on ? blue : JBColorWhite(0.937, 1.0));
+        JBSendD(JBSend0(pill, "layer"), "setCornerRadius:", 12.0);
+        JBSendV1(content, "addSubview:", pill);
+        id label = JBLabel(names[i], 13.5,
+                           on ? JBColorWhite(1.0, 1.0) : JBColorWhite(0.28, 1.0), NO, 1);
+        if (label) {
+            JBSetFrame(label, CGRectMake(0, 0, frame.size.width, frame.size.height));
+            JBSendV1(pill, "addSubview:", label);
+        }
+    }
+}
+
 /* ---------------- Duo 外观预览（Prefs 进程用示例状态渲染，形态随偏好实时变） ---------------- */
 
 /* 预览卡内单个状态缩略图：圆角底 + Duo 渲染图 + 底部小标签。
@@ -1764,6 +1793,7 @@ static void JBDuoAddThumb(id card, double scale, CGFloat cx, CGFloat y, CGFloat 
     pf.airplane = 1;
     pf.bolt = charging ? 1 : 0;
     pf.netType = netType ? 1 : 0;
+    pf.style = JBBridgeReadInt("DuoStyle", 0);   /* 缩略图跟随当前外观风格 */
 
     CGFloat imgSide = side - 12.0;
     CGImageRef img = JBDuoCreateImage(imgSide, imgSide, scale, &st, &pf);
@@ -1866,6 +1896,7 @@ static void JBBuildDuoPreview(id cell) {
     pf.airplane = airOn;
     pf.colorMode = mode;
     pf.adaptive = (mode == 0) ? 1 : 0;
+    pf.style = JBBridgeReadInt("DuoStyle", 0);
     /* 预览固定默认 scale/offset/center：整体大小与位置在真机状态栏微调 */
 
     /* 主图衬底：固定白图标用深底、固定黑/自适应（浅底示例）用浅底。 */
@@ -2142,6 +2173,19 @@ static void JBTapAtPoint(id cell, CGPoint p) {
         return;
     }
 
+    if (JBEq(kind, "duoStyle")) {
+        for (int i = 0; i < 2; i++) {
+            if (!CGRectContainsPoint(CGRectInset(JBPillRect(size, i, 2), -4, -8), p)) continue;
+            JBBridgeWriteInt("DuoStyle", i);
+            JBBridgeLog("duo style -> %d", i);
+            JBBridgeCommit();
+            JBRebuild(cell);
+            JBRebuildDuoPreview();
+            return;
+        }
+        return;
+    }
+
     if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
         JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||
         JBEq(kind, "cellularSize") || JBEq(kind, "wifiSize") ||
@@ -2211,6 +2255,7 @@ static void JBRebuild(id cell) {
     else if (JBEq(kind, "spin") || JBEq(kind, "spinAxis")) JBBuildPills(cell, kind);
     else if (JBEq(kind, "duoNumPos")) JBBuildDuoNumPos(cell);
     else if (JBEq(kind, "duoColorMode")) JBBuildDuoColorMode(cell);
+    else if (JBEq(kind, "duoStyle")) JBBuildDuoStyle(cell);
     else if (JBEq(kind, "duoPreview")) JBBuildDuoPreview(cell);
     else if (JBEq(kind, "font") || JBEq(kind, "offsetX") || JBEq(kind, "offsetY") ||
              JBEq(kind, "spinSpeed") || JBEq(kind, "batterySize") || JBEq(kind, "signalSize") ||

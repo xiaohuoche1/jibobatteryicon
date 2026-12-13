@@ -35,6 +35,12 @@ extern "C" {
 #define JB_DUO_NUM_RING    1   /* 环顶缺口内（最接近竞品截图 / 电池环上） */
 #define JB_DUO_NUM_CENTER  2   /* 环内居中（WiFi 缩小上移，大数字居中） */
 
+/* 外观风格（JBDuoPrefs.style）：0=经典原装圆环（默认），1=液态玻璃（半透明玻璃
+ * 圆盘 + 顶部高光 + 青绿渐变电量弧 + 纤细环宽/信号点；CoreGraphics 质感模拟，
+ * 非系统级实时背景模糊）。 */
+#define JB_DUO_STYLE_CLASSIC 0
+#define JB_DUO_STYLE_GLASS   1
+
 /* 运行时状态快照：由 JBTweak.m 的电池/WiFi/信号/蜂窝 hook 采集后写入，
  * 绘制层只读。字段全部为值类型，主线程读写，结构体整体赋值即可。 */
 typedef struct {
@@ -72,6 +78,7 @@ typedef struct {
     int adaptive;       /* 旧字段：1=跟随深浅自适应（保留兼容迁移）；0=固定近黑 */
     int colorMode;      /* 颜色模式：0=自适应(跟随 dark) 1=固定白 2=固定黑（旧值3自定义已下线，读取侧归并0） */
     int airplane;       /* 1=飞行模式时环心显示飞机剪影（默认 1） */
+    int style;          /* JB_DUO_STYLE_*：0 经典原装（默认）/ 1 液态玻璃 */
 } JBDuoPrefs;
 
 /* 全局状态快照（JBTweak 写，绘制读）。 */
