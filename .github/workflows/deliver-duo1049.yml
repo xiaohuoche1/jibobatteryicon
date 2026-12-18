@@ -1,9 +1,12 @@
 name: Deliver 1.0.49 DEBs
 
 # 把 build 产物（两个 DEB）提交到一次性交付分支，便于无需认证直接下载。
-# 仅本分支、仅 workflow_dispatch，权限开 contents: write。
+# 仅本分支、push 到 .github/duo1049/trigger-* 文件时触发。
 on:
   workflow_dispatch:
+  push:
+    branches: ['fix/duo-tap-ghost-1049']
+    paths: ['.github/duo1049/trigger-*']
 
 permissions:
   contents: write
@@ -77,10 +80,7 @@ jobs:
           git branch -M "$BR"
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push -q --force origin "$BR"
-          echo "branch=$BR"
-          curl -s -X POST -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/refs" \
-            -d "{\"ref\":\"refs/heads/$BR\",\"sha\":\"$(git rev-parse HEAD)\"}" || true
+          echo "DELIVERY_BRANCH=$BR"
 
       - name: 失败也回传日志
         if: failure()
