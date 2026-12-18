@@ -1,0 +1,93 @@
+name: Deliver 1.0.49 DEBs
+
+# 把 build 产物（两个 DEB）提交到一次性交付分支，便于无需认证直接下载。
+# 仅本分支、仅 workflow_dispatch，权限开 contents: write。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deliver:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 应用 1.0.49 Duo 点击/重影补丁（含 ARC fix2）
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
+          python3 /tmp/patch_1049.py .
+          python3 .github/duo1049/fix2.py .
+          grep -n '^Version:' control
+
+      - name: 安装打包依赖
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
+        run: |
+          set -e
+          for prefix in /opt/homebrew /usr/local; do
+            if [ -d "$prefix/var/homebrew/locks" ]; then rm -rf "$prefix/var/homebrew/locks"; fi
+          done
+          if command -v ldid >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
+            echo "ldid/dpkg-deb already present"
+          else
+            for attempt in 1 2 3; do
+              echo "== brew install attempt $attempt =="
+              if brew install --force-bottle ldid dpkg; then break; fi
+              sleep 10
+            done
+          fi
+          ldid 2>&1 | head -2 || true
+          dpkg-deb --version | head -1
+
+      - name: 编译双引擎包
+        timeout-minutes: 15
+        run: |
+          set -e
+          python3 -u tools/build_fat.py 2>&1 | tee /tmp/build.log
+          ls -l packages/*.deb
+          shasum -a 256 packages/*.deb | tee /tmp/SHA256SUMS.txt
+
+      - name: 回传产物到交付分支
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          BR=delivery-1049-${{ github.run_id }}
+          mkdir -p /tmp/out
+          cp packages/*.deb /tmp/SHA256SUMS.txt /tmp/out/
+          cp /tmp/build.log /tmp/out/build.log || true
+          cp src/JBDuoBarView.m /tmp/out/JBDuoBarView.m.patched
+          cp src/JBTweak.m /tmp/out/JBTweak.m.patched
+          cp /tmp/patch_1049.py /tmp/out/patch_1049.py
+          cp .github/duo1049/fix2.py /tmp/out/fix2.py
+          cd /tmp/out
+          git init -q
+          git config user.email "ci@jibo.local"
+          git config user.name "Jibo CI"
+          git add -A
+          git commit -qm "deliver 1.0.49 DEBs run ${{ github.run_id }}"
+          git branch -M "$BR"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push -q --force origin "$BR"
+          echo "branch=$BR"
+          curl -s -X POST -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/refs" \
+            -d "{\"ref\":\"refs/heads/$BR\",\"sha\":\"$(git rev-parse HEAD)\"}" || true
+
+      - name: 失败也回传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deliver-failure-1049
+          path: |
+            /tmp/build.log
+            /tmp/out/**
+          retention-days: 7
