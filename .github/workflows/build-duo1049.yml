@@ -1,0 +1,131 @@
+name: Build 季伯状态栏 1.0.49 (Duo 点击 + 重影修复)
+
+# 只在修复分支触发，不动 main/master 的既有流水线。
+# macOS runner + Xcode 原生工具链：Linux clang/ld64 产出的 arm64e 是旧 ABI，
+# 注入 SpringBoard 后会 readClass SIGBUS，arm64e 只能在 macOS/Xcode 下编译。
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fix/duo-tap-ghost-1049']
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 应用 1.0.49 Duo 点击/重影补丁
+        # 补丁以 base64+gzip 分片存在 .github/duo1049/，此处拼回执行。
+        # 脚本自带幂等守卫（已打过直接跳过）；每处替换断言出现次数，源码漂移即失败。
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
+          python3 /tmp/patch_1049.py .
+          echo "--- 版本串 ---"
+          grep -n '^Version:' control
+          python3 -c "import plistlib;d=plistlib.load(open('layout/Library/PreferenceBundles/JiboBatteryIcon.bundle/Root.plist','rb'));print('hub label:',d['items'][0]['label'])"
+          echo "--- 补丁落点自检（应逐项非 0） ---"
+          for k in JBDuoTapProxy dedupeBars duoVisibilityScore playTapPulse playTapRing \
+                   scheduleStepTimer ensureWindowTapRecognizer _dupHidden setDupHidden; do
+            printf '%-32s %s\n' "$k" "$(grep -c "$k" src/JBDuoBarView.m)"
+          done
+
+      - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
+        run: |
+          set -e
+          for prefix in /opt/homebrew /usr/local; do
+            if [ -d "$prefix/var/homebrew/locks" ]; then rm -rf "$prefix/var/homebrew/locks"; fi
+          done
+          if command -v ldid >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
+            echo "ldid/dpkg-deb already present, skip brew install"
+          else
+            ok=0
+            for attempt in 1 2 3; do
+              echo "== brew install --force-bottle ldid dpkg (attempt $attempt) =="
+              if brew install --force-bottle ldid dpkg; then ok=1; break; fi
+              echo "attempt $attempt failed, retry after 10s"
+              sleep 10
+            done
+            [ "$ok" = "1" ] || { echo "brew install failed after 3 attempts"; exit 1; }
+          fi
+          ldid 2>&1 | head -2 || true
+          dpkg-deb --version | head -1
+
+      - name: 编译 rootless + roothide 双引擎包
+        timeout-minutes: 15
+        run: python3 -u tools/build_fat.py
+
+      - name: 校验产物（版本 / 架构 / 设置页版本标签）
+        run: |
+          set -e
+          ls -l packages/*.deb
+          for d in packages/*.deb; do
+            echo "----- $d"
+            dpkg-deb -f "$d" Package Version Architecture
+            rm -rf /tmp/chk && mkdir -p /tmp/chk
+            dpkg-deb -x "$d" /tmp/chk
+            echo "--- dylib 架构 ---"
+            find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
+            echo "--- 设置页版本标签 ---"
+            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u
+            echo "--- 安装路径前缀 ---"
+            find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
+          done
+
+      - name: 上传 deb 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: jibobatteryicon-debs-1049
+          path: packages/*.deb
+          retention-days: 14
+
+  render:
+    runs-on: macos-15
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 应用 1.0.49 Duo 点击/重影补丁
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
+          python3 /tmp/patch_1049.py .
+
+      - name: 编译并运行蜂窝原生渲染自检
+        run: |
+          set -e
+          clang -O2 -Isrc tools/render_cellular_native.c src/JBCellularDraw.c \
+            -framework CoreGraphics -framework CoreText -framework CoreFoundation \
+            -framework ImageIO -o /tmp/render_cell
+          mkdir -p /tmp/cellrender
+          /tmp/render_cell /tmp/cellrender
+          echo "png count: $(ls /tmp/cellrender/*.png | wc -l | tr -d ' ')"
+          ls -l /tmp/cellrender | head -6
+
+      - name: 编译并运行 Duo 三合一原生渲染自检
+        run: |
+          set -e
+          clang -O2 -Isrc tools/render_duo_native.c src/JBDuoDraw.c \
+            -framework CoreGraphics -framework CoreText -framework CoreFoundation \
+            -framework ImageIO -o /tmp/render_duo
+          mkdir -p /tmp/duorender
+          /tmp/render_duo /tmp/duorender
+          echo "png count: $(ls /tmp/duorender/*.png | wc -l | tr -d ' ')"
+          ls -l /tmp/duorender | head -8
+
+      - name: 上传渲染自检图
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-selfcheck-1049
+          path: |
+            /tmp/cellrender/*.png
+            /tmp/duorender/*.png
+          retention-days: 14
