@@ -1,0 +1,66 @@
++ clang -target arm64-apple-ios15.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -fobjc-arc -fblocks -Wall -Wextra -Wno-deprecated-declarations -Isrc -c src/JBTweak.m -o /Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBTweak.o
++ clang -target arm64-apple-ios15.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -fobjc-arc -fblocks -Wall -Wextra -Wno-deprecated-declarations -Isrc -c src/JBIconCore.c -o /Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBIconCore.o
++ clang -target arm64-apple-ios15.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -fobjc-arc -fblocks -Wall -Wextra -Wno-deprecated-declarations -Isrc -c src/JBSignalDraw.c -o /Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBSignalDraw.o
++ clang -target arm64-apple-ios15.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -fobjc-arc -fblocks -Wall -Wextra -Wno-deprecated-declarations -Isrc -c src/JBCellularDraw.c -o /Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBCellularDraw.o
++ clang -target arm64-apple-ios15.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -fobjc-arc -fblocks -Wall -Wextra -Wno-deprecated-declarations -Isrc -c src/JBWifiDraw.c -o /Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBWifiDraw.o
++ clang -target arm64-apple-ios15.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -fobjc-arc -fblocks -Wall -Wextra -Wno-deprecated-declarations -Isrc -c src/JBDuoDraw.c -o /Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBDuoDraw.o
+src/JBDuoDraw.c:794:37: warning: unused parameter 'aL' [-Wunused-parameter]
+  794 |                              double aL, double aEnd, double phase, DuoCol col) {
+      |                                     ^
+src/JBDuoDraw.c:794:48: warning: unused parameter 'aEnd' [-Wunused-parameter]
+  794 |                              double aL, double aEnd, double phase, DuoCol col) {
+      |                                                ^
+2 warnings generated.
++ clang -target arm64-apple-ios15.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -fobjc-arc -fblocks -Wall -Wextra -Wno-deprecated-declarations -Isrc -c src/JBDuoBarView.m -o /Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBDuoBarView.o
+src/JBDuoBarView.m:1639:10: error: initializing 'BOOL' (aka 'bool') with an expression of incompatible type 'void'
+ 1639 |     BOOL sweepChanged = [self advanceSweep];
+      |          ^              ~~~~~~~~~~~~~~~~~~~
+src/JBDuoBarView.m:1511:1: warning: conflicting return type in implementation of 'advanceSweep': 'void' vs 'BOOL' (aka 'bool') [-Wmismatched-return-types]
+ 1511 | - (BOOL)advanceSweep {
+      | ^  ~~~~
+src/JBDuoBarView.m:297:1: note: previous definition is here
+  297 | - (void)advanceSweep;
+      | ^  ~~~~
+src/JBDuoBarView.m:316:17: warning: method definition for 'beginSweepTicker' not found [-Wincomplete-implementation]
+  316 | @implementation JBDuoBarView
+      |                 ^
+src/JBDuoBarView.m:298:1: note: method 'beginSweepTicker' declared here
+  298 | - (void)beginSweepTicker;
+      | ^
+src/JBDuoBarView.m:316:17: warning: method definition for 'endSweepTicker' not found [-Wincomplete-implementation]
+  316 | @implementation JBDuoBarView
+      |                 ^
+src/JBDuoBarView.m:299:1: note: method 'endSweepTicker' declared here
+  299 | - (void)endSweepTicker;
+      | ^
+src/JBDuoBarView.m:316:17: warning: method definition for 'sweepTick:' not found [-Wincomplete-implementation]
+  316 | @implementation JBDuoBarView
+      |                 ^
+src/JBDuoBarView.m:300:1: note: method 'sweepTick:' declared here
+  300 | - (void)sweepTick:(NSTimer *)timer;
+      | ^
+src/JBDuoBarView.m:1792:37: error: property 'container' not found on object of type 'id'
+ 1792 |                 UIView *d = bars[i].container;
+      |                                     ^
+4 warnings and 2 errors generated.
+Traceback (most recent call last):
+  File "/Users/runner/work/jibobatteryicon/jibobatteryicon/tools/build_fat.py", line 207, in <module>
+    main()
+    ~~~~^^
+  File "/Users/runner/work/jibobatteryicon/jibobatteryicon/tools/build_fat.py", line 157, in main
+    fat = build_fat(name, spec, scheme)
+  File "/Users/runner/work/jibobatteryicon/jibobatteryicon/tools/build_fat.py", line 128, in build_fat
+    slices = [build_slice(name, spec, arch, install_name) for arch in ('arm64', 'arm64e')]
+              ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/runner/work/jibobatteryicon/jibobatteryicon/tools/build_fat.py", line 90, in build_slice
+    run([CLANG, '-target', f'{arch}-apple-ios15.0', '-isysroot', SDK] + flags +
+    ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        ['-c', src, '-o', obj])
+        ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/runner/work/jibobatteryicon/jibobatteryicon/tools/build_fat.py", line 68, in run
+    subprocess.run([str(a) for a in args], check=True)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/subprocess.py", line 722, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command ['clang', '-target', 'arm64-apple-ios15.0', '-isysroot', '/Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk', '-Os', '-fobjc-arc', '-fblocks', '-Wall', '-Wextra', '-Wno-deprecated-declarations', '-Isrc', '-c', 'src/JBDuoBarView.m', '-o', '/Users/runner/work/jibobatteryicon/jibobatteryicon/.build-fat/slices/arm64/JBDuoBarView.o'] returned non-zero exit status 1.
