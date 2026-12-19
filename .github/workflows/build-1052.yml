@@ -37,16 +37,7 @@ jobs:
 
           cat .github/duo1052/fx52_00 .github/duo1052/fx52_01 \
               .github/duo1052/fx52_02 .github/duo1052/fx52_03 \
-            | tr -d '\n' | python3 -c "
-import sys,base64,lzma,hashlib
-raw=base64.b64decode(sys.stdin.read())
-pat=lzma.decompress(raw)
-h=hashlib.sha256(pat).hexdigest()
-print('patch bytes',len(pat),'sha256',h)
-assert len(pat)==40444, 'patch length mismatch'
-assert h=='ec7d6eea4e5b52e5a56586ce2bfa56953a24590879ef06cb836e01b8fef33d55', 'patch hash mismatch'
-open('/tmp/fix52.patch','wb').write(pat)
-"
+            | tr -d '\n' | python3 -c 'import sys,base64,lzma,hashlib; raw=base64.b64decode(sys.stdin.buffer.read()); pat=lzma.decompress(raw); h=hashlib.sha256(pat).hexdigest(); print("patch bytes",len(pat),"sha256",h); assert len(pat)==40444, "patch length mismatch"; assert h=="ec7d6eea4e5b52e5a56586ce2bfa56953a24590879ef06cb836e01b8fef33d55", "patch hash mismatch"; open("/tmp/fix52.patch","wb").write(pat)'
           git apply --verbose /tmp/fix52.patch
           python3 .github/duo1052/bump52.py .
           echo "--- 1.0.52 后版本 ---"; grep -n '^Version:' control
