@@ -56,8 +56,6 @@ jobs:
           done
           echo "--- 1.0.50 扫光落点（应 >= 3） ---"
           grep -c JBDuoChargeSweep src/JBDuoDraw.c || true
-          echo "--- 经典路径不得再引用 glass（应为 NONE） ---"
-          grep -n 'glass ? 26.0 : DUO_RING_W' src/JBDuoDraw.c || echo NONE
           echo "--- sweep 宽度必须是 ringW ---"
           grep -n 'JBDuoChargeSweep(c, DUO_CX, DUO_CY, DUO_RING_R' src/JBDuoDraw.c || true
 
@@ -88,19 +86,23 @@ jobs:
 
       - name: 编译 rootless + roothide 双引擎包
         timeout-minutes: 15
-        run: python3 -u tools/build_fat.py 2>&1 | tee /tmp/build.log
+        run: |
+          set -o pipefail
+          python3 -u tools/build_fat.py 2>&1 | tee /tmp/build.log
 
-      - name: 编译失败时回传日志
-        if: failure()
+      - name: 始终回传编译日志
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-failure-log-1051
+          name: build-log-1051
           path: /tmp/build.log
           retention-days: 7
 
       - name: 校验产物（版本 / 架构 / 版本标签 / 百分比修复落点）
         run: |
           set -e
+          echo "== workspace =="; ls -la
+          echo "== packages dir =="; ls -la packages || true
           ls -l packages/*.deb
           for d in packages/*.deb; do
             echo "----- $d"
