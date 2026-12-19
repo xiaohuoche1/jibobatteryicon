@@ -104,6 +104,11 @@ jobs:
           git add -f ./*.deb 2>/dev/null || true
           git commit -m "delivery run ${GITHUB_RUN_ID}" || true
           git push -u origin "$BR"
+          # The orphan delivery checkout cleared the workspace; restore packages
+          # locally so the following validation step can inspect the actual DEBs.
+          mkdir -p packages
+          cp /tmp/keep/*.deb packages/
+          ls -lh packages/*.deb
           echo "--- 交付分支内容 ---"
           git ls-tree -r --name-only "$BR"
 
