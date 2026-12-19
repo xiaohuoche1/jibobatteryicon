@@ -4,8 +4,14 @@ name: Build 季伯状态栏 1.0.51 (rootless + roothide)
 #   无根：make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0
 #   隐根：make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0
 #
-# 源码基线 fix/duo-pct-1051 = 1.0.48 原版 + 1.0.49 补丁链 + 1.0.50/1.0.51 变更（r4 分片）。
-# 失败也把 build.log / deb 提交到 delivery-1051-<run_id> 分支，便于直接下载取现场。
+# 源码基线 = 1.0.48 原版 + 1.0.49 补丁链 + 1.0.50/1.0.51 变更（s5 分片）。
+# 1.0.51 修「电池百分比有时候不显示、有时候显示」：
+#   ① chargePercent 插拔/充电切换瞬间 NaN 或越界 → 几何判无效 → 整段跳过更新，数字图层留空；
+#   ② 自己的百分比图层 contents==NULL 被 hidden，原生 percentageLabel 又已统一隐藏 → 两边都没数；
+#   ③ JBRestore / 容器重建后没有一次成功 Apply → 容器在、内容空。
+#   修法：last-good 回填 + 原生 label 兜底 + 1s 自愈链 + Duo 采集不写无效电量。
+# 另修 1.0.50 的三个编译错误：glass 未定义（改 ringW）、advanceSweep 声明返回类型、
+# bars[i] 元素强类型化、sweep 方法声明从 JBDuoBarView 移到 JBDuoManager。
 on:
   workflow_dispatch:
   push:
@@ -34,13 +40,19 @@ jobs:
       - name: 应用 1.0.50 + 1.0.51 变更
         run: |
           set -e
-          cat .github/duo1051/r4.01.txt .github/duo1051/r4.02.txt .github/duo1051/r4.03.txt \
+          cat .github/duo1051/s5.01.txt .github/duo1051/s5.02.txt \
+              .github/duo1051/s5.03.txt .github/duo1051/s5.04.txt \
             | tr -d '\n' | base64 -d | gunzip > /tmp/p1050-51.diff
           echo "diff bytes: $(wc -c < /tmp/p1050-51.diff)"
           patch -p1 --batch < /tmp/p1050-51.diff
           cat .github/duo1051/bump.01.txt | tr -d '\n' | base64 -d | gunzip > /tmp/bump51.py
           python3 /tmp/bump51.py .
           grep -n '^Version:' control
+          echo "--- 修复点自检 ---"
+          grep -n '(BOOL)advanceSweep;' src/JBDuoBarView.m
+          grep -n '((JBDuoBarView \*)bars\[i\])\.container' src/JBDuoBarView.m
+          grep -c 'JBDigitSelfHeal' src/JBTweak.m
+          grep -n 'JBDuoChargeSweep(c, DUO_CX, DUO_CY, DUO_RING_R, ringW' src/JBDuoDraw.c
 
       - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
         env:
@@ -67,14 +79,12 @@ jobs:
           dpkg-deb --version | head -1
 
       - name: 编译 rootless + roothide 双引擎包
-        id: build
         timeout-minutes: 15
         run: |
           set +e
           python3 -u tools/build_fat.py > /tmp/build.log 2>&1
           rc=$?
           echo "rc=$rc"
-          echo "---- build.log (last 120 lines) ----"
           tail -120 /tmp/build.log
           exit $rc
 
@@ -88,7 +98,7 @@ jobs:
           mkdir -p /tmp/keep
           cp /tmp/build.log /tmp/keep/ 2>/dev/null || echo "(no build.log)" > /tmp/keep/build.log
           cp packages/*.deb /tmp/keep/ 2>/dev/null || true
-          (cd /tmp/keep && ls -la > MANIFEST.txt)
+          (cd /tmp/keep && shasum -a 256 *.deb > SHA256SUMS 2>/dev/null || true; ls -la > MANIFEST.txt)
           git checkout --orphan "$BR"
           git rm -rf --cached . >/dev/null 2>&1 || true
           rm -rf * 2>/dev/null || true
@@ -96,6 +106,22 @@ jobs:
           git add -A
           git commit -m "delivery run ${GITHUB_RUN_ID}" || true
           git push -u origin "$BR"
+
+      - name: 校验产物
+        if: success()
+        run: |
+          set -e
+          ls -l packages/*.deb
+          for d in packages/*.deb; do
+            echo "----- $d"
+            dpkg-deb -f "$d" Package Version Architecture
+            rm -rf /tmp/chk && mkdir -p /tmp/chk
+            dpkg-deb -x "$d" /tmp/chk
+            find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
+            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u
+            find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
+          done
+          shasum -a 256 packages/*.deb
 
   render:
     runs-on: macos-15
@@ -110,7 +136,8 @@ jobs:
             | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
           python3 /tmp/patch_1049.py .
           python3 .github/duo1049/fix2.py .
-          cat .github/duo1051/r4.01.txt .github/duo1051/r4.02.txt .github/duo1051/r4.03.txt \
+          cat .github/duo1051/s5.01.txt .github/duo1051/s5.02.txt \
+              .github/duo1051/s5.03.txt .github/duo1051/s5.04.txt \
             | tr -d '\n' | base64 -d | gunzip > /tmp/p1050-51.diff
           patch -p1 --batch < /tmp/p1050-51.diff
 
