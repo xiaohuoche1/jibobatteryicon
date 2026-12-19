@@ -4,14 +4,16 @@ name: Build 季伯状态栏 1.0.51 (rootless + roothide)
 #   无根：make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0
 #   隐根：make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0
 #
-# 源码基线 = 1.0.48 原版 + 1.0.49 补丁链 + 1.0.50/1.0.51 变更（s5 分片）。
-# 1.0.51 修「电池百分比有时候不显示、有时候显示」：
-#   ① chargePercent 插拔/充电切换瞬间 NaN 或越界 → 几何判无效 → 整段跳过更新，数字图层留空；
-#   ② 自己的百分比图层 contents==NULL 被 hidden，原生 percentageLabel 又已统一隐藏 → 两边都没数；
-#   ③ JBRestore / 容器重建后没有一次成功 Apply → 容器在、内容空。
-#   修法：last-good 回填 + 原生 label 兜底 + 1s 自愈链 + Duo 采集不写无效电量。
-# 另修 1.0.50 的三个编译错误：glass 未定义（改 ringW）、advanceSweep 声明返回类型、
-# bars[i] 元素强类型化、sweep 方法声明从 JBDuoBarView 移到 JBDuoManager。
+# 本次只修「电池百分比有时候不显示、有时候显示」，基线为已验证可编译的 1.0.49。
+# 三处真因（都在 JBTweak.m）：
+#   ① chargePercent 在插拔 / 充电切换 / 满电跳变瞬间可能返回 NaN 或越界，旧代码把它
+#      送进几何计算 → g.valid=0 → 走 hold 分支整段跳过更新；之后系统不再回调
+#      layout/charge，数字图层就一直空着；
+#   ② 我们自己的百分比图层 contents==NULL 时被 hidden，而系统原生 percentageLabel
+#      在 JBApply 开头已被统一隐藏 → 两条路径同时没数，状态栏上一个百分比都没有；
+#   ③ JBRestore / 容器重建后迟迟没有一次成功 Apply → 容器在、内容空。
+# 修法：last-good 电量回填 + 原生 label 兜底 + 1s 自愈链（两边都没数才补 Apply）
+#       + Duo 采集不写无效电量（旧码写 -1 会被 clamp 成 0%，环和数字都变 0）。
 on:
   workflow_dispatch:
   push:
@@ -28,31 +30,22 @@ jobs:
       - name: Checkout 源码
         uses: actions/checkout@v4
 
-      - name: 应用 1.0.49 补丁链
+      - name: 应用 1.0.49 补丁链 + 1.0.51 百分比修复
         run: |
           set -e
           cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
             | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
           python3 /tmp/patch_1049.py .
           python3 .github/duo1049/fix2.py .
-          grep -n '^Version:' control
-
-      - name: 应用 1.0.50 + 1.0.51 变更
-        run: |
-          set -e
-          cat .github/duo1051/s5.01.txt .github/duo1051/s5.02.txt \
-              .github/duo1051/s5.03.txt .github/duo1051/s5.04.txt \
-            | tr -d '\n' | base64 -d | gunzip > /tmp/p1050-51.diff
-          echo "diff bytes: $(wc -c < /tmp/p1050-51.diff)"
-          patch -p1 --batch < /tmp/p1050-51.diff
-          cat .github/duo1051/bump.01.txt | tr -d '\n' | base64 -d | gunzip > /tmp/bump51.py
-          python3 /tmp/bump51.py .
-          grep -n '^Version:' control
+          echo "--- 1.0.49 后版本 ---"; grep -n '^Version:' control
+          base64 -d .github/duo1051/mini51.b64 > /tmp/mini51.py
+          python3 /tmp/mini51.py .
+          echo "--- 1.0.51 后版本 ---"; grep -n '^Version:' control
+          python3 -c "import plistlib;d=plistlib.load(open('layout/Library/PreferenceBundles/JiboBatteryIcon.bundle/Root.plist','rb'));print('hub:',d['items'][0]['label'])"
           echo "--- 修复点自检 ---"
-          grep -n '(BOOL)advanceSweep;' src/JBDuoBarView.m
-          grep -n '((JBDuoBarView \*)bars\[i\])\.container' src/JBDuoBarView.m
           grep -c 'JBDigitSelfHeal' src/JBTweak.m
-          grep -n 'JBDuoChargeSweep(c, DUO_CX, DUO_CY, DUO_RING_R, ringW' src/JBDuoDraw.c
+          grep -c 'JBLastLevelKey' src/JBTweak.m
+          grep -n 'JBTickAdapter);' src/JBTweak.m | head -2
 
       - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
         env:
@@ -122,31 +115,3 @@ jobs:
             find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
           done
           shasum -a 256 packages/*.deb
-
-  render:
-    runs-on: macos-15
-    steps:
-      - name: Checkout 源码
-        uses: actions/checkout@v4
-
-      - name: 应用全部补丁
-        run: |
-          set -e
-          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
-            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
-          python3 /tmp/patch_1049.py .
-          python3 .github/duo1049/fix2.py .
-          cat .github/duo1051/s5.01.txt .github/duo1051/s5.02.txt \
-              .github/duo1051/s5.03.txt .github/duo1051/s5.04.txt \
-            | tr -d '\n' | base64 -d | gunzip > /tmp/p1050-51.diff
-          patch -p1 --batch < /tmp/p1050-51.diff
-
-      - name: Duo 三合一原生渲染自检（含充电扫光）
-        run: |
-          set -e
-          clang -O2 -Isrc tools/render_duo_native.c src/JBDuoDraw.c \
-            -framework CoreGraphics -framework CoreText -framework CoreFoundation \
-            -framework ImageIO -o /tmp/render_duo
-          mkdir -p /tmp/duorender
-          /tmp/render_duo /tmp/duorender
-          echo "png count: $(ls /tmp/duorender/*.png | wc -l | tr -d ' ')"
