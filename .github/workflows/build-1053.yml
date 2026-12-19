@@ -1,0 +1,65 @@
+name: Build JiboStatusBar 1.0.53 (rootless + roothide)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fix/duo-animation-reference-1053']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruct and apply 1.0.53 animation patch
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc | tr -d '\n' | base64 -d | gunzip > /tmp/p49.py
+          python3 /tmp/p49.py .
+          python3 .github/duo1049/fix2.py .
+          python3 -c "import base64;open('/tmp/m51.py','wb').write(base64.b64decode(open('.github/duo1051/mini51.b64','rb').read()))"
+          python3 /tmp/m51.py .
+          cat .github/duo1052/fx52_00 .github/duo1052/fx52_01 .github/duo1052/fx52_02 .github/duo1052/fx52_03 | tr -d '\n' | python3 -c 'import sys,base64,lzma,hashlib;p=lzma.decompress(base64.b64decode(sys.stdin.buffer.read()));assert len(p)==40444 and hashlib.sha256(p).hexdigest()=="ec7d6eea4e5b52e5a56586ce2bfa56953a24590879ef06cb836e01b8fef33d55";open("/tmp/p52","wb").write(p)'
+          git apply /tmp/p52
+          python3 .github/duo1052/bump52.py .
+          cat .github/duo1053/fx53_00 | tr -d '\n' | python3 -c 'import sys,base64,lzma,hashlib;p=lzma.decompress(base64.b64decode(sys.stdin.buffer.read()));assert len(p)==7072 and hashlib.sha256(p).hexdigest()=="3695fea45d476cd7761147c11d74f92435c8aea0976384ee026c5ffdba515ed9";open("/tmp/p53","wb").write(p)'
+          git apply /tmp/p53
+          python3 .github/duo1053/bump53.py .
+          grep '^Version:' control | grep -q '1.0.53'
+          ! grep -Fq '[self playTapPulse];' src/JBDuoBarView.m
+          ! grep -Fq '[self playSoftGlow];' src/JBDuoBarView.m
+      - name: Install package tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
+        run: |
+          if command -v ldid >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
+            echo "ldid/dpkg-deb already present"
+          else
+            brew install --force-bottle ldid dpkg
+          fi
+      - name: Build rootless and roothide packages
+        run: |
+          set -e
+          python3 -u tools/build_fat.py > /tmp/build.log 2>&1 || { tail -140 /tmp/build.log; exit 1; }
+          tail -80 /tmp/build.log
+          ls -lh packages/*.deb
+          for d in packages/*.deb; do dpkg-deb -f "$d" Package Version Architecture; done
+      - name: Publish CI packages to delivery branch
+        if: always()
+        run: |
+          set -e
+          git config user.email build@local; git config user.name CI
+          mkdir -p /tmp/out
+          cp /tmp/build.log /tmp/out/ 2>/dev/null || true
+          cp packages/*.deb /tmp/out/ 2>/dev/null || true
+          (cd /tmp/out && shasum -a 256 *.deb > SHA256SUMS 2>/dev/null || true)
+          BR=delivery-1053-${GITHUB_RUN_ID}
+          git checkout --orphan "$BR"
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          rm -rf ./*
+          cp -r /tmp/out/. .
+          git add -A; git add -f ./*.deb 2>/dev/null || true
+          git commit -m "delivery run ${GITHUB_RUN_ID}"
+          git push -u origin "$BR"
