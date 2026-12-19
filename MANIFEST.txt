@@ -1,0 +1,8 @@
+total 9784
+drwxr-xr-x  7 runner  wheel      224 Dec 19 11:58 .
+drwxrwxrwt  8 root    wheel      256 Dec 19 11:58 ..
+-rw-r--r--  1 runner  wheel    37286 Dec 19 11:58 build.log
+-rw-r--r--  1 runner  wheel  2480004 Dec 19 11:58 JiboStatusBar-1.0.51-test-roothide.deb
+-rw-r--r--  1 runner  wheel  2479896 Dec 19 11:58 JiboStatusBar-1.0.51-test-rootless.deb
+-rw-r--r--  1 runner  wheel        0 Dec 19 11:58 MANIFEST.txt
+-rw-r--r--  1 runner  wheel      210 Dec 19 11:58 SHA256SUMS
