@@ -1,0 +1,124 @@
+name: Build 季伯状态栏 1.0.52 (rootless + roothide)
+
+# 用户指定命令：
+#   无根：make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0
+#   隐根：make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0
+#
+# 基线 = 1.0.51（fix/duo-pct-1051），本次只做两件事：
+#   ① 修复图标动画"点了没反应"
+#   ② 修复个别 App 里出现两份 Duo 的重影
+# 1.0.50 的点击动画/充电扫光补丁一直被卡着没并进来（编译不过）；本次修好并纳入。
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fix/duo-anim-ghost-1052']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 应用 1.0.49 + 1.0.51 补丁链，再叠加 1.0.52
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
+          python3 /tmp/patch_1049.py .
+          python3 .github/duo1049/fix2.py .
+          python3 -c "import base64;open('/tmp/mini51.py','wb').write(base64.b64decode(open('.github/duo1051/mini51.b64','rb').read()))"
+          python3 /tmp/mini51.py .
+          echo "--- 1.0.51 baseline ---"; grep -n '^Version:' control
+
+          cat .github/duo1052/fx52_00 .github/duo1052/fx52_01 \
+              .github/duo1052/fx52_02 .github/duo1052/fx52_03 \
+            | tr -d '\n' | python3 -c 'import sys,base64,lzma,hashlib; raw=base64.b64decode(sys.stdin.buffer.read()); pat=lzma.decompress(raw); h=hashlib.sha256(pat).hexdigest(); print("patch bytes",len(pat),"sha256",h); assert len(pat)==40444, "patch length mismatch"; assert h=="ec7d6eea4e5b52e5a56586ce2bfa56953a24590879ef06cb836e01b8fef33d55", "patch hash mismatch"; open("/tmp/fix52.patch","wb").write(pat)'
+          git apply --verbose /tmp/fix52.patch
+          python3 .github/duo1052/bump52.py .
+          echo "--- 1.0.52 后版本 ---"; grep -n '^Version:' control
+
+          echo "=== 修复点自检（每项应为 1 或以上） ==="
+          echo "duo dup dist:        $(grep -c 'duo dup dist' src/JBDuoBarView.m)"
+          echo "pulse layer:         $(grep -c '_pulseLayer' src/JBDuoBarView.m)"
+          echo "playSoftGlow:        $(grep -c 'playSoftGlow' src/JBDuoBarView.m)"
+          echo "advanceSweep:        $(grep -c 'advanceSweep' src/JBDuoBarView.m)"
+          echo "chargeSweep prefs:   $(grep -c 'pf.chargeSweep=1' src/JBTweak.m)"
+          echo "JBDuoChargeSweep:    $(grep -c 'JBDuoChargeSweep' src/JBDuoDraw.c || true)"
+          echo "dedupeFind:          $(grep -c 'dedupeFind' src/JBDuoBarView.m)"
+
+      - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
+        run: |
+          set -e
+          for prefix in /opt/homebrew /usr/local; do
+            if [ -d "$prefix/var/homebrew/locks" ]; then rm -rf "$prefix/var/homebrew/locks"; fi
+          done
+          if command -v ldid >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
+            echo "ldid/dpkg-deb already present, skip brew install"
+          else
+            ok=0
+            for attempt in 1 2 3; do
+              echo "== brew install --force-bottle ldid dpkg (attempt $attempt) =="
+              if brew install --force-bottle ldid dpkg; then ok=1; break; fi
+              sleep 10
+            done
+            [ "$ok" = "1" ] || { echo "brew install failed after 3 attempts"; exit 1; }
+          fi
+          ldid 2>&1 | head -2 || true
+          dpkg-deb --version | head -1
+
+      - name: 编译 rootless + roothide 双引擎包
+        timeout-minutes: 15
+        run: |
+          set +e
+          python3 -u tools/build_fat.py > /tmp/build.log 2>&1
+          rc=$?
+          echo "rc=$rc"
+          tail -140 /tmp/build.log
+          exit $rc
+
+      - name: 把日志与产物提交到交付分支（无需认证即可下载）
+        if: always()
+        run: |
+          set -e
+          git config user.email "build@local"
+          git config user.name "CI"
+          BR="delivery-1052-${GITHUB_RUN_ID}"
+          mkdir -p /tmp/keep
+          cp /tmp/build.log /tmp/keep/ 2>/dev/null || echo "(no build.log)" > /tmp/keep/build.log
+          cp packages/*.deb /tmp/keep/ 2>/dev/null || true
+          (cd /tmp/keep && shasum -a 256 *.deb > SHA256SUMS 2>/dev/null || true; ls -la > MANIFEST.txt)
+          git checkout --orphan "$BR"
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          rm -rf ./* 2>/dev/null || true
+          cp -r /tmp/keep/. . 2>/dev/null || true
+          git add -A
+          git add -f ./*.deb 2>/dev/null || true
+          git commit -m "delivery run ${GITHUB_RUN_ID}" || true
+          git push -u origin "$BR"
+          echo "--- 交付分支内容 ---"
+          git ls-tree -r --name-only "$BR"
+
+      - name: 校验产物
+        if: success()
+        run: |
+          set -e
+          ls -l packages/*.deb
+          for d in packages/*.deb; do
+            echo "----- $d"
+            dpkg-deb -f "$d" Package Version Architecture
+            rm -rf /tmp/chk && mkdir -p /tmp/chk
+            dpkg-deb -x "$d" /tmp/chk
+            find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
+            echo "-- 运行期串 --"
+            find /tmp/chk -name '*.dylib' -exec sh -c 'strings -a "$1" | grep -E "ver=1.0.52|duo dup dist|duo pulse alpha" | sort -u' _ {} \;
+            shasum -a 256 "$d"
+          done
