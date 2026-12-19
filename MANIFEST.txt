@@ -1,0 +1,5 @@
+total 16
+drwxr-xr-x  4 runner  wheel   128 Dec 19 10:48 .
+drwxrwxrwt  9 root    wheel   288 Dec 19 10:48 ..
+-rw-r--r--  1 runner  wheel  6257 Dec 19 10:48 build.log
+-rw-r--r--  1 runner  wheel     0 Dec 19 10:48 MANIFEST.txt
