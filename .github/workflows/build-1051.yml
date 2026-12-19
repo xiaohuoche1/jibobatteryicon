@@ -4,24 +4,18 @@ name: Build 季伯状态栏 1.0.51 (rootless + roothide)
 #   无根：make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0
 #   隐根：make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0
 #
-# 源码基线 fix/duo-pct-1051 = 1.0.48 原版 + 1.0.49 补丁链（p_base.py + fix2.py）+ 1.0.50/1.0.51 变更（r4 分片）。
-# 1.0.51 修「电池百分比有时候不显示、有时候显示」：
-#   ① chargePercent 在插拔 / 充电切换 / 满电跳变瞬间可能返回 NaN 或越界，旧逻辑送进几何计算
-#      → g.valid=0 → 走 hold 分支整段跳过更新；之后系统不再回调 layout/charge，数字图层就一直是空的；
-#   ② 我们自己的百分比图层 contents==NULL 被 hidden，而系统原生 percentageLabel 在 Apply 开头已统一隐藏
-#      → 两条路径同时没数，状态栏上一个百分比都没有；
-#   ③ JBRestore / 容器重建后迟迟没有一次成功的 Apply → 容器在、内容空。
-#   修法：last-good 电量回填 + 原生 label 兜底 + 1s 自愈链（只在两边都没百分比时才补 Apply）
-#         + Duo 采集不写无效电量（旧码写 -1 会被 clamp 成 0%，环和数字都变 0）。
-# 顺带修 1.0.50 的编译错误：经典路径引用了只在现代路径定义的 glass → 改用 ringW。
+# 源码基线 fix/duo-pct-1051 = 1.0.48 原版 + 1.0.49 补丁链 + 1.0.50/1.0.51 变更（r4 分片）。
+# 失败也把 build.log / deb 提交到 delivery-1051-<run_id> 分支，便于直接下载取现场。
 on:
   workflow_dispatch:
   push:
     branches: ['fix/duo-pct-1051']
 
+permissions:
+  contents: write
+
 jobs:
   build:
-    # Intel 已无 Homebrew bottle（ldid/dpkg 会退回源码编译并超时），统一走 macos-15(arm64)。
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -46,18 +40,7 @@ jobs:
           patch -p1 --batch < /tmp/p1050-51.diff
           cat .github/duo1051/bump.01.txt | tr -d '\n' | base64 -d | gunzip > /tmp/bump51.py
           python3 /tmp/bump51.py .
-          echo "--- 版本串 ---"
           grep -n '^Version:' control
-          python3 -c "import plistlib;d=plistlib.load(open('layout/Library/PreferenceBundles/JiboBatteryIcon.bundle/Root.plist','rb'));print('hub label:',d['items'][0]['label'])"
-          echo "--- 1.0.51 落点自检（该项应非 0） ---"
-          for k in JBDigitSelfHeal JBLastLevelKey s_lastGoodPct pctheal; do
-            printf '%-20s %s %s %s\n' "$k" "$(grep -c "$k" src/JBTweak.m || true)" \
-              "$(grep -c "$k" src/JBDuoBarView.m || true)" "$(grep -c "$k" src/JBDuoDraw.c || true)"
-          done
-          echo "--- 1.0.50 扫光落点（应 >= 3） ---"
-          grep -c JBDuoChargeSweep src/JBDuoDraw.c || true
-          echo "--- sweep 宽度必须是 ringW ---"
-          grep -n 'JBDuoChargeSweep(c, DUO_CX, DUO_CY, DUO_RING_R' src/JBDuoDraw.c || true
 
       - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
         env:
@@ -76,7 +59,6 @@ jobs:
             for attempt in 1 2 3; do
               echo "== brew install --force-bottle ldid dpkg (attempt $attempt) =="
               if brew install --force-bottle ldid dpkg; then ok=1; break; fi
-              echo "attempt $attempt failed, retry after 10s"
               sleep 10
             done
             [ "$ok" = "1" ] || { echo "brew install failed after 3 attempts"; exit 1; }
@@ -85,46 +67,35 @@ jobs:
           dpkg-deb --version | head -1
 
       - name: 编译 rootless + roothide 双引擎包
+        id: build
         timeout-minutes: 15
         run: |
-          set -o pipefail
-          python3 -u tools/build_fat.py 2>&1 | tee /tmp/build.log
+          set +e
+          python3 -u tools/build_fat.py > /tmp/build.log 2>&1
+          rc=$?
+          echo "rc=$rc"
+          echo "---- build.log (last 120 lines) ----"
+          tail -120 /tmp/build.log
+          exit $rc
 
-      - name: 始终回传编译日志
+      - name: 把日志与产物提交到交付分支（无需认证即可下载）
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-1051
-          path: /tmp/build.log
-          retention-days: 7
-
-      - name: 校验产物（版本 / 架构 / 版本标签 / 百分比修复落点）
         run: |
           set -e
-          echo "== workspace =="; ls -la
-          echo "== packages dir =="; ls -la packages || true
-          ls -l packages/*.deb
-          for d in packages/*.deb; do
-            echo "----- $d"
-            dpkg-deb -f "$d" Package Version Architecture
-            rm -rf /tmp/chk && mkdir -p /tmp/chk
-            dpkg-deb -x "$d" /tmp/chk
-            echo "--- dylib 架构 ---"
-            find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
-            echo "--- 设置页版本标签 ---"
-            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u
-            echo "--- 安装路径前缀 ---"
-            find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
-          done
-          echo "--- sha256 ---"
-          shasum -a 256 packages/*.deb
-
-      - name: 上传 deb 产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: jibobatteryicon-debs-1051
-          path: packages/*.deb
-          retention-days: 14
+          git config user.email "build@local"
+          git config user.name "CI"
+          BR="delivery-1051-${GITHUB_RUN_ID}"
+          mkdir -p /tmp/keep
+          cp /tmp/build.log /tmp/keep/ 2>/dev/null || echo "(no build.log)" > /tmp/keep/build.log
+          cp packages/*.deb /tmp/keep/ 2>/dev/null || true
+          (cd /tmp/keep && ls -la > MANIFEST.txt)
+          git checkout --orphan "$BR"
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          rm -rf * 2>/dev/null || true
+          cp -r /tmp/keep/. . 2>/dev/null || true
+          git add -A
+          git commit -m "delivery run ${GITHUB_RUN_ID}" || true
+          git push -u origin "$BR"
 
   render:
     runs-on: macos-15
@@ -152,11 +123,3 @@ jobs:
           mkdir -p /tmp/duorender
           /tmp/render_duo /tmp/duorender
           echo "png count: $(ls /tmp/duorender/*.png | wc -l | tr -d ' ')"
-          ls -l /tmp/duorender | head -8
-
-      - name: 上传渲染自检图
-        uses: actions/upload-artifact@v4
-        with:
-          name: render-selfcheck-1051
-          path: /tmp/duorender/*.png
-          retention-days: 14
