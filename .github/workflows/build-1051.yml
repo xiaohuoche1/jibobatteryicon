@@ -1,0 +1,121 @@
+name: Build 季伯状态栏 1.0.51 (rootless + roothide)
+
+# 按操作者指定命令出包：
+#   无根：make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0
+#   隐根：make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0
+#
+# 基线 = 已验证可编译的 1.0.49；本次只加「电池百分比有时候不显示」的修复（1.0.51）。
+# 三处真因（都在 JBTweak.m）：
+#   ① chargePercent 在插拔 / 充电切换 / 满电跳变瞬间可能返回 NaN 或越界 → 几何判无效
+#      → 走 hold 分支整段跳过更新；之后系统不再回调 layout/charge，数字图层一直空着；
+#   ② 自己的百分比图层 contents==NULL 时 hidden，而原生 percentageLabel 已统一隐藏
+#      → 两条路径同时没数；
+#   ③ JBRestore / 容器重建后没有一次成功 Apply → 容器在、内容空。
+# 修法：last-good 电量回填 + 原生 label 兜底 + 1s 自愈链 + Duo 采集不写无效电量。
+# 注意：1) macOS 的 BSD base64 不接受位置参数，解码统一用 python3；
+#      2) .gitignore 里有 *.deb / packages/，交付分支必须 git add -f。
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fix/duo-pct-1051']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 应用 1.0.49 补丁链 + 1.0.51 百分比修复
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
+          python3 /tmp/patch_1049.py .
+          python3 .github/duo1049/fix2.py .
+          echo "--- 1.0.49 后版本 ---"; grep -n '^Version:' control
+
+          python3 -c "import base64;open('/tmp/mini51.py','wb').write(base64.b64decode(open('.github/duo1051/mini51.b64','rb').read()))"
+          python3 /tmp/mini51.py .
+          echo "--- 1.0.51 后版本 ---"; grep -n '^Version:' control
+          python3 -c "import plistlib;d=plistlib.load(open('layout/Library/PreferenceBundles/JiboBatteryIcon.bundle/Root.plist','rb'));print('hub:',d['items'][0]['label'])"
+          echo "--- 修复点自检（每项应非 0） ---"
+          grep -c 'JBDigitSelfHeal' src/JBTweak.m || true
+          grep -c 'JBLastLevelKey' src/JBTweak.m || true
+          grep -c 'JBTickAdapter' src/JBTweak.m || true
+
+      - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
+        run: |
+          set -e
+          for prefix in /opt/homebrew /usr/local; do
+            if [ -d "$prefix/var/homebrew/locks" ]; then rm -rf "$prefix/var/homebrew/locks"; fi
+          done
+          if command -v ldid >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
+            echo "ldid/dpkg-deb already present, skip brew install"
+          else
+            ok=0
+            for attempt in 1 2 3; do
+              echo "== brew install --force-bottle ldid dpkg (attempt $attempt) =="
+              if brew install --force-bottle ldid dpkg; then ok=1; break; fi
+              sleep 10
+            done
+            [ "$ok" = "1" ] || { echo "brew install failed after 3 attempts"; exit 1; }
+          fi
+          ldid 2>&1 | head -2 || true
+          dpkg-deb --version | head -1
+
+      - name: 编译 rootless + roothide 双引擎包
+        timeout-minutes: 15
+        run: |
+          set +e
+          python3 -u tools/build_fat.py > /tmp/build.log 2>&1
+          rc=$?
+          echo "rc=$rc"
+          tail -120 /tmp/build.log
+          exit $rc
+
+      - name: 把日志与产物提交到交付分支（无需认证即可下载）
+        if: always()
+        run: |
+          set -e
+          git config user.email "build@local"
+          git config user.name "CI"
+          BR="delivery-1051-${GITHUB_RUN_ID}"
+          mkdir -p /tmp/keep
+          cp /tmp/build.log /tmp/keep/ 2>/dev/null || echo "(no build.log)" > /tmp/keep/build.log
+          cp packages/*.deb /tmp/keep/ 2>/dev/null || true
+          (cd /tmp/keep && shasum -a 256 *.deb > SHA256SUMS 2>/dev/null || true; ls -la > MANIFEST.txt)
+          git checkout --orphan "$BR"
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          rm -rf ./* 2>/dev/null || true
+          cp -r /tmp/keep/. . 2>/dev/null || true
+          git add -A
+          git add -f ./*.deb 2>/dev/null || true
+          git commit -m "delivery run ${GITHUB_RUN_ID}" || true
+          git push -u origin "$BR"
+          echo "--- 交付分支内容 ---"
+          git ls-tree -r --name-only "$BR"
+
+      - name: 校验产物
+        if: success()
+        run: |
+          set -e
+          ls -l packages/*.deb
+          for d in packages/*.deb; do
+            echo "----- $d"
+            dpkg-deb -f "$d" Package Version Architecture
+            rm -rf /tmp/chk && mkdir -p /tmp/chk
+            dpkg-deb -x "$d" /tmp/chk
+            find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
+            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u || true
+            find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
+          done
+          shasum -a 256 packages/*.deb
