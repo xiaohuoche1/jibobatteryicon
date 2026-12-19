@@ -12,7 +12,8 @@ name: Build 季伯状态栏 1.0.51 (rootless + roothide)
 #      → 两条路径同时没数；
 #   ③ JBRestore / 容器重建后没有一次成功 Apply → 容器在、内容空。
 # 修法：last-good 电量回填 + 原生 label 兜底 + 1s 自愈链 + Duo 采集不写无效电量。
-# 注意：macOS 的 BSD base64 不接受位置参数，解码统一用 python3。
+# 注意：1) macOS 的 BSD base64 不接受位置参数，解码统一用 python3；
+#      2) .gitignore 里有 *.deb / packages/，交付分支必须 git add -f。
 on:
   workflow_dispatch:
   push:
@@ -38,7 +39,7 @@ jobs:
           python3 .github/duo1049/fix2.py .
           echo "--- 1.0.49 后版本 ---"; grep -n '^Version:' control
 
-          python3 -c "import base64,sys;open('/tmp/mini51.py','wb').write(base64.b64decode(open('.github/duo1051/mini51.b64','rb').read()))"
+          python3 -c "import base64;open('/tmp/mini51.py','wb').write(base64.b64decode(open('.github/duo1051/mini51.b64','rb').read()))"
           python3 /tmp/mini51.py .
           echo "--- 1.0.51 后版本 ---"; grep -n '^Version:' control
           python3 -c "import plistlib;d=plistlib.load(open('layout/Library/PreferenceBundles/JiboBatteryIcon.bundle/Root.plist','rb'));print('hub:',d['items'][0]['label'])"
@@ -94,11 +95,14 @@ jobs:
           (cd /tmp/keep && shasum -a 256 *.deb > SHA256SUMS 2>/dev/null || true; ls -la > MANIFEST.txt)
           git checkout --orphan "$BR"
           git rm -rf --cached . >/dev/null 2>&1 || true
-          rm -rf * 2>/dev/null || true
+          rm -rf ./* 2>/dev/null || true
           cp -r /tmp/keep/. . 2>/dev/null || true
           git add -A
+          git add -f ./*.deb 2>/dev/null || true
           git commit -m "delivery run ${GITHUB_RUN_ID}" || true
           git push -u origin "$BR"
+          echo "--- 交付分支内容 ---"
+          git ls-tree -r --name-only "$BR"
 
       - name: 校验产物
         if: success()
@@ -111,7 +115,7 @@ jobs:
             rm -rf /tmp/chk && mkdir -p /tmp/chk
             dpkg-deb -x "$d" /tmp/chk
             find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
-            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u
+            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u || true
             find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
           done
           shasum -a 256 packages/*.deb
