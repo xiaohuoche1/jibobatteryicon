@@ -1,0 +1,2 @@
+530c83836323484d1336b17f48a0d1e94e5d8413a82d44eb88e216963ccf0570  packages/JiboStatusBar-1.0.49-test-roothide.deb
+5953bb83a488e63f71bef8caff63bb41e194cd41f88c68d2fb5a18166207002a  packages/JiboStatusBar-1.0.49-test-rootless.deb
