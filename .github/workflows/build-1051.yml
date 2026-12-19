@@ -1,0 +1,152 @@
+name: Build 季伯状态栏 1.0.51 (rootless + roothide)
+
+# 按操作者指定命令出包：
+#   无根：make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0
+#   隐根：make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0
+#
+# 源码基线 = 1.0.48 原版 + 1.0.49 补丁链 + 1.0.50/1.0.51 变更（s5 分片）。
+# 1.0.51 修「电池百分比有时候不显示、有时候显示」：
+#   ① chargePercent 插拔/充电切换瞬间 NaN 或越界 → 几何判无效 → 整段跳过更新，数字图层留空；
+#   ② 自己的百分比图层 contents==NULL 被 hidden，原生 percentageLabel 又已统一隐藏 → 两边都没数；
+#   ③ JBRestore / 容器重建后没有一次成功 Apply → 容器在、内容空。
+#   修法：last-good 回填 + 原生 label 兜底 + 1s 自愈链 + Duo 采集不写无效电量。
+# 另修 1.0.50 的三个编译错误：glass 未定义（改 ringW）、advanceSweep 声明返回类型、
+# bars[i] 元素强类型化、sweep 方法声明从 JBDuoBarView 移到 JBDuoManager。
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fix/duo-pct-1051']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 应用 1.0.49 补丁链
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
+          python3 /tmp/patch_1049.py .
+          python3 .github/duo1049/fix2.py .
+          grep -n '^Version:' control
+
+      - name: 应用 1.0.50 + 1.0.51 变更
+        run: |
+          set -e
+          cat .github/duo1051/s5.01.txt .github/duo1051/s5.02.txt \
+              .github/duo1051/s5.03.txt .github/duo1051/s5.04.txt \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/p1050-51.diff
+          echo "diff bytes: $(wc -c < /tmp/p1050-51.diff)"
+          patch -p1 --batch < /tmp/p1050-51.diff
+          cat .github/duo1051/bump.01.txt | tr -d '\n' | base64 -d | gunzip > /tmp/bump51.py
+          python3 /tmp/bump51.py .
+          grep -n '^Version:' control
+          echo "--- 修复点自检 ---"
+          grep -n '(BOOL)advanceSweep;' src/JBDuoBarView.m
+          grep -n '((JBDuoBarView \*)bars\[i\])\.container' src/JBDuoBarView.m
+          grep -c 'JBDigitSelfHeal' src/JBTweak.m
+          grep -n 'JBDuoChargeSweep(c, DUO_CX, DUO_CY, DUO_RING_R, ringW' src/JBDuoDraw.c
+
+      - name: 安装打包依赖（ldid 签名 / dpkg-deb 打包）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
+        run: |
+          set -e
+          for prefix in /opt/homebrew /usr/local; do
+            if [ -d "$prefix/var/homebrew/locks" ]; then rm -rf "$prefix/var/homebrew/locks"; fi
+          done
+          if command -v ldid >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
+            echo "ldid/dpkg-deb already present, skip brew install"
+          else
+            ok=0
+            for attempt in 1 2 3; do
+              echo "== brew install --force-bottle ldid dpkg (attempt $attempt) =="
+              if brew install --force-bottle ldid dpkg; then ok=1; break; fi
+              sleep 10
+            done
+            [ "$ok" = "1" ] || { echo "brew install failed after 3 attempts"; exit 1; }
+          fi
+          ldid 2>&1 | head -2 || true
+          dpkg-deb --version | head -1
+
+      - name: 编译 rootless + roothide 双引擎包
+        timeout-minutes: 15
+        run: |
+          set +e
+          python3 -u tools/build_fat.py > /tmp/build.log 2>&1
+          rc=$?
+          echo "rc=$rc"
+          tail -120 /tmp/build.log
+          exit $rc
+
+      - name: 把日志与产物提交到交付分支（无需认证即可下载）
+        if: always()
+        run: |
+          set -e
+          git config user.email "build@local"
+          git config user.name "CI"
+          BR="delivery-1051-${GITHUB_RUN_ID}"
+          mkdir -p /tmp/keep
+          cp /tmp/build.log /tmp/keep/ 2>/dev/null || echo "(no build.log)" > /tmp/keep/build.log
+          cp packages/*.deb /tmp/keep/ 2>/dev/null || true
+          (cd /tmp/keep && shasum -a 256 *.deb > SHA256SUMS 2>/dev/null || true; ls -la > MANIFEST.txt)
+          git checkout --orphan "$BR"
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          rm -rf * 2>/dev/null || true
+          cp -r /tmp/keep/. . 2>/dev/null || true
+          git add -A
+          git commit -m "delivery run ${GITHUB_RUN_ID}" || true
+          git push -u origin "$BR"
+
+      - name: 校验产物
+        if: success()
+        run: |
+          set -e
+          ls -l packages/*.deb
+          for d in packages/*.deb; do
+            echo "----- $d"
+            dpkg-deb -f "$d" Package Version Architecture
+            rm -rf /tmp/chk && mkdir -p /tmp/chk
+            dpkg-deb -x "$d" /tmp/chk
+            find /tmp/chk -name '*.dylib' -exec lipo -info {} \;
+            find /tmp/chk -name '*.plist' -exec plutil -p {} \; | grep -o '季伯状态栏 [0-9.]*' | sort -u
+            find /tmp/chk -type d -name DynamicLibraries | sed 's#/tmp/chk##'
+          done
+          shasum -a 256 packages/*.deb
+
+  render:
+    runs-on: macos-15
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v4
+
+      - name: 应用全部补丁
+        run: |
+          set -e
+          cat .github/duo1049/patch.b64 .github/duo1049/patch.partb .github/duo1049/patch.partc \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/patch_1049.py
+          python3 /tmp/patch_1049.py .
+          python3 .github/duo1049/fix2.py .
+          cat .github/duo1051/s5.01.txt .github/duo1051/s5.02.txt \
+              .github/duo1051/s5.03.txt .github/duo1051/s5.04.txt \
+            | tr -d '\n' | base64 -d | gunzip > /tmp/p1050-51.diff
+          patch -p1 --batch < /tmp/p1050-51.diff
+
+      - name: Duo 三合一原生渲染自检（含充电扫光）
+        run: |
+          set -e
+          clang -O2 -Isrc tools/render_duo_native.c src/JBDuoDraw.c \
+            -framework CoreGraphics -framework CoreText -framework CoreFoundation \
+            -framework ImageIO -o /tmp/render_duo
+          mkdir -p /tmp/duorender
+          /tmp/render_duo /tmp/duorender
+          echo "png count: $(ls /tmp/duorender/*.png | wc -l | tr -d ' ')"
