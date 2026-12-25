@@ -2137,6 +2137,69 @@ static const JBPathStep JBBikeSteps[] = {
  {'Z',{0}},
 };
 
+/* ---- 1.0.52 圣诞系列（节日剪影，34×20 画布；单/多子路径，非零环绕留空） ---- */
+/* 圣诞树：三层锯齿塔形 + 树干 + 顶部四角星 */
+static const JBPathStep JBTreeSteps[] = {
+ {'M',{17.0,4.2}}, {'L',{12.4,9.4}}, {'L',{14.8,9.4}}, {'L',{10.6,13.0}},
+ {'L',{14.2,13.0}}, {'L',{8.8,16.6}}, {'L',{14.6,16.6}}, {'L',{14.6,19.2}},
+ {'L',{19.4,19.2}}, {'L',{19.4,16.6}}, {'L',{25.2,16.6}}, {'L',{19.8,13.0}},
+ {'L',{23.4,13.0}}, {'L',{19.2,9.4}}, {'L',{21.6,9.4}}, {'Z',{0}},
+ {'M',{17.0,0.9}}, {'L',{17.7,2.6}}, {'L',{17.0,4.3}}, {'L',{16.3,2.6}}, {'Z',{0}},
+};
+/* 圣诞帽：后垂帽身 + 翻边绒带 + 末端绒球 */
+static const JBPathStep JBHatSteps[] = {
+ {'M',{5.5,13.8}}, {'L',{8.8,5.2}},
+ {'C',{11.5,3.4,15.5,3.6,18.6,5.6}},
+ {'C',{21.4,7.4,23.2,8.8,25.0,9.6}},
+ {'L',{23.2,12.6}}, {'L',{18.5,13.8}}, {'Z',{0}},
+ {'M',{4.0,14.6}},
+ {'C',{4.0,13.8,4.8,13.4,5.6,13.4}}, {'L',{17.2,13.4}},
+ {'C',{18.0,13.4,18.5,14.0,18.5,14.8}}, {'L',{18.5,16.8}},
+ {'C',{18.5,17.6,17.8,18.0,17.0,18.0}}, {'L',{5.6,18.0}},
+ {'C',{4.6,18.0,4.0,17.4,4.0,16.6}}, {'Z',{0}},
+ {'M',{24.3,10.0}},
+ {'C',{24.3,9.0,25.1,8.2,26.2,8.2}}, {'C',{27.3,8.2,28.1,9.0,28.1,10.0}},
+ {'C',{28.1,11.0,27.3,11.8,26.2,11.8}}, {'C',{25.1,11.8,24.3,11.0,24.3,10.0}},
+ {'Z',{0}},
+};
+/* 铃铛：钟体 + 下锤 + 顶挂环 */
+static const JBPathStep JBBellSteps[] = {
+ {'M',{8.0,13.6}},
+ {'C',{8.0,7.2,11.6,4.2,17.0,4.2}},
+ {'C',{22.4,4.2,26.0,7.2,26.0,13.6}}, {'L',{23.6,13.6}},
+ {'C',{23.0,15.4,11.0,15.4,10.4,13.6}}, {'Z',{0}},
+ {'M',{15.3,16.8}},
+ {'C',{15.3,15.9,16.1,15.1,17.0,15.1}}, {'C',{17.9,15.1,18.7,15.9,18.7,16.8}},
+ {'C',{18.7,17.7,17.9,18.5,17.0,18.5}}, {'C',{16.1,18.5,15.3,17.7,15.3,16.8}},
+ {'Z',{0}},
+ {'M',{15.5,2.6}},
+ {'C',{15.5,1.7,16.2,1.1,17.0,1.1}}, {'C',{17.8,1.1,18.5,1.7,18.5,2.6}},
+ {'C',{18.5,3.5,17.8,4.1,17.0,4.1}}, {'C',{16.2,4.1,15.5,3.5,15.5,2.6}},
+ {'Z',{0}},
+};
+/* 礼物：盒身 + 盒盖 + 竖丝带 + 双环蝴蝶结 + 结扣 */
+static const JBPathStep JBGiftSteps[] = {
+ {'M',{4.6,7.2}}, {'L',{29.4,7.2}}, {'L',{29.4,10.6}}, {'L',{4.6,10.6}}, {'Z',{0}},
+ {'M',{6.2,10.6}}, {'L',{27.8,10.6}}, {'L',{27.8,18.0}}, {'L',{6.2,18.0}}, {'Z',{0}},
+ {'M',{15.4,7.2}}, {'L',{18.6,7.2}}, {'L',{18.6,18.0}}, {'L',{15.4,18.0}}, {'Z',{0}},
+ {'M',{11.7,6.0}},
+ {'C',{11.7,5.0,12.5,4.3,13.4,4.3}}, {'C',{14.3,4.3,15.1,5.0,15.1,6.0}},
+ {'C',{15.1,7.0,14.3,7.7,13.4,7.7}}, {'C',{12.5,7.7,11.7,7.0,11.7,6.0}}, {'Z',{0}},
+ {'M',{18.9,6.0}},
+ {'C',{18.9,5.0,19.7,4.3,20.6,4.3}}, {'C',{21.5,4.3,22.3,5.0,22.3,6.0}},
+ {'C',{22.3,7.0,21.5,7.7,20.6,7.7}}, {'C',{19.7,7.7,18.9,7.0,18.9,6.0}}, {'Z',{0}},
+ {'M',{15.9,6.2}},
+ {'C',{15.9,5.5,16.4,5.0,17.0,5.0}}, {'C',{17.6,5.0,18.1,5.5,18.1,6.2}},
+ {'C',{18.1,6.9,17.6,7.4,17.0,7.4}}, {'C',{16.4,7.4,15.9,6.9,15.9,6.2}}, {'Z',{0}},
+};
+/* 圣诞袜：袜口翻边 + 袜筒与脚掌 */
+static const JBPathStep JBSockSteps[] = {
+ {'M',{6.4,2.2}}, {'L',{16.6,2.2}}, {'L',{16.6,5.4}}, {'L',{6.4,5.4}}, {'Z',{0}},
+ {'M',{8.4,5.4}}, {'L',{14.6,5.4}}, {'L',{14.6,11.8}},
+ {'C',{14.6,13.8,21.6,13.6,24.6,15.4}},
+ {'C',{27.0,16.8,26.4,18.6,23.8,18.6}}, {'L',{8.6,18.6}}, {'Z',{0}},
+};
+
 const JBPathStep *JBIconShapeSteps(int shape, size_t *count) {
  if(shape==JB_SHAPE_PILL) {if(count) *count=sizeof(JBPillSteps)/sizeof(JBPillSteps[0]);return JBPillSteps;}
  if(shape==JB_SHAPE_SQUIRCLE) {if(count) *count=sizeof(JBSquircleSteps)/sizeof(JBSquircleSteps[0]);return JBSquircleSteps;}
@@ -2169,6 +2232,11 @@ const JBPathStep *JBIconShapeSteps(int shape, size_t *count) {
  if(shape==JB_SHAPE_NIU){if(count) *count=sizeof(JBNiuSteps)/sizeof(JBNiuSteps[0]);return JBNiuSteps;}
  if(shape==JB_SHAPE_ZEEHO){if(count) *count=sizeof(JBZeehoSteps)/sizeof(JBZeehoSteps[0]);return JBZeehoSteps;}
  if(shape==JB_SHAPE_BIKE){if(count) *count=sizeof(JBBikeSteps)/sizeof(JBBikeSteps[0]);return JBBikeSteps;}
+ if(shape==JB_SHAPE_XMAS_TREE){if(count) *count=sizeof(JBTreeSteps)/sizeof(JBTreeSteps[0]);return JBTreeSteps;}
+ if(shape==JB_SHAPE_XMAS_HAT){if(count) *count=sizeof(JBHatSteps)/sizeof(JBHatSteps[0]);return JBHatSteps;}
+ if(shape==JB_SHAPE_XMAS_BELL){if(count) *count=sizeof(JBBellSteps)/sizeof(JBBellSteps[0]);return JBBellSteps;}
+ if(shape==JB_SHAPE_XMAS_GIFT){if(count) *count=sizeof(JBGiftSteps)/sizeof(JBGiftSteps[0]);return JBGiftSteps;}
+ if(shape==JB_SHAPE_XMAS_SOCK){if(count) *count=sizeof(JBSockSteps)/sizeof(JBSockSteps[0]);return JBSockSteps;}
  if(count) *count=JBIconStepCount;
  return JBIconSteps;
 }
@@ -2351,6 +2419,7 @@ double JBIconTextCenterX(int shape) {
  if(shape==JB_SHAPE_NIU) return 16.80;
  if(shape==JB_SHAPE_ZEEHO) return 16.80;
  if(shape==JB_SHAPE_BIKE) return 16.80;
+ if(shape>=JB_SHAPE_XMAS_TREE&&shape<=JB_SHAPE_XMAS_SOCK) return 17.0;
  return 19.25;
 }
 double JBIconTextCenterY(int shape) {
@@ -2409,6 +2478,11 @@ static double JBIconShapeCenterY(int shape) {
  if(shape==JB_SHAPE_NIU) return 9.57;
  if(shape==JB_SHAPE_ZEEHO) return 9.77;
  if(shape==JB_SHAPE_BIKE) return 9.66;
+ if(shape==JB_SHAPE_XMAS_TREE) return 10.05;
+ if(shape==JB_SHAPE_XMAS_HAT) return 11.00;
+ if(shape==JB_SHAPE_XMAS_BELL) return 9.80;
+ if(shape==JB_SHAPE_XMAS_GIFT) return 11.15;
+ if(shape==JB_SHAPE_XMAS_SOCK) return 10.40;
  return 10.0;
 }
 JBIconGeometry JBIconCalculateShape(double w,double h,double level,int shape) {

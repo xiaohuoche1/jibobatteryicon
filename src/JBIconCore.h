@@ -54,9 +54,15 @@ double JBIconTextCenterY(int shape);
 #define JB_SHAPE_NIU 32
 #define JB_SHAPE_ZEEHO 33
 #define JB_SHAPE_BIKE 34
-#define JB_SHAPE_MAX JB_SHAPE_BIKE
-/* 形状卡分组数（每组五块）：几何 / 可爱 / 穿越火线 / 东风 / 战机 / 海军 / 外卖车 */
-#define JB_SHAPE_GROUPS 7
+/* 1.0.52 圣诞系列：节日剪影，仍为 34×20 画布 */
+#define JB_SHAPE_XMAS_TREE 35
+#define JB_SHAPE_XMAS_HAT 36
+#define JB_SHAPE_XMAS_BELL 37
+#define JB_SHAPE_XMAS_GIFT 38
+#define JB_SHAPE_XMAS_SOCK 39
+#define JB_SHAPE_MAX JB_SHAPE_XMAS_SOCK
+/* 形状卡分组数（每组五块）：几何 / 可爱 / 穿越火线 / 东风 / 战机 / 海军 / 外卖车 / 圣诞 */
+#define JB_SHAPE_GROUPS 8
 
 /* 1 = 枪械形状（字号、可用宽度、充电位置都要另算） */
 int JBIconShapeIsGun(int shape);

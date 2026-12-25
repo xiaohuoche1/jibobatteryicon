@@ -22,6 +22,8 @@
 #import <stdarg.h>
 #import <time.h>
 #import <string.h>
+#import <stdlib.h>
+#import <math.h>
 
 /* 运行时选择器（与 JBTweak.m 的 JBSel 同规范，本文件独立；类名/日志均用 C 串） */
 static SEL JBDSel(const char *name) {
@@ -147,6 +149,24 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
              v.window ? class_getName(v.window.class) : "(nil)");
 }
 
+/* 窗口级 tap 的转发代理。UIGestureRecognizer 会强引用 target，若直接把 bar 当
+ * target，窗口上的识别器会永久强持有 bar（状态栏实例被丢弃后既不释放也无法再匹配
+ * 容器）。这里用一个持 weak 引用的小代理，识别器只强持有代理。 */
+@interface JBDuoTapProxy : NSObject
+@property (nonatomic, weak) id bar;
+@end
+
+@implementation JBDuoTapProxy
+- (void)jbDuoTap:(id)sender {
+    (void)sender;
+    id bar = self.bar;
+    if (!bar) return;
+    SEL action = JBDSel("duoTapped");
+    if (![bar respondsToSelector:action]) return;
+    ((void (*)(id, SEL))objc_msgSend)(bar, action);
+}
+@end
+
 /* ------------------------------------------------------------------ */
 /* 可点击的 Duo 图像视图：touchesEnded 判定 tap 走 target-action；       */
 /* 1.0.45 起 JBDuoBarView 另挂 UITapGestureRecognizer 兜底，双路都进     */
@@ -159,6 +179,12 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 @end
 
 @implementation JBDuoTapImageView
+
+/* 44pt 圆环实际可点区域向外扩 8pt（60pt）：手指落在环边时尚应算点中 */
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (CGRectIsEmpty(self.bounds)) return NO;
+    return CGRectContainsPoint(CGRectInset(self.bounds, -8.0, -8.0), point);
+}
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
@@ -231,6 +257,19 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
      * 只做 transform.scale + opacity 动画（线宽随缩放轻微变化，配合淡出可接受），
      * 不做 CGPath 插值，规避不同 iOS 版本 path 动画的兼容风险。 */
     CAShapeLayer *_peekRingLayer;
+    CAShapeLayer *_tapRingLayer;        /* 轻点脉冲环（描边，模型 opacity 恒 0） */
+    CAShapeLayer *_glowLayer;           /* 1.0.52 柔光实心圆（与脉冲环分离，避免互相清动画） */
+    CALayer *_pulseLayer;               /* 1.0.52 缩放脉冲专用图层（复制 imageView 的位图） */
+    NSTimeInterval _pulseUntil;         /* 1.0.52 脉冲接管显示的截止时刻（0=未接管） */
+    __weak UITapGestureRecognizer *_windowTap; /* 窗口级 tap 兜底（系统手势会取消视图 touches） */
+    JBDuoTapProxy *_tapProxy;          /* 识别器 target，持 weak 引用避免强持有 bar */
+    BOOL _dupHidden;                   /* 同屏重复挂载抑制，防重影 */
+    NSTimeInterval _dupHiddenAt;       /* 1.0.52 压制起始时刻，用于恢复回滞 */
+    /* 1.0.50：充电扫光时间基准（相位由 tick 推进，不额外起 timer） */
+    NSTimeInterval _sweepAt;
+    double _sweepPhase;
+    /* 1.0.50：上一次 peek 的渐次散开/收拢用到的序号 */
+    NSUInteger _staggerSeq;
 }
 
 @property (nonatomic, strong) JBDuoTapImageView *imageView;
@@ -240,6 +279,8 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 @property (nonatomic, assign) JBDuoPrefs prefs;
 @property (nonatomic, assign) JBDuoState lastDrawn;
 @property (nonatomic, assign) BOOL enabled;
+/* 1.0.49：创建序号。重叠择一用它排序，避免 ARC 下把对象指针转整数。 */
+@property (nonatomic, assign) NSUInteger seq;
 /* 1.0.45：最近一次命中的系统 WiFi glyph（弱引用，仅诊断/下一轮快照兼容第三方图标） */
 @property (nonatomic, weak) UIView *wifiGlyphView;
 /* 1.0.46：系统 WiFi glyph 隐藏前的真实渲染快照（第三方图标插件兼容）。
@@ -255,8 +296,22 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 - (void)restoreGlyphs;
 - (void)teardown;
 - (NSArray *)filterTopLevelGlyphs:(NSArray *)glyphs;
+- (void)animateGlyphsIn:(NSArray *)glyphs stagger:(NSTimeInterval)stagger;
+- (void)animateGlyphsOut:(NSArray *)glyphs stagger:(NSTimeInterval)stagger;
+- (BOOL)advanceSweep;
 - (void)playPeekRingOpen;
 - (void)playPeekRingClose;
+- (void)playTapPulse;
+- (void)playTapRing;
+- (void)playSoftGlow;
+- (void)ensureWindowTapRecognizer;
+- (void)scheduleStepTimer:(SEL)action after:(NSTimeInterval)delay;
+- (CGRect)iconFrameInWindow;
+- (double)duoVisibilityScore;
+- (void)setDupHidden:(BOOL)hidden;
+- (BOOL)isDupHidden;
+- (NSTimeInterval)dupHiddenSince;
+- (void)collapsePeek;
 
 @end
 
@@ -264,6 +319,8 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
 
 - (instancetype)initWithContainer:(UIView *)container {
     if ((self = [super init])) {
+        static NSUInteger s_duoBarSeq = 0;
+        _seq = ++s_duoBarSeq;
         _container = container;
         _unionFrame = CGRectNull;
         _prefs = JBDuoDefaultPrefs();
@@ -297,12 +354,27 @@ static void JBDuoLogViewChain(UIView *v, const char *tag) {
     tap.delaysTouchesEnded = NO;
     [view addGestureRecognizer:tap];
     self.imageView = view;
+    /* SpringBoard 状态栏自带「点状态栏回到顶部」等识别器，识别成功时会给我们的视图
+     * 发 touchesCancelled，视图内 touchesEnded 永远不回调 —— 这是「点圆环没反应」
+     * 的主因。窗口级识别器与系统识别器可同时识别，并按几何位置过滤到圆环范围内。 */
+    [self ensureWindowTapRecognizer];
 }
 
 /* 1.0.45：允许圆环 tap 与状态栏系统手势（下拉控制中心/通知）同时识别，
  * 且不阻止其他手势；只有点在 44pt 圆环上才会进入本 gesture。 */
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     return YES;
+}
+
+/* 窗口级识别器覆盖整个状态栏窗口，必须按位置过滤到圆环上 */
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    UITapGestureRecognizer *win = self->_windowTap;
+    if (!win || gestureRecognizer != win) return YES;
+    if (!self.enabled || self->_dupHidden) return NO;
+    if (!self.imageView || self.imageView.hidden) return NO;
+    CGPoint pt = [touch locationInView:self.imageView];
+    return CGRectContainsPoint(CGRectInset(self.imageView.bounds, -10.0, -10.0), pt);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -590,18 +662,27 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CALayer *layer = self.imageView.layer;
     [layer removeAnimationForKey:@"jbPeekInFade"];
     [layer removeAnimationForKey:@"jbPeekInScale"];
+    /* 1.0.53：退场始终只动画原始 Duo 位图；tap feedback 不再复制一份 imageView 到独立层，
+     * 避免图层 alpha/缩放不同步造成半透明重影。 */
+    self.imageView.alpha = 1.0;
+    /* 1.0.54：目标录屏量测（RPReplay_Final1797641389）第 283→295 帧：
+     * 圆环从直径约 60px 外扩到约 133px（≈2.2 倍）后消失，而不是缩到 0.72。
+     * 所以退场改为"外扩 + 快速淡出"，与扩散环同向，读者读到的是"环被吹开"。 */
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @1;
     fade.toValue = @0;
-    fade.duration = 0.20;
-    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    /* 位图放大超过 ~1.3 倍会糊成毛边，所以位图只做小幅外扩并快速淡出（0.16s），
+     * 真正的"吹开"视觉由下面 playPeekRingOpen 的矢量 CAShapeLayer 环承担：
+     * 目标是掉色透明的边缘清晰的绿环，不是放大后的模糊位图。 */
+    fade.duration = 0.16;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     fade.fillMode = kCAFillModeForwards;
     fade.removedOnCompletion = NO;
     CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     scale.fromValue = @1;
-    scale.toValue = @0.72;
-    scale.duration = 0.20;
-    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    scale.toValue = @1.26;
+    scale.duration = 0.16;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     scale.fillMode = kCAFillModeForwards;
     scale.removedOnCompletion = NO;
     [layer addAnimation:fade forKey:@"jbPeekOutFade"];
@@ -614,6 +695,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)playPeekInAnimation {
     if (!self.imageView) return;
     CALayer *layer = self.imageView.layer;
+    /* 1.0.52：Duo 要回来了，恢复被脉冲接管的可见性并解除接管 */
+    self->_pulseUntil = 0.0;
+    self.imageView.alpha = 1.0;
     [layer removeAllAnimations];
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @0;
@@ -704,14 +788,16 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     scale.fromValue = @(r0 / r1);
     scale.toValue = @1.0;
-    scale.duration = 0.34;
+    /* 1.0.54：目标录屏里扩散环 12 帧（约 0.20s）就冲到最大再淡出，
+     * 原来 0.34s 偏慢，会让"环把图标吹开"的因果感变弱。 */
+    scale.duration = 0.22;
     scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     scale.fillMode = kCAFillModeBackwards;
     scale.removedOnCompletion = YES;
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @0.85;
     fade.toValue = @0.0;
-    fade.duration = 0.34;
+    fade.duration = 0.24;
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     fade.fillMode = kCAFillModeBackwards;
     fade.removedOnCompletion = YES;
@@ -754,6 +840,223 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [ring addAnimation:fade forKey:@"jbPeekRingFade"];
 }
 
+/* ------------------------------------------------------------------ */
+/* 1.0.49 点击反馈：脉冲缩放 + 扩散环 + 触感（与 peek 解耦，必现）        */
+/* ------------------------------------------------------------------ */
+
+/* 窗口级 tap：系统识别器会取消视图 touches，只有窗口层的识别器能在
+ * 「点状态栏回到顶部」同时识别时仍然回调；覆盖整个窗口，因此按几何位置过滤。 */
+- (void)ensureWindowTapRecognizer {
+    UIView *container = self.container;
+    UIWindow *win = container ? container.window : nil;
+    if (!win) return;
+    if (self->_windowTap && self->_windowTap.view == win) return;
+    if (self->_windowTap) {
+        UIView *old = self->_windowTap.view;
+        if (old) [old removeGestureRecognizer:self->_windowTap];
+        self->_windowTap = nil;
+    }
+    if (!self->_tapProxy) {
+        JBDuoTapProxy *proxy = [[JBDuoTapProxy alloc] init];
+        proxy.bar = self;
+        self->_tapProxy = proxy;
+    }
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+                                   initWithTarget:self->_tapProxy
+                                           action:JBDSel("jbDuoTap:")];
+    tap.delegate = self;
+    tap.cancelsTouchesInView = NO;
+    tap.delaysTouchesBegan = NO;
+    tap.delaysTouchesEnded = NO;
+    [win addGestureRecognizer:tap];
+    self->_windowTap = tap;
+    JBDuoLog("duo window tap installed on %s", class_getName(win.class));
+}
+
+/* 1.0.50：录屏里的柔光圆——点击瞬间从环所在位置扩散出一个半透明青色实心圆
+ * （不是描边环），约 1.6× 环直径、0.28s 淡出，把「Duo 消失 → 原生出现」这段
+ * 视觉空档填成一次"光晕炸开"。用 CAShapeLayer 实心圆 + 缩放+淡出，不碰视图树。 */
+- (void)playSoftGlow {
+    UIView *container = self.container;
+    if (!container || !self.imageView) return;
+    CGFloat r0 = [self peekRingR0];
+    if (!(r0 > 0.0) || !isfinite((double)r0)) return;
+    CGFloat r1 = r0 * 1.6;
+    /* 1.0.52：柔光是实心圆、脉冲环是描边环，图层必须分开。旧版共用 _tapRingLayer，
+     * 先调 playTapPulse 再调 playSoftGlow 会把描边环改成实心填充，视觉上变成一团色块。 */
+    CAShapeLayer *glow = self->_glowLayer;
+    if (!glow) {
+        glow = [CAShapeLayer layer];
+        glow.strokeColor = NULL;
+        glow.zPosition = 997;
+        glow.hidden = YES;
+        self->_glowLayer = glow;
+    }
+    glow.lineWidth = 0.0;
+    glow.fillColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.72 alpha:1.0].CGColor;
+    if (glow.superlayer != container.layer) {
+        [glow removeFromSuperlayer];
+        [container.layer addSublayer:glow];
+    }
+    CGPoint c = [self peekRingCenter];
+    if (!isfinite((double)c.x) || !isfinite((double)c.y)) return;
+    [glow removeAllAnimations];
+    glow.transform = CATransform3DIdentity;
+    glow.opacity = 0.0;
+    glow.hidden = NO;
+    glow.frame = CGRectMake(c.x - r1, c.y - r1, r1 * 2.0, r1 * 2.0);
+    CGPathRef path = CGPathCreateWithEllipseInRect(
+        CGRectMake(0.0, 0.0, r1 * 2.0, r1 * 2.0), NULL);
+    if (!path) { glow.hidden = YES; return; }
+    glow.path = path;
+    CGPathRelease(path);
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @(r0 / r1 * 0.82);
+    scale.toValue = @1.0;
+    scale.duration = 0.28;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    scale.fillMode = kCAFillModeBackwards;
+    scale.removedOnCompletion = YES;
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0.34;
+    fade.toValue = @0.0;
+    fade.duration = 0.28;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    fade.fillMode = kCAFillModeBackwards;
+    fade.removedOnCompletion = YES;
+    [glow addAnimation:scale forKey:@"jbGlowScale"];
+    [glow addAnimation:fade forKey:@"jbGlowFade"];
+}
+
+/* 轻点反馈：0.30s 缩放脉冲（1 → 0.86 → 1.06 → 1）+ 绿色扩散环 + 轻触感。
+ * 只动 layer presentation，不改 model，动画结束自动回原状（无需 completion block）。 */
+/* 轻点反馈（1.0.52 重做）：在 container 上叠一个独立的脉冲图层做 1 → 0.86 → 1.06 → 1
+ * 的 0.30s 缩放，内容复制当前 Duo 位图。
+ * 为什么不再直接缩放 imageView.layer：duoTapped 紧接着会启动 peek 的
+ * jbPeekOutFade / jbPeekOutScale（同样作用于 transform.scale 与 opacity），两条动画
+ * 打同一对 keyPath、且 peek 分支里有 removeAllAnimations，脉冲会被立刻抹掉 —— 这就是
+ * 真机上"点了完全没动画"的直接原因。改成独立图层后两条动画各走各的，互不打扰。
+ * 只动 presentation，模型 opacity 恒 0；动画结束图层自然不可见，无需 completion block。 */
+- (void)playTapPulse {
+    UIView *container = self.container;
+    if (!container || !self.imageView) return;
+    UIImage *img = self.imageView.image;
+    if (!img) return;
+    CGRect f = self.imageView.frame;
+    if (f.size.width <= 1.0 || f.size.height <= 1.0) return;
+    if (!isfinite((double)f.origin.x) || !isfinite((double)f.origin.y)) return;
+
+    CALayer *pulse = self->_pulseLayer;
+    if (!pulse) {
+        pulse = [CALayer layer];
+        pulse.zPosition = 1001;          /* 高于 Duo 位图(1000)，正上方叠一层 */
+        pulse.contentsScale = [UIScreen mainScreen].scale;
+        pulse.opacity = 0.0;
+        self->_pulseLayer = pulse;
+    }
+    if (!pulse.contentsScale || !isfinite((double)pulse.contentsScale))
+        pulse.contentsScale = 3.0;
+    pulse.contents = (__bridge id)img.CGImage;
+    pulse.contentsGravity = kCAGravityResizeAspect;
+    [pulse removeAllAnimations];
+    if (pulse.superlayer != container.layer) {
+        [pulse removeFromSuperlayer];
+        [container.layer addSublayer:pulse];
+    }
+    pulse.transform = CATransform3DIdentity;
+    pulse.frame = f;
+    pulse.hidden = NO;
+    pulse.opacity = 0.0;
+    /* 1.0.52：脉冲副本接管显示的这 0.30s 内，把原图 alpha 归零。
+     * 否则同一张 Duo 位图会以两个略不同的缩放同时在屏上画一遍——看起来正是
+     * 用户反馈的那种"重影"。alpha 在 peek 收回 / teardown / 重新启用时恢复。 */
+    self.imageView.alpha = 0.0;
+    self->_pulseUntil = [NSDate timeIntervalSinceReferenceDate] + 0.30;
+
+    CAKeyframeAnimation *scale = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    scale.values = @[@1.0, @0.86, @1.06, @1.0];
+    scale.keyTimes = @[@0.0, @0.32, @0.68, @1.0];
+    scale.duration = 0.30;
+    scale.timingFunctions = @[
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]
+    ];
+    scale.fillMode = kCAFillModeBoth;
+    scale.removedOnCompletion = YES;
+    /* 脉冲图层的透明度：前 55% 保持可见，后 45% 淡出，末段与 peek 的 Duo 淡出衔接 */
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    fade.values = @[@1.0, @1.0, @0.86, @0.0];
+    fade.keyTimes = @[@0.0, @0.34, @0.62, @1.0];
+    fade.duration = 0.30;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    fade.fillMode = kCAFillModeBoth;
+    fade.removedOnCompletion = YES;
+    [pulse addAnimation:scale forKey:@"jbPulseScale"];
+    [pulse addAnimation:fade forKey:@"jbPulseFade"];
+
+    [self playTapRing];
+    @try {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
+                                          initWithStyle:UIImpactFeedbackStyleLight];
+        [gen prepare];
+        [gen impactOccurred];
+    } @catch (__unused NSException *e) {
+        /* 无 Taptic 的机型不影响动画 */
+    }
+}
+
+/* 脉冲环：以图标中心为圆心，从环半径扩到 1.7 倍并淡出 0.30s */
+- (void)playTapRing {
+    UIView *container = self.container;
+    if (!container || !self.imageView) return;
+    CGFloat r0 = [self peekRingR0];
+    if (!(r0 > 0.0) || !isfinite((double)r0)) return;
+    CGFloat r1 = r0 * 1.7;
+    CAShapeLayer *ring = self->_tapRingLayer;
+    if (!ring) {
+        ring = [CAShapeLayer layer];
+        ring.fillColor = UIColor.clearColor.CGColor;
+        ring.strokeColor = [UIColor colorWithRed:0.20 green:0.78 blue:0.35 alpha:1.0].CGColor;
+        ring.lineWidth = 2.0;
+        ring.zPosition = 998;
+        ring.hidden = YES;
+        self->_tapRingLayer = ring;
+    }
+    if (ring.superlayer != container.layer) {
+        [ring removeFromSuperlayer];
+        [container.layer addSublayer:ring];
+    }
+    CGPoint c = [self peekRingCenter];
+    if (!isfinite((double)c.x) || !isfinite((double)c.y)) return;
+    [ring removeAllAnimations];
+    ring.transform = CATransform3DIdentity;
+    ring.opacity = 0.0;
+    ring.hidden = NO;
+    ring.frame = CGRectMake(c.x - r1, c.y - r1, r1 * 2.0, r1 * 2.0);
+    CGPathRef path = CGPathCreateWithEllipseInRect(
+        CGRectMake(0.0, 0.0, r1 * 2.0, r1 * 2.0), NULL);
+    if (!path) { ring.hidden = YES; return; }
+    ring.path = path;
+    CGPathRelease(path);
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @(r0 / r1);
+    scale.toValue = @1.0;
+    scale.duration = 0.30;
+    scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    scale.fillMode = kCAFillModeBackwards;
+    scale.removedOnCompletion = YES;
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0.55;
+    fade.toValue = @0.0;
+    fade.duration = 0.30;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    fade.fillMode = kCAFillModeBackwards;
+    fade.removedOnCompletion = YES;
+    [ring addAnimation:scale forKey:@"jbTapRingScale"];
+    [ring addAnimation:fade forKey:@"jbTapRingFade"];
+}
+
 /* 从 collectRestoredGlyphsIn 收集到的"所有命中 glyph（含电池填充/信号条等内部零件）"
  * 中过滤出【最外层 glyph】：若某 glyph 的祖先链上也有命中 glyph，则它是内部零件，
  * 跳过。只对最外层图标做整体动画，内部零件跟随父视图一起动，避免旧版"每个零件各自
@@ -777,6 +1080,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 /* 点击圆环：在「显示 Duo」与「临时恢复原生状态栏」之间切换；peek 中再点立即收回。 */
 - (void)duoTapped {
+    /* 重复挂载的 bar 位图已隐藏，不参与 peek，否则会单独露出另一路原生图标 */
+    if (self->_dupHidden) return;
     if (!self.enabled || !self.imageView) return;
     /* 1.0.45：touchesEnded 与 UITapGestureRecognizer 会对同一次物理点击各回调一次，
      * 必须在最前面防抖，否则第二次调用会因 _peekNative=YES 走 collapsePeek，表现为
@@ -787,6 +1092,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
     self->_lastTapAt = now;
+    /* 点击只触发触感；视觉反馈由单一 peek 扩散环 + Duo/原生 glyph 串行动画完成。
+     * 旧版同时复制位图脉冲、扩散 tap ring、叠加柔光与 peek ring；多套相近尺寸的图层
+     * 同帧叠放会产生重影，也与参考录屏不符。 */
+    @try {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
+                                          initWithStyle:UIImpactFeedbackStyleLight];
+        [gen prepare];
+        [gen impactOccurred];
+    } @catch (__unused NSException *e) {}
     /* 1.0.48 粉圆诊断：统计触摸链上的 UIControl 数量（排查系统状态栏控件点击高亮）。
      * 若日志为 0 但录屏仍有粉色扩散圆，基本可判定是 iOS 录屏"显示触摸操作"涟漪，
      * 而非本插件绘制或 App 层控件高亮。 */
@@ -818,17 +1132,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     self->_peekNative = YES;
     self->_peekAt = now;
-    /* 1.0.48 连贯动画：先让 Duo 收缩淡出（0.20s），同一时刻扩散环从环边扩散填补空档；
-     * 0.20s 后由 jbPeekOpenStep2 恢复原生 glyph 并整体缩放淡入，杜绝两套图标交叉叠加。
-     * 先取消可能残留的串行 timer（快速连点）。 */
+    /* 参考录屏：Duo 先收缩并由单一扩散环接过视觉焦点，随后原生 glyph 从左到右展开。
+     * 0.28s 的桥接间隔让 Duo 完成退场后再展示原生 glyph，避免不同图层同帧叠放。 */
     [self cancelPeekStepTimer];
     [self playPeekOutAnimation];
     [self playPeekRingOpen];
-    self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.20
-                                                            target:self
-                                                          selector:JBDSel("jbPeekOpenStep2")
-                                                          userInfo:nil
-                                                           repeats:NO];
+    /* 1.0.54：目标录屏中 Duo 外扩消散与 glyph 聚团几乎是无缝衔接（第 283 帧开始
+     * 外扩，第 296 帧环已散、glyph 聚团出现），桥接延时收到 0.22s，与退场同时结束。 */
+    [self scheduleStepTimer:JBDSel("jbPeekOpenStep2") after:0.22];
     JBDuoLog("tap peek open container=%s",
              self.container ? class_getName(self.container.class) : "(nil)");
 }
@@ -857,17 +1168,32 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self playPeekRingClose];
     if (glyphCount > 0) {
         self->_peekClosing = YES;
-        [self animateGlyphsOut:self->_peekGlyphs];
-        self->_peekStepTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
-                                                                target:self
-                                                              selector:JBDSel("jbPeekCloseStep2")
-                                                              userInfo:nil
-                                                               repeats:NO];
+        /* 目标录屏收拢时整排同时向内塌缩，没有逐个错峰，所以 stagger 置 0。 */
+        [self animateGlyphsOut:self->_peekGlyphs stagger:0.0];
+        /* 总时长 = 错峰基数 × (n-1) + 单项 0.30s，确保末个 glyph 收完再露出 Duo。 */
+        /* 目标录屏收回：整排 0.35s 收拢完成，再 0.30s 让 Duo 弹回 */
+        NSTimeInterval span = 0.35 + 0.10;
+        if (span < 0.45) span = 0.45;
+        if (span > 0.90) span = 0.90;
+        [self scheduleStepTimer:JBDSel("jbPeekCloseStep2") after:span];
     } else {
         /* 展开第二步尚未执行（极快连点）或未收集到 glyph：直接收尾 */
         [self jbPeekCloseStep2];
     }
     JBDuoLog("tap peek close glyphs=%lu", (unsigned long)glyphCount);
+}
+
+- (void)scheduleStepTimer:(SEL)action after:(NSTimeInterval)delay {
+    [self cancelPeekStepTimer];
+    if (!action || !(delay > 0.0) || !isfinite((double)delay)) return;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:delay
+                                            target:self
+                                          selector:action
+                                          userInfo:nil
+                                           repeats:NO];
+    if (!timer) return;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    self->_peekStepTimer = timer;
 }
 
 - (void)cancelPeekStepTimer {
@@ -908,9 +1234,26 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     /* 只对最外层图标做整体缩放淡入；内部零件（电池填充/信号条等）随父视图一起动，
      * 避免每个零件各自做动画导致旧版"散点乱飞"的碎裂感。restoreGlyphs 仍恢复全部。 */
     NSArray *top = [self filterTopLevelGlyphs:glyphs];
-    self->_peekGlyphs = [top mutableCopy];
+    /* 录屏顺序是「信号 → WiFi → 电池」，即从左到右；按屏幕 x 排序后错峰。
+     * 本文件禁 block 字面量（SpringBoard 侧 __NSConcreteStackBlock 在 chained fixup
+     * 里绑定 isa 序列容易出错，1.0.48 就踩过一次），这里用插入排序按屏幕 x 重排。 */
+    NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:top.count];
+    for (UIView *g in top) {
+        CGRect fg = [g convertRect:g.bounds toView:nil];
+        NSUInteger pos = ordered.count;
+        for (NSUInteger k = 0; k < ordered.count; k++) {
+            UIView *o = ordered[k];
+            CGRect fo = [o convertRect:o.bounds toView:nil];
+            if (fg.origin.x < fo.origin.x) { pos = k; break; }
+        }
+        [ordered insertObject:g atIndex:pos];
+    }
+    self->_peekGlyphs = [ordered mutableCopy];
     [self restoreGlyphs];
-    [self animateGlyphsIn:top];
+    /* 逐项错峰 0.055s：6 个图标时整排约 0.33s 展开完，与录屏一致 */
+    /* 1.0.54：目标是整团向外铺开（单一连续扩张），不是逐个错峰淡入，stagger 置 0。
+     * 展开时长由 animateGlyphsIn 内部的 0.62s 位移动画决定，与录屏约 0.9s 的铺开接近。 */
+    [self animateGlyphsIn:ordered stagger:0.0];
     JBDuoLog("tap peek open step2 glyphs=%lu top=%lu",
              (unsigned long)glyphs.count, (unsigned long)top.count);
 }
@@ -920,27 +1263,90 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
  * 布局未稳（信号变点阵/电池残弧），缩放则给"从环里展开"的连续动势。内部零件不单独
  * 动画（已在 jbPeekOpenStep2 过滤为顶层），随父视图整体运动，避免碎裂。 */
 - (void)animateGlyphsIn:(NSArray *)glyphs {
+    [self animateGlyphsIn:glyphs stagger:0.0];
+}
+
+/* 1.0.50：逐个错峰展开。录屏里原生图标不是同时出现，而是从信号到电池约 0.35s
+ * 依次淡入；错峰 + 每项 0.86→1.0 缩放，视觉上像圆环"裂开"成一排。 */
+- (void)animateGlyphsIn:(NSArray *)glyphs stagger:(NSTimeInterval)stagger {
+    if (glyphs.count == 0) return;
+    /* 1.0.54：按目标录屏量测改为"从环心向外炸开"。
+     * RPReplay_Final1797641389 第 296→364 帧：所有 glyph 先在环心附近聚成一团
+     * （亮区约 x72..131），随后横向铺开到 x16..195 的整排，用时约 0.9s。
+     * 也就是说原来"原地淡入 + 0.88→1.0 缩放"没有位移，读起来是硬切；
+     * 这里改成每项从"环心方向的偏移 + 0.28 倍大小"回到自身位置并放大到 1.0。
+     * 三个 transform 子键分开动画（translation.x / translation.y / scale）在 CA 里
+     * 是叠加合成关系，不需要把它们拼成一个 CATransform3D，model 值保持 identity。 */
+    CGPoint origin = [self peekRingCenter];
+    NSUInteger idx = 0;
     for (UIView *g in glyphs) {
+        NSTimeInterval delay = (stagger > 0.0) ? stagger * (NSTimeInterval)idx : 0.0;
+        idx++;
+        /* 越靠边的图标位移越大，整排摊开时才像从中心"爆"出来而不是整块平移 */
+        CGFloat dx = 0.0, dy = 0.0;
+        @try {
+            CGRect fg = [g convertRect:g.bounds toView:self.container];
+            dx = origin.x - CGRectGetMidX(fg);
+            dy = origin.y - CGRectGetMidY(fg);
+            /* 起点不必精确压在环心：压到环半径以内即可，否则中段的图标几乎不动、
+             * 两端的图标飞得太远，展开会显得不均。0.72 系数按录屏聚团宽度取。 */
+            dx *= 0.72;
+            dy *= 0.72;
+        } @catch (__unused NSException *e) {
+            dx = 0.0;
+            dy = 0.0;
+        }
         @try {
             CALayer *layer = g.layer;
             [layer removeAnimationForKey:@"jbPeekGlyphFade"];
             [layer removeAnimationForKey:@"jbPeekGlyphScale"];
+            [layer removeAnimationForKey:@"jbPeekGlyphTx"];
+            [layer removeAnimationForKey:@"jbPeekGlyphTy"];
+
             CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
             fade.fromValue = @0;
             fade.toValue = @1;
-            fade.duration = 0.24;
+            fade.duration = 0.22;
             fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-            fade.fillMode = kCAFillModeBackwards;
-            fade.removedOnCompletion = YES;
-            [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
             CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-            scale.fromValue = @0.88;
+            scale.fromValue = @0.28;
             scale.toValue = @1.0;
-            scale.duration = 0.28;
+            scale.duration = 0.85;
             scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-            scale.fillMode = kCAFillModeBackwards;
+            CABasicAnimation *tx = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+            tx.fromValue = @(dx);
+            tx.toValue = @0.0;
+            tx.duration = 0.85;
+            tx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            CABasicAnimation *ty = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+            ty.fromValue = @(dy);
+            ty.toValue = @0.0;
+            ty.duration = 0.85;
+            ty.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            if (delay > 0.0) {
+                CGFloat begin = CACurrentMediaTime() + delay;
+                fade.beginTime = begin;
+                scale.beginTime = begin;
+                tx.beginTime = begin;
+                ty.beginTime = begin;
+                fade.fillMode = kCAFillModeBoth;
+                scale.fillMode = kCAFillModeBoth;
+                tx.fillMode = kCAFillModeBoth;
+                ty.fillMode = kCAFillModeBoth;
+            } else {
+                fade.fillMode = kCAFillModeBackwards;
+                scale.fillMode = kCAFillModeBackwards;
+                tx.fillMode = kCAFillModeBackwards;
+                ty.fillMode = kCAFillModeBackwards;
+            }
+            fade.removedOnCompletion = YES;
             scale.removedOnCompletion = YES;
+            tx.removedOnCompletion = YES;
+            ty.removedOnCompletion = YES;
+            [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
             [layer addAnimation:scale forKey:@"jbPeekGlyphScale"];
+            [layer addAnimation:tx forKey:@"jbPeekGlyphTx"];
+            [layer addAnimation:ty forKey:@"jbPeekGlyphTy"];
         } @catch (__unused NSException *e) {
             /* 单个 glyph 动画失败不影响其余 */
         }
@@ -950,27 +1356,75 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /* 原生顶层 glyph 收拢：opacity 1→0（0.18s）+ scale 1→0.88（0.18s，EaseIn），
  * forwards 保持终态透明/缩小，直到 jbPeekCloseStep2 真正 hidden=YES 后再移除动画。 */
 - (void)animateGlyphsOut:(NSArray *)glyphs {
+    [self animateGlyphsOut:glyphs stagger:0.0];
+}
+
+/* 1.0.50：逐个错峰收拢（与展开同序，像"收线"），再让 Duo 弹性弹出。 */
+- (void)animateGlyphsOut:(NSArray *)glyphs stagger:(NSTimeInterval)stagger {
+    if (glyphs.count == 0) return;
+    /* 1.0.54：与展开对称——目标录屏第 546→618 帧是整排向环心收拢、同时缩小淡出，
+     * 再让 Duo 从收缩态弹回。原来是原地缩到 0.88，没有位移，收回看起来像"闪一下消失"。 */
+    CGPoint origin = [self peekRingCenter];
+    NSUInteger idx = 0;
     for (UIView *g in glyphs) {
+        NSTimeInterval delay = (stagger > 0.0) ? stagger * (NSTimeInterval)idx : 0.0;
+        idx++;
+        CGFloat dx = 0.0, dy = 0.0;
+        @try {
+            CGRect fg = [g convertRect:g.bounds toView:self.container];
+            dx = (origin.x - CGRectGetMidX(fg)) * 0.72;
+            dy = (origin.y - CGRectGetMidY(fg)) * 0.72;
+        } @catch (__unused NSException *e) {
+            dx = 0.0;
+            dy = 0.0;
+        }
         @try {
             CALayer *layer = g.layer;
             [layer removeAnimationForKey:@"jbPeekGlyphFade"];
             [layer removeAnimationForKey:@"jbPeekGlyphScale"];
+            [layer removeAnimationForKey:@"jbPeekGlyphTx"];
+            [layer removeAnimationForKey:@"jbPeekGlyphTy"];
+
             CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
             fade.fromValue = @1;
             fade.toValue = @0;
-            fade.duration = 0.18;
+            fade.duration = 0.20;
             fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
-            fade.fillMode = kCAFillModeForwards;
-            fade.removedOnCompletion = NO;
-            [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
             CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-            scale.fromValue = @1;
-            scale.toValue = @0.88;
-            scale.duration = 0.18;
+            scale.fromValue = @1.0;
+            scale.toValue = @0.30;
+            scale.duration = 0.35;
             scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+            CABasicAnimation *tx = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+            tx.fromValue = @0.0;
+            tx.toValue = @(dx);
+            tx.duration = 0.35;
+            tx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+            CABasicAnimation *ty = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+            ty.fromValue = @0.0;
+            ty.toValue = @(dy);
+            ty.duration = 0.35;
+            ty.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+
+            fade.fillMode = kCAFillModeForwards;
             scale.fillMode = kCAFillModeForwards;
+            tx.fillMode = kCAFillModeForwards;
+            ty.fillMode = kCAFillModeForwards;
+            fade.removedOnCompletion = NO;
             scale.removedOnCompletion = NO;
+            tx.removedOnCompletion = NO;
+            ty.removedOnCompletion = NO;
+            if (delay > 0.0) {
+                CGFloat begin = CACurrentMediaTime() + delay;
+                fade.beginTime = begin;
+                scale.beginTime = begin;
+                tx.beginTime = begin;
+                ty.beginTime = begin;
+            }
+            [layer addAnimation:fade forKey:@"jbPeekGlyphFade"];
             [layer addAnimation:scale forKey:@"jbPeekGlyphScale"];
+            [layer addAnimation:tx forKey:@"jbPeekGlyphTx"];
+            [layer addAnimation:ty forKey:@"jbPeekGlyphTy"];
         } @catch (__unused NSException *e) {
             /* ignore */
         }
@@ -999,9 +1453,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     self->_peekGlyphs = nil;
     [self layoutImage];
-    self.imageView.hidden = NO;
+    self.imageView.hidden = self->_dupHidden;
     [self refreshImage];
-    [self playPeekInAnimation];
+    if (!self->_dupHidden) [self playPeekInAnimation];
     JBDuoLog("tap peek close step2");
 }
 
@@ -1015,7 +1469,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (on) {
         self->_peekNative = NO;
         self->_peekAt = 0.0;
+        self->_dupHidden = NO;
         self.imageView.hidden = NO;
+        self.imageView.alpha = 1.0;   /* 1.0.52：脉冲可能把 alpha 置 0，重新启用必须复位 */
         [self attach];
     } else {
         [self teardown];
@@ -1043,6 +1499,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [self.imageView.layer removeAllAnimations];
         [self.imageView removeFromSuperview];
         self.imageView.hidden = YES;
+        self.imageView.alpha = 1.0;   /* 1.0.52：别把"脉冲期间 alpha=0"的状态留下 */
     }
     /* 1.0.48：移除扩散环并释放，避免容器重建/关闭后残留透明 layer 或泄漏 */
     if (_peekRingLayer) {
@@ -1055,6 +1512,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self->_lastWifiCaptureAt = 0.0;
     self->_lastFullAttachAt = 0.0;
     self.unionFrame = CGRectNull;
+    self->_dupHidden = NO;
+    /* 拆干净窗口级识别器与脉冲环，避免关闭 Duo 后残留只响应空白区域的识别器 */
+    if (self->_windowTap) {
+        UIView *tapView = self->_windowTap.view;
+        if (tapView) [tapView removeGestureRecognizer:self->_windowTap];
+        self->_windowTap = nil;
+    }
+    if (self->_tapRingLayer) {
+        [self->_tapRingLayer removeAllAnimations];
+        [self->_tapRingLayer removeFromSuperlayer];
+        self->_tapRingLayer = nil;
+    }
+    /* 1.0.52：脉冲图层与柔光图层同样要拆干净，否则关闭 Duo / 容器重建后
+     * container 上会残留一张半透明位图和一团色块。 */
+    if (self->_pulseLayer) {
+        [self->_pulseLayer removeAllAnimations];
+        [self->_pulseLayer removeFromSuperlayer];
+        self->_pulseLayer = nil;
+    }
+    if (self->_glowLayer) {
+        [self->_glowLayer removeAllAnimations];
+        [self->_glowLayer removeFromSuperlayer];
+        self->_glowLayer = nil;
+    }
 }
 
 - (void)attach {
@@ -1100,6 +1581,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     [container bringSubviewToFront:self.imageView];
     [self ensureTouchableChain];
+    [self ensureWindowTapRecognizer];
     self.unionFrame = CGRectNull;
     self->_glyphHitCount = 0;
     self->_glyphNames[0] = '\0';
@@ -1146,7 +1628,102 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self.imageView.frame = CGRectMake(centerX - diameter / 2.0,
                                        centerY - diameter / 2.0,
                                        diameter, diameter);
-    self.imageView.hidden = NO;
+    /* 同屏重复挂载的 bar 只隐藏位图，仍继续隐藏自己容器内的原生 glyph */
+    self.imageView.hidden = self->_dupHidden;
+    /* 1.0.52：脉冲副本只在点击那 0.30s 内存在；重定位时若已不在动画就立即收起，
+     * 避免状态栏旋转 / 换 App 后被系统布局带着停在旧坐标上（看起来又是一层重影）。 */
+    if (self->_pulseLayer) {
+        BOOL animating = (self->_pulseLayer.animationKeys.count > 0);
+        self->_pulseLayer.hidden = self->_dupHidden || !animating;
+        if (animating) self->_pulseLayer.frame = self.imageView.frame;
+        else { [self->_pulseLayer removeFromSuperlayer]; self->_pulseLayer = nil; }
+    }
+}
+
+/* 位图在【屏幕坐标】中的矩形：重复的 bar 可能位于不同 UIWindow，窗口坐标不同源 */
+- (CGRect)iconFrameInWindow {
+    if (!self.imageView || !self.imageView.superview) return CGRectNull;
+    UIWindow *win = self.imageView.window;
+    if (!win) return CGRectNull;
+    /* 已隐藏 / 已淡出的窗口（锁屏切回主屏的过渡期）不参与重叠判定，
+     * 否则会把正在显示的那一份误判成重复 */
+    if (win.hidden || win.alpha < 0.02) return CGRectNull;
+    CGRect inWin = [self.imageView convertRect:self.imageView.bounds toView:win];
+    return [win convertRect:inWin toWindow:nil];
+}
+
+/* 可见度 = 位图面积 × 祖先链 alpha 乘积：重影那一份通常是半透明过渡/快照状态栏 */
+- (double)duoVisibilityScore {
+    if (!self.imageView || !self.imageView.window) return 0.0;
+    double alpha = 1.0;
+    UIView *v = self.imageView;
+    for (int i = 0; v && i < 24; i++, v = v.superview) {
+        double a = (double)v.alpha;
+        if (!(a >= 0.0)) a = 0.0;
+        if (a > 1.0) a = 1.0;
+        alpha *= a;
+    }
+    CGRect f = [self iconFrameInWindow];
+    if (CGRectIsNull(f)) return 0.0;
+    double area = (double)f.size.width * (double)f.size.height;
+    if (!(area > 0.0) || !isfinite(area)) return 0.0;
+    return alpha * area;
+}
+
+- (BOOL)isDupHidden {
+    return self->_dupHidden;
+}
+
+- (NSTimeInterval)dupHiddenSince {
+    return self->_dupHiddenAt;
+}
+
+- (void)setDupHidden:(BOOL)hidden {
+    if (self->_dupHidden == hidden) return;
+    /* 正处于 peek（原生正在显示）时切换显示态，先收回，避免整块空白 */
+    if (hidden && (self->_peekNative || self->_peekClosing)) [self collapsePeek];
+    self->_dupHidden = hidden;
+    /* 1.0.52：记录压制起始时刻，恢复时用它做回滞判断 */
+    self->_dupHiddenAt = hidden ? [NSDate timeIntervalSinceReferenceDate] : 0.0;
+    if (self.imageView) self.imageView.hidden = hidden;
+    /* 脉冲图层跟随位图一起隐藏，否则被压制的实例还会在别人的位置上闪一下 */
+    if (self->_pulseLayer) self->_pulseLayer.hidden = hidden;
+    if (hidden) return;
+    if (self->_peekNative || self->_peekClosing) return;
+    /* 1.0.52：解除压制时同样要复位 alpha —— 被压制期间可能正好处在脉冲接管的
+     * 0.30s 里，那时 playPeekInAnimation 不会执行（dupHidden 分支跳过），
+     * alpha 就留在 0；一旦恢复显示就是"图标在但看不见"。 */
+    if (self.imageView && self.imageView.alpha < 1.0) {
+        self->_pulseUntil = 0.0;
+        self.imageView.alpha = 1.0;
+    }
+    [self layoutImage];
+    [self refreshImage];
+}
+
+/* 1.0.50：充电扫光推进。返回 YES 表示相位真的变了（需要重绘）。
+ * 只读 systemUptime，避免依赖 wall clock 被系统时间同步跳变打断。 */
+- (BOOL)advanceSweep {
+    JBDuoState st = JBDuoStateGet();
+    if (!st.charging) {
+        self->_sweepAt = 0.0;
+        if (self->_sweepPhase != 0.0) {
+            self->_sweepPhase = 0.0;
+            return YES;
+        }
+        return NO;
+    }
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    if (!(now > 0.0) || !isfinite((double)now)) return NO;
+    if (self->_sweepAt <= 0.0) self->_sweepAt = now;
+    double dt = now - self->_sweepAt;
+    self->_sweepAt = now;
+    if (!(dt >= 0.0) || dt > 2.0) dt = 0.0;   /* 长时间挂起后不跳一大步 */
+    double phase = self->_sweepPhase + dt / 1.6;   /* 1.6s 一圈 */
+    while (phase >= 1.0) phase -= 1.0;
+    if (fabs(phase - self->_sweepPhase) < 0.006) return NO;
+    self->_sweepPhase = phase;
+    return YES;
 }
 
 - (void)refreshImage {
@@ -1155,6 +1732,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self.lastDrawn = state;
     JBDuoPrefs prefs = self.prefs;
     prefs.expanded = 0;   /* 视图层不使用展开态（该字段仅命令行自检器使用） */
+    /* 1.0.50：充电扫光相位（0..1）。tick 每秒推进，绘制层只负责按相位落笔。 */
+    prefs.chargeSweep = 1;
+    double sweep = self->_sweepPhase;
+    if (!isfinite(sweep)) sweep = 0.0;
+    while (sweep < 0.0) sweep += 1.0;
+    while (sweep >= 1.0) sweep -= 1.0;
+    prefs.sweepPhase = sweep;
     CGFloat diameter = 44.0 * (CGFloat)prefs.scale;
     if (!(diameter > 0.0) || !isfinite((double)diameter)) diameter = 44.0;
     CGFloat scale = [UIScreen mainScreen].scale;
@@ -1164,7 +1748,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGImageRef image = JBDuoCreateImageWithWifi(diameter, diameter, scale,
                                                 &state, &prefs, wifiGlyph);
     if (image) {
-        UIImage *uiImage = [UIImage imageWithCGImage:image];
+        /* 位图按 screen scale 生成却用 scale=1 的 UIImage 承接，等于每帧做一次
+         * 三倍降采样：细笔画与信号点边缘发虚，看起来像多了一层半透明轮廓。 */
+        UIImage *uiImage = [UIImage imageWithCGImage:image
+                                               scale:scale
+                                         orientation:UIImageOrientationUp];
         self.imageView.image = uiImage;
         CGImageRelease(image);
     }
@@ -1198,6 +1786,19 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                  container ? class_getName(container.class) : "(nil)");
         [self attach];
         return;
+    }
+
+    /* 1.0.52 安全网：脉冲接管显示只有 0.30s。若因为某条异常路径（点击后立刻切 App、
+     * 状态栏被系统重建、peek 未成功启动等）没走到恢复那一步，这里兜底复位 alpha，
+     * 绝不允许 Duo 永久变成"看不见但还占着状态栏位置"。 */
+    if (self->_pulseUntil > 0.0 &&
+        [NSDate timeIntervalSinceReferenceDate] > self->_pulseUntil + 0.05 &&
+        !self->_peekNative && !self->_peekClosing) {
+        self->_pulseUntil = 0.0;
+        if (self.imageView && self.imageView.alpha < 1.0) {
+            self.imageView.alpha = 1.0;
+            JBDuoLog("duo pulse alpha restored by tick");
+        }
     }
 
     /* 点击 peek：临时露出原生状态栏，满 3 秒自动收回（再点一次立即收回）。
@@ -1243,7 +1844,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
      * 静默窗口内也安全，故放在静默判断之外。 */
     JBDuoState current = JBDuoStateGet();
     JBDuoState lastDrawn = self.lastDrawn;
-    if (memcmp(&current, &lastDrawn, sizeof(current)) != 0) {
+    BOOL sweepChanged = [self advanceSweep];
+    if (sweepChanged || memcmp(&current, &lastDrawn, sizeof(current)) != 0) {
         [self refreshImage];
     }
 }
@@ -1254,6 +1856,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /* 全局管理器：单例 + 多容器 bar 表 + 一个 1s 定时器                    */
 /* ------------------------------------------------------------------ */
 @interface JBDuoManager ()
+
+@property (nonatomic, strong) NSTimer *sweepTimer;
+@property (nonatomic, assign) NSUInteger sweepRefs;
+- (void)beginSweepTicker;
+- (void)endSweepTicker;
+- (void)sweepTick:(NSTimer *)timer;
+- (void)dedupeBars;
+- (NSUInteger)dedupeFind:(NSUInteger *)parent of:(NSUInteger)i count:(NSUInteger)count;
+- (BOOL)preferredBar:(JBDuoBarView *)a over:(JBDuoBarView *)b;
 
 @property (nonatomic, strong) NSHashTable<JBDuoBarView *> *bars;
 @property (nonatomic, strong) NSTimer *timer;
@@ -1323,9 +1934,239 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     (void)timer;
     /* 先轮询采集最新状态（glyph 被隐藏后 Apply 可能不再触发），再刷新各 bar */
     if (self.enabled) JBDuoPollCollect();
+    @try { [self dedupeBars]; }
+    @catch (NSException *e) { JBDuoLog("duo dedupe exception: %s", e.name.UTF8String ?: "?"); }
+    /* 1.0.50：按充电状态启停 12Hz 扫光 ticker（充电中才跑） */
+    @try {
+        JBDuoState st0 = JBDuoStateGet();
+        if (self.enabled && st0.charging) [self beginSweepTicker];
+        else [self endSweepTicker];
+    } @catch (__unused NSException *e) {}
     for (JBDuoBarView *bar in self.bars.allObjects) {
         @try { [bar tick]; }
         @catch (NSException *e) { JBDuoLog("duo tick exception: %s", e.name.UTF8String ?: "?"); }
+    }
+}
+
+/* 1.0.49 重影修复。真机现象：个别 App（系统分享面板 / 相册 / 部分弹层）里圆环会
+ * 叠出半透明、错位几点的「第二个图标」，百分比 / WiFi / 信号点都成对出现。成因不是
+ * 一个图标被画两次，而是此刻同时存在两个状态栏实例（SpringBoard 为卡片/过渡再建
+ * 一个 STUIStatusBar，个别 App 还保留过渡快照状态栏），两个 bar 各自把 Duo 位图放在
+ * 几乎重合的位置。这里按【屏幕坐标重叠面积】判定：重叠超过较小者的 20% 只留一个，
+ * 另一个仅隐藏位图（继续隐藏它自己容器内的原生 glyph）。层级优先 key window →
+ * windowLevel → 可见度（面积×alpha）。弹层关闭只剩一个状态栏时自动恢复。 */
+- (void)dedupeBars {
+    /* 1.0.52 重影修复（第三版）。
+     *
+     * 真机形态：个别 App（分享面板 / 相册 / 弹层）里同时存在两个 STUIStatusBar 实例，
+     * 各自建了一个 JBDuoBarView，于是同一位置出现两份 Duo。截图量化结果是"两份完整
+     * 图形"（两份信号点、两份百分比、两份闪电），互相错位十几 px，不是一张图被缩放。
+     *
+     * 1.0.49 判据"重叠面积 / 较小者面积 >= 20%"，并排错开较大时漏判。
+     * 1.0.50 判据改成"全屏只留一个"，过于激进：锁屏 / 弹层 / 过渡窗口里的合法状态栏
+     * 会被一并隐藏，退出弹层后要等下一轮 dedupe 才恢复，表现为图标偶尔消失一秒。
+     *
+     * 本版：① 两份 Duo 的【屏幕中心距】< 较小图标直径 × 1.6 视为同一位置的重复
+     *        （44pt 图标 ≈ 70pt 容差，够覆盖错位 40px 的快照状态栏，又不会误伤屏上
+     *        相距较远的合法实例）；② 用并查集把重复关系聚成"簇"，每簇只选一个赢家。
+     *        这点很关键——两两配对逐一挑选赢家时，选择关系不满足传递性（A>B、B>C、
+     *        C>A 可以同时成立），三份实例重叠会把三个都判成"输家"，屏幕上反而一个
+     *        Duo 都不剩。按簇 argmax 只选一次，永远不会全灭。
+     * ③ 恢复回滞 0.9s：刚被压下去的实例不许立刻复位，避免临界距离下每秒互抢闪烁。 */
+    NSArray *bars = self.bars.allObjects;
+    NSUInteger count = bars.count;
+    if (count < 2) return;
+
+    CGPoint *centers = (CGPoint *)calloc(count, sizeof(CGPoint));
+    CGRect *frames = (CGRect *)calloc(count, sizeof(CGRect));
+    unsigned char *live = (unsigned char *)calloc(count, sizeof(unsigned char));
+    NSUInteger *parent = (NSUInteger *)calloc(count, sizeof(NSUInteger));
+    NSInteger *bestOf = (NSInteger *)calloc(count, sizeof(NSInteger));
+    unsigned char *hide = (unsigned char *)calloc(count, sizeof(unsigned char));
+    if (!centers || !frames || !live || !parent || !bestOf || !hide) {
+        free(centers); free(frames); free(live); free(parent); free(bestOf); free(hide);
+        return;
+    }
+    for (NSUInteger i = 0; i < count; i++) bestOf[i] = -1;
+
+    NSUInteger liveCount = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        JBDuoBarView *bar = bars[i];
+        frames[i] = CGRectNull;
+        centers[i] = CGPointZero;
+        live[i] = 0;
+        hide[i] = 0;
+        parent[i] = i;
+        @try {
+            if (!bar.enabled || !bar.imageView || !bar.imageView.superview) continue;
+            CGRect f = [bar iconFrameInWindow];
+            if (CGRectIsNull(f) || f.size.width <= 1.0 || f.size.height <= 1.0) continue;
+            frames[i] = f;
+            centers[i] = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+            live[i] = 1;
+            liveCount++;
+        } @catch (__unused NSException *e) { frames[i] = CGRectNull; }
+    }
+
+    if (liveCount >= 2) {
+        /* --- 建图：距离足够近的两份连边 --- */
+        for (NSUInteger i = 0; i < count; i++) {
+            if (!live[i]) continue;
+            for (NSUInteger j = i + 1; j < count; j++) {
+                if (!live[j]) continue;
+                double dx = (double)(centers[i].x - centers[j].x);
+                double dy = (double)(centers[i].y - centers[j].y);
+                double dist = sqrt(dx * dx + dy * dy);
+                double di = (double)fmin(frames[i].size.width, frames[i].size.height);
+                double dj = (double)fmin(frames[j].size.width, frames[j].size.height);
+                double minD = fmin(di, dj);
+                if (!(minD > 0.0) || !isfinite(minD)) continue;
+                if (!(dist <= minD * 1.6)) continue;
+                /* 并查集按秩合并的简化版：直连都指向较小下标，最后统一 find */
+                NSUInteger ri = [self dedupeFind:parent of:i count:count];
+                NSUInteger rj = [self dedupeFind:parent of:j count:count];
+                if (ri != rj) parent[rj] = ri;
+                static int s_dupLogged = 0;
+                if (s_dupLogged < 24) {
+                    s_dupLogged++;
+                    UIView *ca = ((JBDuoBarView *)bars[i]).container;
+                    UIView *cb = ((JBDuoBarView *)bars[j]).container;
+                    JBDuoLog("duo dup dist=%.1fpt<%.1f a=%s b=%s",
+                             dist, minD * 1.6,
+                             ca ? class_getName(ca.class) : "(nil)",
+                             cb ? class_getName(cb.class) : "(nil)");
+                }
+            }
+        }
+        /* --- 每簇 argmax 选唯一赢家 --- */
+        for (NSUInteger i = 0; i < count; i++) {
+            if (!live[i]) continue;
+            NSUInteger root = [self dedupeFind:parent of:i count:count];
+            if (root >= count) continue;
+            if (bestOf[root] < 0) { bestOf[root] = (NSInteger)i; continue; }
+            JBDuoBarView *cur = (JBDuoBarView *)bars[bestOf[root]];
+            if ([self preferredBar:bars[i] over:cur]) bestOf[root] = (NSInteger)i;
+        }
+        for (NSUInteger i = 0; i < count; i++) {
+            if (!live[i]) continue;
+            NSUInteger root = [self dedupeFind:parent of:i count:count];
+            if (root >= count) continue;
+            if (bestOf[root] >= 0 && bestOf[root] != (NSInteger)i) hide[i] = 1;
+        }
+    }
+
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    for (NSUInteger i = 0; i < count; i++) {
+        JBDuoBarView *bar = bars[i];
+        @try {
+            BOOL want = hide[i] ? YES : NO;
+            if (!want && [bar isDupHidden]) {
+                /* 回滞：刚被压下去的 0.9s 内不许恢复，防止临界距离下每秒互抢 */
+                if (!live[i]) continue;
+                NSTimeInterval since = [bar dupHiddenSince];
+                if (since > 0.0 && now - since < 0.9) continue;
+            }
+            /* 被判定重复的 bar 只隐藏位图，它继续隐藏自己容器内的原生 glyph，
+             * 否则那一路原生电池/WiFi 会从 Duo 底下冒出来。 */
+            if ([bar isDupHidden] != want) [bar setDupHidden:want];
+        } @catch (__unused NSException *e) {}
+    }
+    free(centers); free(frames); free(live); free(parent); free(bestOf); free(hide);
+}
+
+/* 并查集查找（带路径压缩）。parent 数组由 dedupeBars 在栈上分配，下标越界一律
+ * 返回原值，保证异常数据不会把别的 bar 误并簇。 */
+- (NSUInteger)dedupeFind:(NSUInteger *)parent of:(NSUInteger)i count:(NSUInteger)count {
+    if (!parent || i >= count) return i;
+    NSUInteger root = i;
+    int guard = 0;
+    while (root < count && parent[root] != root && guard++ < 128) root = parent[root];
+    if (root >= count) return i;
+    NSUInteger cur = i;
+    guard = 0;
+    while (cur < count && parent[cur] != cur && cur != root && guard++ < 128) {
+        NSUInteger next = parent[cur];
+        parent[cur] = root;
+        cur = next;
+    }
+    return root;
+}
+
+/* 重叠时决定谁显示：先比可见度，再比 windows */
+- (BOOL)preferredBar:(JBDuoBarView *)a over:(JBDuoBarView *)b {
+    /* 1.0.50：窗口是否真的在屏上先判——隐藏/未上屏窗口里的 bar 绝不当赢家 */
+    UIWindow *wa0 = a.container ? a.container.window : nil;
+    UIWindow *wb0 = b.container ? b.container.window : nil;
+    BOOL liveA = (wa0 && !wa0.hidden && wa0.alpha > 0.02 && !CGRectIsEmpty(wa0.frame));
+    BOOL liveB = (wb0 && !wb0.hidden && wb0.alpha > 0.02 && !CGRectIsEmpty(wb0.frame));
+    if (liveA != liveB) return liveA;
+    double va = [a duoVisibilityScore], vb = [b duoVisibilityScore];
+    if (fabs(va - vb) > 1.0) return va > vb;
+    UIWindow *wa = a.container ? a.container.window : nil;
+    UIWindow *wb = b.container ? b.container.window : nil;
+    if (wa && !wb) return YES;
+    if (!wa && wb) return NO;
+    if (wa && wb) {
+        if (wa.isKeyWindow != wb.isKeyWindow) return wa.isKeyWindow;
+        if (wa.windowLevel != wb.windowLevel) return wa.windowLevel > wb.windowLevel;
+    }
+    /* 同轮结果必须确定，否则两个 bar 会每秒互相抢显示权。
+     * 用创建序号排序：ARC 下对象指针不能直接转成整数（需要 __bridge）。 */
+    return a.seq <= b.seq;
+}
+
+/* 1.0.50：充电扫光 ticker。只在"确有 bar 在充电"时运行：12Hz 只重绘位图，
+ * 不遍历/不改动系统视图树，所以不会与状态栏重建竞态。没在充电就立即停，省电。 */
+- (void)beginSweepTicker {
+    if (self.sweepTimer) return;
+    if (!self.enabled) return;
+    BOOL anyCharging = NO;
+    for (JBDuoBarView *bar in self.bars.allObjects) {
+        if (bar.enabled) { anyCharging = YES; break; }
+    }
+    if (!anyCharging) return;
+    JBDuoState st = JBDuoStateGet();
+    if (!st.charging) return;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 / 12.0
+                                            target:self
+                                          selector:JBDSel("sweepTick:")
+                                          userInfo:nil
+                                           repeats:YES];
+    if (!timer) return;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    self.sweepTimer = timer;
+}
+
+- (void)endSweepTicker {
+    if (!self.sweepTimer) return;
+    [self.sweepTimer invalidate];
+    self.sweepTimer = nil;
+}
+
+- (void)sweepTick:(NSTimer *)timer {
+    (void)timer;
+    if (!self.enabled) {
+        [self endSweepTicker];
+        return;
+    }
+    JBDuoState st = JBDuoStateGet();
+    if (!st.charging) {
+        [self endSweepTicker];
+        /* 停表这一次必须重绘：把扫光擦掉，恢复干净的电量弧 */
+        for (JBDuoBarView *bar in self.bars.allObjects) {
+            if (bar.enabled) [bar refreshImage];
+        }
+        return;
+    }
+    /* 1.0.52 修正：相位必须在这里推进。
+     * 1.0.50 把 advanceSweep 放在 bar 的 tick 里（每秒一次），而 12Hz 的 ticker
+     * 只是反复 refreshImage —— 相位不动，等于每 1 秒才跳一格，看起来像卡顿而不是扫光。
+     * 真正的做法是 12Hz 里推进相位，且只在相位真的变了才重绘（省电、不掉帧）。 */
+    for (JBDuoBarView *bar in self.bars.allObjects) {
+        if (!bar.enabled) continue;
+        @try {
+            if ([bar advanceSweep]) [bar refreshImage];
+        } @catch (__unused NSException *e) {}
     }
 }
 
@@ -1342,6 +2183,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         self.timer = nil;
         [self.adaptTimer invalidate];
         self.adaptTimer = nil;
+        [self endSweepTicker];
         self.adaptTicksLeft = 0;
         for (JBDuoBarView *bar in self.bars.allObjects) [bar setEnabled:NO];
         JBDuoLog("manager disabled, bars=%lu", (unsigned long)self.bars.count);
@@ -1405,6 +2247,46 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
      * 不再用全局窗口检测，避免控制中心关闭动画/window 残留期间误挡主屏 bar 重建挂载。 */
     if (JBDuoIsControlCenterView(container)) return;
 
+    /* 1.0.49：状态栏容器可能嵌套（STUIStatusBar 根 + 内部同类子容器）。旧实现按每个
+     * 容器各建一个 bar，两个 bar 遍历同一棵子树、位图放在几乎同一位置 → 重影。
+     * 这里先在已有 bar 里按祖先关系合并，避免再建第二个。 */
+    for (JBDuoBarView *existing in self.bars.allObjects) {
+        UIView *ec = existing.container;
+        if (!ec || ec == container || !existing.enabled) continue;
+        UIView *v = container.superview;
+        BOOL containerInside = NO;
+        for (int i = 0; v && i < 32; i++, v = v.superview) {
+            if (v == ec) { containerInside = YES; break; }
+        }
+        if (containerInside) {
+            existing.anchor = anchor;
+            [existing attach];
+            JBDuoLog("duo nested anchor skipped container=%s by bar=%s",
+                     class_getName(container.class), class_getName(ec.class));
+            return;
+        }
+        /* 反向：新容器是已有 bar 容器的祖先 → 把已有 bar 迁到外层（内层先 teardown
+         * 才能精确恢复它隐藏过的原生 glyph），避免内外两个 bar 位图错位叠加 */
+        UIView *w = ec.superview;
+        BOOL barInside = NO;
+        for (int i = 0; w && i < 32; i++, w = w.superview) {
+            if (w == container) { barInside = YES; break; }
+        }
+        if (barInside) {
+            JBDuoLog("duo migrate bar %s -> %s",
+                     class_getName(ec.class), class_getName(container.class));
+            @try { [existing teardown]; }
+            @catch (__unused NSException *e) {}
+            objc_setAssociatedObject(ec, &JBDuoBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            existing.container = container;
+            existing.anchor = anchor;
+            objc_setAssociatedObject(container, &JBDuoBarKey, existing,
+                                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [existing attach];
+            return;
+        }
+    }
+
     JBDuoBarView *bar = objc_getAssociatedObject(container, &JBDuoBarKey);
     if (!bar) {
         bar = [[JBDuoBarView alloc] initWithContainer:container];
@@ -1422,6 +2304,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     bar.anchor = anchor;
     [bar attach];
+    /* 新 bar 可能与其他窗口的状态栏实例重叠，立即判一次，避免肉眼可见的 1 秒双图标 */
+    @try { [self dedupeBars]; }
+    @catch (__unused NSException *e) {}
 }
 
 @end

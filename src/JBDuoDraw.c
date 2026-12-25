@@ -111,6 +111,8 @@ JBDuoPrefs JBDuoDefaultPrefs(void) {
     p.airplane = 1;             /* 飞行模式默认显示飞机剪影 */
     p.style = JB_DUO_STYLE_CLASSIC;  /* 默认经典原装圆环 */
     p.gapSize = 1;              /* 环顶缺口默认档位（仅新风格/缺口档位使用） */
+    p.chargeSweep = 1;          /* 1.0.50：充电时画环上扫光（录屏同款） */
+    p.sweepPhase = 0.0;
     return p;
 }
 
@@ -782,6 +784,97 @@ static void duoEnergyBackdrop(CGContextRef c, int dark) {
 }
 
 /* 精密仪表盘装饰：60 刻度外环（主刻度每 5 个）+ r232/r176 细环。 */
+/* ================= 1.0.50：充电环形扫光（charge sweep） ================= */
+/* 沿电量环可见弧扫过的一段浅青高光：一段短弧 + 更亮的弧头亮斑，尾端拖尾淡出。
+ * 纯 CoreGraphics，和 duoArc 共用 1080 设计坐标系与 CTM，不与任何 CALayer 依赖。
+ * phase 0..1 映射到【可见弧总长】（RING 模式跨顶部缺口），保证扫光始终走在充了电
+ * 的那段弧上，不会跑进底部开口或数字缺口里。 */
+static void JBDuoChargeSweep(CGContextRef c, double cx, double cy, double r, double w,
+                             int ringMode, double gL, double gR,
+                             double aL, double aEnd, double phase, DuoCol col) {
+    (void)aL; (void)aEnd;   /* 可见弧的几何已由 duoVisibleSegs 完整描述 */
+    if (!c || !(r > 0.0) || !(w > 0.0) || !isfinite(phase)) return;
+    DuoSeg segs[2];
+    double total = 0.0;
+    int nseg = duoVisibleSegs(ringMode, gL, gR, segs, &total);
+    if (nseg <= 0 || !(total > 1.0)) return;
+
+    /* 扫光弧长 = 可见弧的 18%，clamp 26..90 度；始终短于整条可见弧 */
+    double len = total * 0.18;
+    if (len < 26.0) len = 26.0;
+    if (len > 90.0) len = 90.0;
+    if (len >= total) len = total * 0.5;
+
+    /* 归一化相位（调用方已 clamp，这里再保一次，防外部脏值） */
+    double ph = phase;
+    while (ph < 0.0) ph += 1.0;
+    while (ph >= 1.0) ph -= 1.0;
+
+    double head = ph * total;                /* 弧头在可见弧上的位置 */
+    double startLen = head - len;            /* 弧尾位置，可能为负 → 环绕 */
+    /* 统一到 [0, total) 的连续坐标：把可能为负的起点折回来 */
+    while (startLen < 0.0) startLen += total;
+    if (startLen >= total) startLen -= total;
+
+    /* 真实弧头角度（只画一次亮斑，避免弧尾出现假亮斑） */
+    double headAngle = duoSegAngle(segs, nseg, total, head);
+
+    /* 把 [startLen, startLen+len] 按缺口切成连续子段。可见弧由 1~2 个 seg 组成，
+     * 每段边界处的"长度坐标"就是累计长度，遇到边界就断开。 */
+    double cuts[4];
+    int ncut = 0;
+    cuts[ncut++] = 0.0;
+    {
+        double acc = 0.0;
+        for (int i = 0; i < nseg; i++) {
+            acc += (segs[i].a1 - segs[i].a0);
+            if (acc > 0.5 && acc < total - 0.5) cuts[ncut++] = acc;   /* 缺口位置 */
+        }
+    }
+    cuts[ncut++] = total;
+
+    /* 扫光区间最多被切 3 段（环绕 + 缺口），逐段绘制 */
+    for (int k = 0; k + 1 < ncut; k++) {
+        double segA = cuts[k], segB = cuts[k + 1];
+        /* 与本扫光区间求交，区间长度为 total，环绕时加一份 total 偏移 */
+        for (int rep = 0; rep < 2; rep++) {
+            double off = (double)rep * total;
+            double s0 = startLen + off, s1 = startLen + len + off;
+            double i0 = (s0 > segA) ? s0 : segA;
+            double i1 = (s1 < segB) ? s1 : segB;
+            if (!(i1 > i0)) continue;
+            /* 段内真实位置比（0=尾 1=头），用它决定亮度，保证整条扫光单调变亮 */
+            double t0 = (i0 - startLen) / len;
+            double t1 = (i1 - startLen) / len;
+            if (t0 < 0.0) t0 = 0.0;
+            if (t1 > 1.0) t1 = 1.0;
+            if (!(t1 > t0)) continue;
+            double a0 = duoSegAngle(segs, nseg, total, i0);
+            double a1 = duoSegAngle(segs, nseg, total, i1);
+            if (!(a1 > a0)) continue;
+
+            /* 沿本子段再细分，模拟"尾淡头亮"的渐变（C 里不依赖渐变 API） */
+            int N = 8;
+            for (int j = 0; j < N; j++) {
+                double u0 = (double)j / (double)N;
+                double u1 = (double)(j + 1) / (double)N;
+                double b0 = a0 + (a1 - a0) * u0;
+                double b1 = a0 + (a1 - a0) * u1;
+                double tt = t0 + (t1 - t0) * (u0 + u1) * 0.5;   /* 本小块的真实位置 */
+                double alpha = 0.16 + 0.74 * tt;
+                if (alpha > 0.90) alpha = 0.90;
+                duoArcN(c, cx, cy, r, b0, b1 + 0.25, w * 0.92, col, alpha, 6);
+            }
+        }
+    }
+
+    /* 弧头亮斑：只在真实 head 处画一个，半径约环宽 47% */
+    {
+        double ah = headAngle * (double)M_PI / 180.0;
+        duoDot(c, cx + r * cos(ah), cy + r * sin(ah), w * 0.47, col, 0.92);
+    }
+}
+
 static void duoDashDecor(CGContextRef c, DuoCol ink, int dark) {
     if (!c) return;
     for (int i = 0; i < 60; i++) {
@@ -1041,6 +1134,16 @@ static void duoDrawModern(CGContextRef c, const JBDuoState *st,
         }
     }
 
+    /* 3.5) 1.0.50 充电环形扫光（新风格 style>=2，与经典路径同一实现） */
+    if (st->charging && pf->chargeSweep && ringKind != 3) {
+        DuoCol sc_col = duoBlendCol(ringKind == 2 ? duoCol(168.0/255.0, 85.0/255.0, 247.0/255.0)
+                                                 : (ringKind == 0 ? ringCol : g0),
+                                    duoCol(200.0/255.0, 255.0/255.0, 235.0/255.0), 0.62);
+        JBDuoChargeSweep(c, DUO_CX, DUO_CY, DUO_RING_R, ringW,
+                         (numPos == JB_DUO_NUM_RING), gL, gR,
+                         DUO_A_L, DUO_A_END, pf->sweepPhase, sc_col);
+    }
+
     /* 4) 中心组（坐标复用 #47；应用闪电徽章 / WiFi 细线变色 / 数字变色百分号） */
     double cxOff = pf->centerX / s;
     double cyOff = pf->centerY / s;
@@ -1108,8 +1211,20 @@ static void duoDrawModern(CGContextRef c, const JBDuoState *st,
     }
     CGContextRestoreGState(c);
 
+    /* 4.5) 1.0.52 充电环形扫光：只在充电时画，叠在电量弧上。
+     * 注意本函数（经典/玻璃路径）里没有 ringMode / ringCol 这两个变量——
+     * 它们只在 duoDrawModern 里定义。1.0.50 的补丁照抄了现代路径的写法，
+     * 导致 classic 分支引用未声明标识符，整包编译不过。这里改为内联判断，
+     * 颜色取 active（经典路径的电量弧颜色）。 */
+    if (st->charging && pf->chargeSweep) {
+        DuoCol sc_col = duoBlendCol(active, duoCol(200.0/255.0, 255.0/255.0, 235.0/255.0), 0.62);
+        JBDuoChargeSweep(c, DUO_CX, DUO_CY, DUO_RING_R, ringW,
+                         (numPos == JB_DUO_NUM_RING) ? 1 : 0, gL, gR,
+                         DUO_A_L, DUO_A_END, pf->sweepPhase, sc_col);
+    }
+
     /* 5) 环顶缺口数字（RING 模式） */
-    if (ringMode) {
+    if (numPos == JB_DUO_NUM_RING) {
         char buf[16];
         duoNumBuf(buf, sizeof(buf), pct, pf->numPct);
         DuoCol nc = pf->numColor ? duoNumTint(pct, ink) : ink;
@@ -1391,6 +1506,10 @@ void JBDuoDrawWithWifi(CGContextRef ctx, CGRect rect,
     p.numColor   = p.numColor ? 1 : 0;
     p.numPct     = p.numPct ? 1 : 0;
     p.gapSize    = duoClampI(p.gapSize, 0, 2);
+    p.chargeSweep = p.chargeSweep ? 1 : 0;
+    if (!isfinite(p.sweepPhase)) p.sweepPhase = 0.0;
+    while (p.sweepPhase < 0.0) p.sweepPhase += 1.0;
+    while (p.sweepPhase >= 1.0) p.sweepPhase -= 1.0;
 
     /* 540 方形窗等比 fit 到 rect 并居中 */
     double s = fmin(rect.size.width / DUO_BOX, rect.size.height / DUO_BOX) * p.scale;

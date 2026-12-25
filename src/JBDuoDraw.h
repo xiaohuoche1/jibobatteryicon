@@ -93,6 +93,9 @@ typedef struct {
     int numColor;       /* 1=电量数字按电量变色（≤20红/≤30黄/其余前景色） */
     int numPct;         /* 1=环顶/环内数字追加百分号 */
     int gapSize;        /* 环顶缺口档位：0 小 /1 默认(232..308) /2 大（仅 RING 模式） */
+    /* ---- 1.0.50 同号追加 ---- */
+    double sweepPhase;  /* 充电扫光相位 0..1（视图层按时间推进；0 表示不画） */
+    int chargeSweep;    /* 1=充电时绘制环上扫光（默认 1） */
 } JBDuoPrefs;
 
 /* 全局状态快照（JBTweak 写，绘制读）。 */

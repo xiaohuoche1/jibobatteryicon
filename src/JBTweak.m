@@ -26,6 +26,7 @@
 static const char JBStateKey=0;
 static const char JBCallKey=0;
 static const char JBRetryKey=0;
+static const char JBLastLevelKey=0;
 static BOOL JBEnabled=YES;
 /* 1.0.12 user-tunable placement + native text switch */
 static BOOL JBShowDigits=YES;
@@ -148,7 +149,7 @@ static void JBRunProbe(void) {
  label.textAlignment=NSTextAlignmentCenter;
  label.font=[UIFont boldSystemFontOfSize:15];
  label.numberOfLines=2;
- label.text=JBStr("季伯状态栏 1.0.48 已注入 SpringBoard");
+ label.text=JBStr("季伯状态栏 1.0.55 已注入 SpringBoard");
  JBProbeLabel=label;
  [window addSubview:label];
  JBLog("probe banner shown in %s (%.0fx%.0f)",object_getClassName(window),width,window.bounds.size.height);
@@ -686,6 +687,10 @@ static void JBApply(UIView *host) {
  if(!JBEnabled || !host.window || !JBIsStatusBar(host)) {JBRestore(host);return;}
  if(!JBSignature(host.class,JBSel("chargePercent"),"d",NULL)) {JBRestore(host);return;}
  double level=((double(*)(id,SEL))objc_msgSend)(host,JBSel("chargePercent"));
+ if(!isfinite(level)||level<0.0||level>1.0) {
+  NSNumber *ll=(NSNumber *)objc_getAssociatedObject(host,&JBLastLevelKey);
+  if(ll && isfinite(ll.doubleValue) && ll.doubleValue>=0.0 && ll.doubleValue<=1.0) level=ll.doubleValue;
+ } else objc_setAssociatedObject(host,&JBLastLevelKey,@(level),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  double hostW=CGRectGetWidth(host.bounds),hostH=CGRectGetHeight(host.bounds);
  double padX=hostW*0.055,padY=hostH*0.09;
  JBIconGeometry g=JBIconCalculateShape(hostW+padX*2.0,hostH+padY*2.0,level,JBShape);
@@ -1027,6 +1032,13 @@ static void JBApply(UIView *host) {
    text.hidden=(text.contents==NULL);
   }
  }
+ if(!cute && JBShowDigits) {
+  UIView *pl=[[(NSHashTable *)state[JBLabelKey] allObjects] firstObject];
+  if([pl isKindOfClass:UIView.class]) {
+   BOOL ours=(text && !text.hidden && text.contents!=NULL);
+   pl.hidden=ours?YES:[state[JBLabelHiddenKey] boolValue];
+  }
+ }
  if(!JBChargeAnim||!JBIconShouldPulse(level,charging)) {[container removeAnimationForKey:JBPulseAnimationKey];container.transform=CATransform3DIdentity;}
  [CATransaction commit];
  JBSetPulse(state,JBIconShouldPulse(level,JBIsCharging(host)));
@@ -1034,6 +1046,24 @@ static void JBApply(UIView *host) {
 static void JBApplyRetainedAdapter(void *context) {
  UIView *host=(__bridge_transfer UIView *)context;
  if(host) JBApply(host);
+}
+static void JBDigitSelfHeal(void) {
+ if(!JBEnabled) return;
+ for(UIView *host in [JBHosts allObjects]) {
+  if(![host isKindOfClass:UIView.class]||!host.window||!JBIsStatusBar(host)) continue;
+  NSMutableDictionary *st=objc_getAssociatedObject(host,&JBStateKey);
+  if(!st) {JBApply(host);continue;}
+  CALayer *t=st[JBTextKey];
+  if(t&&!t.hidden&&t.contents) continue;
+  UIView *pl=[[(NSHashTable *)st[JBLabelKey] allObjects] firstObject];
+  if(pl&&!pl.hidden) continue;
+  JBApply(host);
+ }
+}
+static void JBTickAdapter(void *context) {
+ (void)context;
+ @try {JBDigitSelfHeal();} @catch(__unused NSException *e) {}
+ dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)NSEC_PER_SEC),dispatch_get_main_queue(),NULL,JBTickAdapter);
 }
 static void JBUpdate(UIView *host) {
  if(NSThread.isMainThread) JBApply(host);
@@ -2781,7 +2811,8 @@ static void JBDuoCollectBattery(UIView *host) {
  double level=((double(*)(id,SEL))objc_msgSend)(host,JBSel("chargePercent"));
  JBDuoState st=JBDuoStateGet();
  st.valid=1;
- st.batteryPct=JBIconPercent(level);
+ {static int lg=-1;int pn=JBIconPercent(level);
+  if(pn>=0&&pn<=100){lg=pn;st.batteryPct=pn;}else if(lg>=0)st.batteryPct=lg;}
  BOOL chargingNow=(JBIsCharging(host)!=0);
  /* 1.0.46 充电误判排查：charging 0↔1 变化落日志，定位"未插电却显示充电闪电 /
   * 充电时 5G 消失"是否由 JBIsCharging 误判触发（正常充电时应稳定为 1）。 */
@@ -3805,6 +3836,11 @@ static void JBDuoApplyPrefs(void) {
  pf.numColor=JBDuoNumColor?1:0;
  pf.numPct=JBDuoNumPct?1:0;
  pf.gapSize=JBDuoGapSize;
+ /* 1.0.52：扫光开关。JBDuoPrefs 在绘制层默认 chargeSweep=1，但这里 memset 清零后
+  * 必须显式赋 1 —— 否则每次 reload 都会把绘制层的扫光关掉（1.0.50 就是因此
+  * 真机上完全看不到充电扫光）。 */
+ pf.chargeSweep=1;
+ pf.sweepPhase=0.0;
  BOOL active=JBDuoActive();
  [JBDuoManager.shared applyPrefs:&pf];
  [JBDuoManager.shared setDuoEnabled:active];
@@ -4233,6 +4269,7 @@ static void JBLoadMain(void) {
  const double delays[]={1.0,4.0,10.0};
  for(unsigned i=0;i<sizeof(delays)/sizeof(delays[0]);i++)
   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delays[i]*NSEC_PER_SEC)),dispatch_get_main_queue(),NULL,JBInstallAdapter);
+ dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)NSEC_PER_SEC),dispatch_get_main_queue(),NULL,JBTickAdapter);
 }
 static void JBLoadMainAdapter(void *context) {(void)context;JBLoadMain();}
 /* 1.0.41：不再每次 respring 都 remove 日志——respring 前设置页写入的 [prefs] write
@@ -4249,7 +4286,7 @@ static void JBLogRotateIfNeeded(void) {
 __attribute__((constructor)) static void JBLoad(void) {
  @autoreleasepool {
   JBLogRotateIfNeeded();
-  JBLog("==== constructor entered pid=%d ver=1.0.48 ====",(int)getpid());
+  JBLog("==== constructor entered pid=%d ver=1.0.55 ====",(int)getpid());
   if(!objc_getClass("UIApplication")) {JBLog("UIApplication not ready, skip");return;}
   dispatch_async_f(dispatch_get_main_queue(),NULL,JBLoadMainAdapter);
  }
